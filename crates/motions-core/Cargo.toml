@@ -1,0 +1,13 @@
+[package]
+name = "motions-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust pose bridge math, skeletons, tracker, deterministic quality gates, angle-rule baseline, and person-level split checks."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

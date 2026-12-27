@@ -1,0 +1,566 @@
+//! Integration tests for `motions-workbench` HTTP API and static offline UI serving.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use motions_workbench::{AppState, build_router};
+use serde_json::json;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+#[tokio::test]
+async fn workbench_api_and_static_ui_smoke() {
+    let root = repo_root();
+    let data_dir = std::env::temp_dir().join(format!("motions_wb_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let state = AppState::new(
+        root.clone(),
+        data_dir.clone(),
+        root.join("ui"),
+        root.join("bundle"),
+    )
+    .expect("create workbench state");
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    // Simple raw HTTP/1.1 GET helper using Tokio TCP (zero extra test dependencies).
+    let raw_get = |path: &str| {
+        let path = path.to_string();
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.expect("read");
+            resp
+        }
+    };
+
+    let health = raw_get("/api/health").await;
+    assert!(health.starts_with("HTTP/1.1 200"), "health={health}");
+    assert!(health.contains("\"local_only\":true"));
+    assert!(health.contains("\"bundle_loaded\":false"));
+    assert!(health.contains("\"bundle_info\":null"));
+
+    let index = raw_get("/api/index").await;
+    assert!(index.starts_with("HTTP/1.1 200"), "index={index}");
+    assert!(index.contains("\"models\":[]"));
+    assert!(!index.contains("rtmo_s_coco17"));
+
+    let ui = raw_get("/").await;
+    assert!(ui.starts_with("HTTP/1.1 200"), "ui={ui}");
+    assert!(ui.contains("motions — Local Workbench"));
+
+    let verify = raw_get("/api/bundle/verify").await;
+    assert!(verify.starts_with("HTTP/1.1 400"), "verify={verify}");
+
+    let benchmark = raw_get("/api/benchmark").await;
+    assert!(benchmark.starts_with("HTTP/1.1 404"), "benchmark={benchmark}");
+
+    // Verify POST /api/labels saves cleanly
+    let body = json!({
+        "video_id": "test_video_01",
+        "person_id": "p1",
+        "exercise_id": "squat",
+        "start_ms": 100,
+        "end_ms": 1600,
+        "quality": "good",
+        "fault_joints": [],
+        "notes": "smoke test"
+    })
+    .to_string();
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "POST /api/labels HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read");
+        assert!(resp.starts_with("HTTP/1.1 201"), "create_label={resp}");
+    }
+
+    let labels = raw_get("/api/labels").await;
+    assert!(labels.contains("smoke test"));
+
+    // Verify GET /api/settings, PUT /api/settings, validation error, and POST /api/settings/reset
+    let settings_resp = raw_get("/api/settings").await;
+    assert!(settings_resp.starts_with("HTTP/1.1 200"), "settings={settings_resp}");
+    assert!(settings_resp.contains("\"default_train_epochs\":12"));
+    assert!(settings_resp.contains("\"duration_ms\":5000"));
+
+    let settings_body = settings_resp
+        .split("\r\n\r\n")
+        .nth(1)
+        .expect("settings json body");
+    let mut parsed: serde_json::Value = serde_json::from_str(settings_body).expect("parse settings");
+    let mut updated = parsed["settings"].clone();
+    updated["default_train_epochs"] = json!(16);
+    let updated_str = updated.to_string();
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "PUT /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            updated_str.len(),
+            updated_str
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read");
+        assert!(resp.starts_with("HTTP/1.1 200"), "put_settings={resp}");
+    }
+    let after_put = raw_get("/api/settings").await;
+    assert!(after_put.contains("\"default_train_epochs\":16"));
+
+    // Invalid split ratios must be rejected with 400
+    parsed["settings"]["split_train_ratio"] = json!(0.8);
+    parsed["settings"]["split_val_ratio"] = json!(0.5);
+    let bad_str = parsed["settings"].to_string();
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "PUT /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_str.len(),
+            bad_str
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read");
+        assert!(resp.starts_with("HTTP/1.1 400"), "bad_settings={resp}");
+    }
+
+    // Reset restores default 12 epochs
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = "POST /api/settings/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read");
+        assert!(resp.starts_with("HTTP/1.1 200"), "reset_settings={resp}");
+        assert!(resp.contains("\"default_train_epochs\":12"));
+    }
+
+    let raw_json_req = |method: &'static str, path: &str, body: String| {
+        let path = path.to_string();
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.expect("read");
+            resp
+        }
+    };
+
+    // Evaluate frame: ONNX must fail loudly (400) with no trained bundle loaded, never silently fall back.
+    let zero_keypoints: Vec<serde_json::Value> = (0..17)
+        .map(|_| json!({ "x": 0.0, "y": 0.0, "score": 1.0 }))
+        .collect();
+    let evaluate_body = |engine: &str| {
+        json!({
+            "exercise_id": "squat",
+            "engine": engine,
+            "frame_width": 640,
+            "frame_height": 480,
+            "skeleton_id": "coco17",
+            "end_timestamp_ms": 1000,
+            "frames": [
+                {
+                    "frame_index": 0,
+                    "timestamp_ms": 1000,
+                    "person_bbox": null,
+                    "keypoints": zero_keypoints
+                }
+            ]
+        })
+        .to_string()
+    };
+
+    let onnx_eval = raw_json_req("POST", "/api/evaluate/frame", evaluate_body("onnx")).await;
+    assert!(
+        onnx_eval.starts_with("HTTP/1.1 400"),
+        "onnx_eval={onnx_eval}"
+    );
+    assert!(
+        onnx_eval.contains("No trained ONNX judging bundle is loaded"),
+        "onnx_eval={onnx_eval}"
+    );
+
+    let baseline_eval =
+        raw_json_req("POST", "/api/evaluate/frame", evaluate_body("baseline")).await;
+    assert!(
+        baseline_eval.starts_with("HTTP/1.1 200"),
+        "baseline_eval={baseline_eval}"
+    );
+
+    // Downloadable seeing-model catalog contains both verified Apache-2.0 MoveNet models.
+    let catalog = raw_get("/api/models/catalog").await;
+    assert!(catalog.starts_with("HTTP/1.1 200"), "catalog={catalog}");
+    assert!(catalog.contains("\"movenet_lightning\""), "catalog={catalog}");
+    assert!(catalog.contains("\"movenet_thunder\""), "catalog={catalog}");
+    assert!(catalog.contains("\"Apache-2.0\""), "catalog={catalog}");
+
+    // Unknown download requests must be rejected without hitting the network.
+    let unknown_download = raw_json_req(
+        "POST",
+        "/api/models/download",
+        json!({ "model_id": "not_a_real_model" }).to_string(),
+    )
+    .await;
+    assert!(
+        unknown_download.starts_with("HTTP/1.1 400"),
+        "unknown_download={unknown_download}"
+    );
+
+    // Register two local model files and switch the active model via PUT.
+    let model_a_path = data_dir.join("local_model_a.onnx");
+    let model_b_path = data_dir.join("local_model_b.onnx");
+    std::fs::write(&model_a_path, b"fake onnx model a").expect("write model a");
+    std::fs::write(&model_b_path, b"fake onnx model b").expect("write model b");
+
+    for (id, name, path) in [
+        ("local_model_a", "Local Model A", &model_a_path),
+        ("local_model_b", "Local Model B", &model_b_path),
+    ] {
+        let register = raw_json_req(
+            "POST",
+            "/api/models/register",
+            json!({
+                "model_id": id,
+                "name": name,
+                "local_path": path.display().to_string(),
+                "skeleton_id": "coco17",
+                "licence": "Apache-2.0",
+                "commercial_ok": true
+            })
+            .to_string(),
+        )
+        .await;
+        assert!(
+            register.starts_with("HTTP/1.1 201"),
+            "register={register}"
+        );
+    }
+
+    let set_active = raw_json_req(
+        "PUT",
+        "/api/models/active",
+        json!({ "model_id": "local_model_a" }).to_string(),
+    )
+    .await;
+    assert!(set_active.starts_with("HTTP/1.1 200"), "set_active={set_active}");
+    assert!(set_active.contains("\"active_pose_model_id\":\"local_model_a\""));
+
+    let index_after_switch = raw_get("/api/index").await;
+    assert!(index_after_switch.starts_with("HTTP/1.1 200"));
+    assert!(index_after_switch.contains("\"active_pose_model_id\":\"local_model_a\""));
+    assert!(index_after_switch.contains("\"local_model_a\""));
+    assert!(index_after_switch.contains("\"local_model_b\""));
+
+    let missing_active = raw_json_req(
+        "PUT",
+        "/api/models/active",
+        json!({ "model_id": "nonexistent_model" }).to_string(),
+    )
+    .await;
+    assert!(
+        missing_active.starts_with("HTTP/1.1 404"),
+        "missing_active={missing_active}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+async fn raw_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &str,
+    body: Option<&serde_json::Value>,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.expect("read");
+    resp
+}
+
+fn json_body(resp: &str) -> serde_json::Value {
+    let raw = resp.split("\r\n\r\n").nth(1).expect("http response body");
+    serde_json::from_str(raw).unwrap_or_else(|e| panic!("parse json body ({e}): {raw}"))
+}
+
+#[tokio::test]
+async fn agent_control_layer_endpoints_smoke() {
+    let root = repo_root();
+    let data_dir = std::env::temp_dir().join(format!("motions_wb_step1_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let state = AppState::new(
+        root.clone(),
+        data_dir.clone(),
+        root.join("ui"),
+        root.join("bundle"),
+    )
+    .expect("create workbench state");
+    let index_path = state.index_path.clone();
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    // 1. Pipeline status on an empty project.
+    let status_resp = raw_http(addr, "GET", "/api/pipeline/status", "", None).await;
+    assert!(status_resp.starts_with("HTTP/1.1 200"), "status={status_resp}");
+    let status = json_body(&status_resp);
+    let steps = status["steps"].as_array().expect("steps array");
+    let step_ids: Vec<&str> = steps.iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        step_ids,
+        vec![
+            "seeing_model",
+            "videos",
+            "dots",
+            "splits",
+            "reps",
+            "labels",
+            "trained",
+            "bundle"
+        ]
+    );
+    assert_eq!(steps[0]["done"], json!(false));
+    assert!(steps.iter().all(|s| !s["done"].as_bool().unwrap()));
+    let next_action = &status["next_action"];
+    assert_eq!(next_action["step_id"], json!("seeing_model"));
+    assert!(
+        next_action["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("motions models")),
+        "next_action={next_action}"
+    );
+
+    // 2. Settings schema is non-empty and well formed.
+    let schema_resp = raw_http(addr, "GET", "/api/settings/schema", "", None).await;
+    assert!(schema_resp.starts_with("HTTP/1.1 200"), "schema={schema_resp}");
+    let schema = json_body(&schema_resp);
+    let schema_arr = schema.as_array().expect("schema list");
+    assert!(!schema_arr.is_empty());
+    let duration_entry = schema_arr
+        .iter()
+        .find(|e| e["key"] == "bridge.window.duration_ms")
+        .expect("duration_ms schema entry");
+    assert_eq!(duration_entry["min"], json!(500));
+    assert_eq!(duration_entry["max"], json!(30000));
+    assert!(schema_arr.iter().all(|e| {
+        e["key"].is_string()
+            && e["type"].is_string()
+            && e["description"].as_str().is_some_and(|s| !s.is_empty())
+            && e.get("default").is_some()
+    }));
+
+    // 3. Dry-run settings returns changes and does NOT persist.
+    let settings_before = json_body(&raw_http(addr, "GET", "/api/settings", "", None).await)["settings"]
+        .clone();
+    let mut proposed = settings_before.clone();
+    proposed["default_train_epochs"] = json!(27);
+    proposed["split_seed"] = json!(7);
+    proposed["bridge"]["window"]["duration_ms"] = json!(6000);
+
+    let dry_resp = raw_http(
+        addr,
+        "PUT",
+        "/api/settings?dry_run=true",
+        "",
+        Some(&proposed),
+    )
+    .await;
+    assert!(dry_resp.starts_with("HTTP/1.1 200"), "dry={dry_resp}");
+    let dry_body = json_body(&dry_resp);
+    assert_eq!(dry_body["dry_run"], json!(true));
+    assert_eq!(dry_body["valid"], json!(true));
+    let changes = dry_body["changes"].as_array().expect("changes array");
+    assert_eq!(changes.len(), 3, "changes={changes:?}");
+    assert!(changes.iter().any(|c| {
+        c["key"] == "default_train_epochs" && c["old"] == json!(12) && c["new"] == json!(27)
+    }));
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["key"] == "bridge.window.duration_ms" && c["new"] == json!(6000))
+    );
+
+    let settings_after_dry = json_body(&raw_http(addr, "GET", "/api/settings", "", None).await)["settings"]
+        .clone();
+    assert_eq!(settings_after_dry, settings_before, "dry-run must not mutate settings");
+    let typed_before: motions_workbench::WorkbenchSettings =
+        serde_json::from_value(settings_before.clone()).expect("typed settings before");
+    let disk_index: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&index_path).expect("read index file from disk"),
+    )
+    .expect("parse disk index");
+    let disk_settings: motions_workbench::WorkbenchSettings =
+        serde_json::from_value(disk_index["settings"].clone()).expect("typed disk settings");
+    assert_eq!(
+        disk_settings, typed_before,
+        "dry-run must not write index file"
+    );
+
+    // 4. Invalid dry-run returns 400 with an error and still does not persist.
+    let mut invalid = settings_before.clone();
+    invalid["bridge"]["window"]["duration_ms"] = json!(100);
+    let bad_dry = raw_http(
+        addr,
+        "PUT",
+        "/api/settings?dry_run=true",
+        "",
+        Some(&invalid),
+    )
+    .await;
+    assert!(bad_dry.starts_with("HTTP/1.1 400"), "bad_dry={bad_dry}");
+    let bad_body = json_body(&bad_dry);
+    assert_eq!(bad_body["valid"], json!(false));
+    assert!(bad_body["error"].as_str().is_some_and(|s| !s.is_empty()));
+    let settings_after_bad =
+        json_body(&raw_http(addr, "GET", "/api/settings", "", None).await)["settings"].clone();
+    assert_eq!(settings_after_bad, settings_before);
+
+    // 5. Audit log entries are appended for non-GET /api/* requests with the actor header.
+    let put_resp = raw_http(
+        addr,
+        "PUT",
+        "/api/settings?dry_run=true",
+        "X-Motions-Actor: agent:test-agent\r\n",
+        Some(&proposed),
+    )
+    .await;
+    assert!(put_resp.starts_with("HTTP/1.1 200"), "put_resp={put_resp}");
+
+    // Non-GET without X-Motions-Actor header records actor "ui".
+    let reset_resp = raw_http(addr, "POST", "/api/settings/reset", "", None).await;
+    assert!(reset_resp.starts_with("HTTP/1.1 200"), "reset={reset_resp}");
+
+    // GET requests must not be logged.
+    let _ = raw_http(addr, "GET", "/api/health", "", None).await;
+
+    let log_resp = raw_http(addr, "GET", "/api/agent-log", "", None).await;
+    assert!(log_resp.starts_with("HTTP/1.1 200"), "log={log_resp}");
+    let log_entries = json_body(&log_resp);
+    let entries = log_entries.as_array().expect("log array");
+    assert!(entries.iter().all(|e| e["method"] != "GET"));
+
+    let agent_entry = entries
+        .iter()
+        .find(|e| e["actor"] == "agent:test-agent")
+        .expect("entry with actor from X-Motions-Actor header");
+    assert_eq!(agent_entry["method"], json!("PUT"));
+    assert_eq!(agent_entry["path"], json!("/api/settings"));
+    assert_eq!(agent_entry["query"], json!("dry_run=true"));
+    assert_eq!(agent_entry["status"], json!(200));
+    assert!(agent_entry["ts_ms"].is_u64());
+
+    let ui_entry = entries
+        .iter()
+        .rev()
+        .find(|e| e["method"] == "POST" && e["path"] == "/api/settings/reset")
+        .expect("reset entry");
+    assert_eq!(ui_entry["actor"], json!("ui"));
+    assert!(ui_entry["query"].is_null());
+
+    // Last N entries are newest last, and limit is respected.
+    let last_two: Vec<serde_json::Value> = entries[entries.len().saturating_sub(2)..].to_vec();
+    let limited_resp = raw_http(addr, "GET", "/api/agent-log?limit=2", "", None).await;
+    assert!(limited_resp.starts_with("HTTP/1.1 200"));
+    assert_eq!(json_body(&limited_resp).as_array().unwrap(), &last_two);
+
+    let max_limited = raw_http(addr, "GET", "/api/agent-log?limit=99999", "", None).await;
+    assert!(max_limited.starts_with("HTTP/1.1 200"));
+    assert!(json_body(&max_limited).is_array());
+    assert!(data_dir.join("agent_log.jsonl").is_file());
+
+    // 6. Dataset import with a missing file returns 400 with all problems and imports nothing.
+    assert_eq!(json_body(&raw_http(addr, "GET", "/api/index", "", None).await)["videos"], json!([]));
+
+    // An existing dummy file that would pass existence validation, plus a missing file entry.
+    std::fs::write(data_dir.join("exists_but_never_imported.mp4"), b"placeholder bytes")
+        .expect("write placeholder file");
+    let manifest = json!({
+        "dataset": "public_ds",
+        "licence": "CC-BY-4.0",
+        "commercial_ok": true,
+        "root_dir": data_dir.display().to_string(),
+        "videos": [
+            { "path": "exists_but_never_imported.mp4", "person_id": "p1", "exercise_id": "squat" },
+            { "path": "missing_video.mp4", "person_id": "p2", "exercise_id": "squat" }
+        ]
+    });
+    let manifest_path = data_dir.join("bad_manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap())
+        .expect("write manifest");
+
+    let ds_resp = raw_http(
+        addr,
+        "POST",
+        "/api/datasets/import",
+        "X-Motions-Actor: agent:importer\r\n",
+        Some(&json!({ "manifest_path": manifest_path.display().to_string() })),
+    )
+    .await;
+    assert!(ds_resp.starts_with("HTTP/1.1 400"), "ds_resp={ds_resp}");
+    let ds_body = json_body(&ds_resp);
+    assert!(ds_body["error"].as_str().is_some_and(|s| !s.is_empty()));
+    let problems = ds_body["errors"].as_array().expect("errors list on 400");
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains("missing_video.mp4"))),
+        "problems={problems:?}"
+    );
+
+    let index_after_ds = json_body(&raw_http(addr, "GET", "/api/index", "", None).await);
+    assert_eq!(index_after_ds["videos"], json!([]), "nothing should be imported on invalid manifest");
+    let disk_after_ds: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&index_path).expect("read index file from disk"),
+    )
+    .expect("parse disk index");
+    assert_eq!(disk_after_ds["videos"], json!([]));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

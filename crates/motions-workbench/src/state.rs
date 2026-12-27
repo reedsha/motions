@@ -1,0 +1,847 @@
+//! Shared persistent state, registered seeing models, and background job queue.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use motions_core::{
+    AngleRuleEvaluator, BridgeBuffer, BridgeConfig, CoordinateSpace, ExerciseId, RecordingRecord,
+    SkeletonId, Split, SplitSummary, TrackerConfig, validate_person_splits,
+};
+use motions_inference::{OneStageFormat, OnnxJudgingBackend, sha256_file};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{RwLock, broadcast};
+
+/// Metadata for an imported local video (never uploaded anywhere).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoEntry {
+    pub video_id: String,
+    pub filename: String,
+    pub local_path: String,
+    pub person_id: String,
+    pub exercise_id: String,
+    pub split: Split,
+    pub is_reference: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub duration_ms: u64,
+    pub dot_table_path: Option<String>,
+    pub imported_at_ms: u64,
+    #[serde(default)]
+    pub dataset: Option<String>,
+    #[serde(default)]
+    pub licence: Option<String>,
+    #[serde(default)]
+    pub commercial_ok: Option<bool>,
+    #[serde(default)]
+    pub camera_view: Option<String>,
+}
+
+/// Who decides a rubric fault: deterministic Rust code or a vision LLM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FaultDecider {
+    Code,
+    Llm,
+}
+
+impl FaultDecider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Llm => "llm",
+        }
+    }
+}
+
+/// Per-fault answer: fault present (`yes`), absent (`no`), or cannot tell (`cant_tell`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Yes,
+    No,
+    CantTell,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::CantTell => "cant_tell",
+        }
+    }
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle status of a label. Legacy labels without a status migrate to `Accepted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LabelStatus {
+    Proposed,
+    #[default]
+    Accepted,
+    Disputed,
+    Gold,
+}
+
+impl LabelStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Accepted => "accepted",
+            Self::Disputed => "disputed",
+            Self::Gold => "gold",
+        }
+    }
+
+    pub fn from_query_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "proposed" => Some(Self::Proposed),
+            "accepted" => Some(Self::Accepted),
+            "disputed" => Some(Self::Disputed),
+            "gold" => Some(Self::Gold),
+            _ => None,
+        }
+    }
+}
+
+/// Provenance category of a label's current value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelSource {
+    #[default]
+    Human,
+    Agent,
+    DatasetExpert,
+}
+
+impl LabelSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+            Self::DatasetExpert => "dataset_expert",
+        }
+    }
+}
+
+/// One resolved per-fault verdict (from code, consensus of LLM votes, or a human override).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaultVerdict {
+    pub fault_id: String,
+    pub decided_by: FaultDecider,
+    pub verdict: Verdict,
+    pub confidence: f32,
+    pub evidence_frame: Option<usize>,
+    pub reason: String,
+}
+
+/// One individual agent/human submission kept for full label provenance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabelSubmission {
+    pub submission_id: String,
+    pub actor: String,
+    pub model: String,
+    pub prompt_version: String,
+    pub rubric_version: String,
+    pub card_sha256: String,
+    pub boundaries_ok: bool,
+    pub overall: String,
+    pub faults: Vec<FaultVerdict>,
+    pub raw_response: Option<serde_json::Value>,
+    #[serde(default)]
+    pub contradictions: Vec<String>,
+    pub submitted_at_ms: u64,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Clinician-scored or agent-consensus rep clip label saved locally (format v2, backward compatible with v1).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RepLabel {
+    pub label_id: String,
+    pub video_id: String,
+    pub person_id: String,
+    pub exercise_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub quality: String, // "good" | "needs_work"
+    pub fault_joints: Vec<String>,
+    pub notes: String,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub rep_id: Option<String>,
+    #[serde(default)]
+    pub status: LabelStatus,
+    #[serde(default)]
+    pub source: LabelSource,
+    #[serde(default)]
+    pub rubric_version: Option<String>,
+    #[serde(default)]
+    pub card_sha256: Option<String>,
+    #[serde(default)]
+    pub fault_verdicts: Vec<FaultVerdict>,
+    #[serde(default)]
+    pub submissions: Vec<LabelSubmission>,
+    /// Expert gold ground truth stored alongside agent `submissions` so calibration
+    /// can compare consensus agent answers against expert annotations on the same rep.
+    #[serde(default)]
+    pub gold_reference: Option<GoldReference>,
+}
+
+/// One expert-annotated per-fault verdict inside a [`GoldReference`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoldFaultVerdict {
+    pub fault_id: String,
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Expert ground-truth annotation for a rep (preserved even when agent votes arrive).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoldReference {
+    pub overall: String, // "good" | "needs_work"
+    #[serde(default)]
+    pub fault_verdicts: Vec<GoldFaultVerdict>,
+    pub imported_at_ms: u64,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// Active time-limited claim on a labeling task card held by one `(actor, model)` pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLease {
+    pub rep_id: String,
+    pub actor: String,
+    pub model: String,
+    pub leased_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Verified, downloadable Apache-2.0 seeing model metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownloadableModel {
+    pub model_id: String,
+    pub name: String,
+    pub architecture: String,
+    pub skeleton_id: SkeletonId,
+    pub output_format: OneStageFormat,
+    pub licence: String,
+    pub commercial_ok: bool,
+    pub size_bytes: u64,
+    pub url: String,
+    pub sha256: String,
+    pub input_size: Vec<usize>,
+    pub description: String,
+}
+
+/// Returns the curated list of Apache-2.0 seeing models that can be downloaded locally.
+pub fn downloadable_seeing_models() -> Vec<DownloadableModel> {
+    vec![
+        DownloadableModel {
+            model_id: "movenet_lightning".to_string(),
+            name: "MoveNet SinglePose Lightning (v4)".to_string(),
+            architecture: "1-stage".to_string(),
+            skeleton_id: SkeletonId::Coco17,
+            output_format: OneStageFormat::MoveNet17,
+            licence: "Apache-2.0".to_string(),
+            commercial_ok: true,
+            size_bytes: 9_413_268,
+            url: "https://huggingface.co/Xenova/movenet-singlepose-lightning/resolve/main/onnx/model.onnx"
+                .to_string(),
+            sha256: "1ad4f8d6c2f776a9967db3993c9ca740bc350104f9d37c151dc183fc29a464ad".to_string(),
+            input_size: vec![1, 192, 192, 3],
+            description: "Fastest, lightest seeing model (~9.4 MB). Best for quick testing and lower-power devices."
+                .to_string(),
+        },
+        DownloadableModel {
+            model_id: "movenet_thunder".to_string(),
+            name: "MoveNet SinglePose Thunder (v4)".to_string(),
+            architecture: "1-stage".to_string(),
+            skeleton_id: SkeletonId::Coco17,
+            output_format: OneStageFormat::MoveNet17,
+            licence: "Apache-2.0".to_string(),
+            commercial_ok: true,
+            size_bytes: 25_067_197,
+            url: "https://huggingface.co/Xenova/movenet-singlepose-thunder/resolve/main/onnx/model.onnx"
+                .to_string(),
+            sha256: "3dca9f6e5f8a64dc9935a5be06fd8bf81bf01e696c9c05c6f2a650e0a401b763".to_string(),
+            input_size: vec![1, 256, 256, 3],
+            description: "Higher-accuracy seeing model (~25.1 MB). Recommended for slower physiotherapy and Pilates reps."
+                .to_string(),
+        },
+    ]
+}
+
+fn default_one_stage_format() -> OneStageFormat {
+    OneStageFormat::SimpleKeypoints
+}
+
+/// Pose-model catalog entry with explicit licence status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub model_id: String,
+    pub name: String,
+    pub architecture: String, // "1-stage" | "2-stage"
+    pub skeleton_id: SkeletonId,
+    pub licence: String,
+    pub commercial_ok: bool,
+    pub status: String, // "catalog" | "registered"
+    pub local_path: Option<String>,
+    pub sha256: Option<String>,
+    pub input_size: Vec<usize>,
+    #[serde(default = "default_one_stage_format")]
+    pub output_format: OneStageFormat,
+    pub notes: String,
+}
+
+/// Metadata for the currently loaded ONNX judging bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadedBundleInfo {
+    pub bundle_version: String,
+    pub skeleton_id: SkeletonId,
+    pub judging_model_path: String,
+    pub pose_model_id: String,
+    pub bundle_dir: String,
+}
+
+/// Persistent workbench configuration editable on the dedicated Settings page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkbenchSettings {
+    pub bridge: BridgeConfig,
+    pub tracker: TrackerConfig,
+    pub default_train_epochs: u32,
+    pub split_train_ratio: f32,
+    pub split_val_ratio: f32,
+    pub split_seed: u64,
+    pub default_judging_engine: String, // "baseline" | "onnx"
+    pub bundle_dir: String,
+    /// Number of independent agent votes required before consensus accepts/disputes a label (1..=5).
+    #[serde(default = "default_consensus_min_votes")]
+    pub consensus_min_votes: u32,
+    /// Time-to-live in seconds for a leased label task card (30..=3600).
+    #[serde(default = "default_label_lease_secs")]
+    pub label_lease_secs: u64,
+}
+
+pub fn default_consensus_min_votes() -> u32 {
+    2
+}
+
+pub fn default_label_lease_secs() -> u64 {
+    300
+}
+
+impl Default for WorkbenchSettings {
+    fn default() -> Self {
+        Self {
+            bridge: BridgeConfig::default(),
+            tracker: TrackerConfig::default(),
+            default_train_epochs: 12,
+            split_train_ratio: 0.70,
+            split_val_ratio: 0.15,
+            split_seed: 42,
+            default_judging_engine: "onnx".to_string(),
+            bundle_dir: "bundle".to_string(),
+            consensus_min_votes: default_consensus_min_votes(),
+            label_lease_secs: default_label_lease_secs(),
+        }
+    }
+}
+
+impl WorkbenchSettings {
+    pub fn validate(&self) -> Result<()> {
+        self.bridge
+            .window
+            .validate()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if !(500..=30_000).contains(&self.bridge.window.duration_ms) {
+            anyhow::bail!("window duration_ms must be between 500 and 30000");
+        }
+        if !(5..=300).contains(&self.bridge.window.num_steps) {
+            anyhow::bail!("window num_steps must be between 5 and 300");
+        }
+        if !(0.0..=1.0).contains(&self.bridge.min_keypoint_score) {
+            anyhow::bail!("min_keypoint_score must be between 0.0 and 1.0");
+        }
+        if !(0.05..=1.0).contains(&self.bridge.min_core_visibility_fraction) {
+            anyhow::bail!("min_core_visibility_fraction must be between 0.05 and 1.0");
+        }
+        if !(0.0..=0.25).contains(&self.bridge.edge_margin_ratio) {
+            anyhow::bail!("edge_margin_ratio must be between 0.0 and 0.25");
+        }
+        if !(0.02..=1.57).contains(&self.bridge.max_camera_tilt_rad) {
+            anyhow::bail!("max_camera_tilt_rad must be between 0.02 and 1.57");
+        }
+        if !self.bridge.scale_floor_px.is_finite() || self.bridge.scale_floor_px <= 0.0 {
+            anyhow::bail!("scale_floor_px must be > 0");
+        }
+        if !self.bridge.min_scale_px.is_finite()
+            || self.bridge.min_scale_px < self.bridge.scale_floor_px
+        {
+            anyhow::bail!("min_scale_px must be >= scale_floor_px");
+        }
+        if self.tracker.re_detect_interval < 1 {
+            anyhow::bail!("tracker re_detect_interval must be >= 1");
+        }
+        if !(0.05..=1.0).contains(&self.tracker.min_detection_score) {
+            anyhow::bail!("tracker min_detection_score must be between 0.05 and 1.0");
+        }
+        if !(0.0..=1.0).contains(&self.tracker.crop_pad_ratio) {
+            anyhow::bail!("tracker crop_pad_ratio must be between 0.0 and 1.0");
+        }
+        if !(1..=200).contains(&self.default_train_epochs) {
+            anyhow::bail!("default_train_epochs must be between 1 and 200");
+        }
+        if !self.split_train_ratio.is_finite()
+            || !self.split_val_ratio.is_finite()
+            || self.split_train_ratio < 0.0
+            || self.split_val_ratio < 0.0
+            || self.split_train_ratio + self.split_val_ratio > 1.0 + 1e-5
+        {
+            anyhow::bail!("split ratios must be >= 0 and sum to <= 1.0");
+        }
+        if self.default_judging_engine != "baseline" && self.default_judging_engine != "onnx" {
+            anyhow::bail!("default_judging_engine must be 'baseline' or 'onnx'");
+        }
+        if self.bundle_dir.trim().is_empty() {
+            anyhow::bail!("bundle_dir cannot be empty");
+        }
+        if !(1..=5).contains(&self.consensus_min_votes) {
+            anyhow::bail!("consensus_min_votes must be between 1 and 5");
+        }
+        if !(30..=3600).contains(&self.label_lease_secs) {
+            anyhow::bail!("label_lease_secs must be between 30 and 3600");
+        }
+        Ok(())
+    }
+}
+
+/// On-disk local project index (`workbench_data/project_index.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectIndex {
+    pub videos: Vec<VideoEntry>,
+    pub labels: Vec<RepLabel>,
+    pub models: Vec<ModelEntry>,
+    pub active_pose_model_id: Option<String>,
+    pub active_bundle_dir: String,
+    pub benchmark_report_path: String,
+    #[serde(default)]
+    pub settings: WorkbenchSettings,
+    /// When true, the test split is frozen (set on first training start or `/api/splits/lock`).
+    #[serde(default)]
+    pub test_split_locked: bool,
+}
+
+impl ProjectIndex {
+    pub fn default_with_paths(bundle_dir: &Path, benchmark_path: &Path) -> Self {
+        let bundle_str = bundle_dir.display().to_string();
+        let settings = WorkbenchSettings {
+            bundle_dir: bundle_str.clone(),
+            ..WorkbenchSettings::default()
+        };
+        Self {
+            videos: Vec::new(),
+            labels: Vec::new(),
+            models: Vec::new(),
+            active_pose_model_id: None,
+            active_bundle_dir: bundle_str,
+            benchmark_report_path: benchmark_path.display().to_string(),
+            settings,
+            test_split_locked: false,
+        }
+    }
+
+    pub fn load_or_create(path: &Path, bundle_dir: &Path, benchmark_path: &Path) -> Result<Self> {
+        if path.exists() {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("read project index: {}", path.display()))?;
+            let index: ProjectIndex = serde_json::from_str(&raw)
+                .with_context(|| format!("parse project index: {}", path.display()))?;
+            Ok(index)
+        } else {
+            let index = Self::default_with_paths(bundle_dir, benchmark_path);
+            index.save_atomic(path)?;
+            Ok(index)
+        }
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(self)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn split_health(&self) -> SplitHealth {
+        let records: Vec<RecordingRecord> = self
+            .videos
+            .iter()
+            .map(|v| RecordingRecord {
+                video_id: v.video_id.clone(),
+                person_id: v.person_id.clone(),
+                exercise_id: v.exercise_id.clone(),
+                split: v.split,
+            })
+            .collect();
+        match validate_person_splits(&records) {
+            Ok(summary) => SplitHealth {
+                ok: true,
+                error: None,
+                summary: Some(summary),
+            },
+            Err(err) => SplitHealth {
+                ok: false,
+                error: Some(err.to_string()),
+                summary: None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitHealth {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub summary: Option<SplitSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobEvent {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub progress: f32,
+    pub line: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub job_id: String,
+    pub kind: String,
+    pub status: JobStatus,
+    pub progress: f32,
+    pub logs: Vec<String>,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// Shared application state injected into every `axum` handler.
+#[derive(Clone)]
+pub struct AppState {
+    pub repo_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub ui_dir: PathBuf,
+    pub bundle_dir: PathBuf,
+    pub index_path: PathBuf,
+    pub index: Arc<RwLock<ProjectIndex>>,
+    pub jobs: Arc<RwLock<BTreeMap<String, JobRecord>>>,
+    pub label_leases: Arc<RwLock<BTreeMap<String, TaskLease>>>,
+    pub job_tx: broadcast::Sender<JobEvent>,
+    pub judging: Arc<Mutex<Option<OnnxJudgingBackend>>>,
+    pub bundle_info: Arc<Mutex<Option<LoadedBundleInfo>>>,
+}
+
+impl AppState {
+    pub fn new(repo_root: PathBuf, data_dir: PathBuf, ui_dir: PathBuf, bundle_dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&data_dir)?;
+        fs::create_dir_all(data_dir.join("videos"))?;
+        fs::create_dir_all(data_dir.join("dots"))?;
+        fs::create_dir_all(data_dir.join("models"))?;
+
+        let index_path = data_dir.join("project_index.json");
+        let benchmark_path = repo_root
+            .join("training")
+            .join("artifacts")
+            .join("benchmark_report.json");
+
+        let index = ProjectIndex::load_or_create(&index_path, &bundle_dir, &benchmark_path)?;
+        let (job_tx, _) = broadcast::channel(512);
+
+        let state = Self {
+            repo_root,
+            data_dir,
+            ui_dir,
+            bundle_dir,
+            index_path,
+            index: Arc::new(RwLock::new(index)),
+            jobs: Arc::new(RwLock::new(BTreeMap::new())),
+            label_leases: Arc::new(RwLock::new(BTreeMap::new())),
+            job_tx,
+            judging: Arc::new(Mutex::new(None)),
+            bundle_info: Arc::new(Mutex::new(None)),
+        };
+
+        // Best-effort preload if a verified bundle already exists.
+        let _ = state.try_load_bundle();
+        Ok(state)
+    }
+
+    pub fn try_load_bundle(&self) -> Result<String> {
+        self.load_bundle_from(&self.bundle_dir)
+    }
+
+    pub fn load_bundle_from(&self, dir: &Path) -> Result<String> {
+        let resolved = if dir.is_relative() {
+            self.repo_root.join(dir)
+        } else {
+            dir.to_path_buf()
+        };
+        let manifest_path = resolved.join("manifest.json");
+        if !manifest_path.exists() {
+            anyhow::bail!("manifest.json not found in {}", resolved.display());
+        }
+        let raw = fs::read_to_string(&manifest_path)?;
+        let manifest: motions_core::Manifest = serde_json::from_str(&raw)?;
+        manifest.validate()?;
+
+        let judging_path = resolved.join(&manifest.models.judging.path);
+        let refs_path = resolved.join("references.json");
+        let backend = OnnxJudgingBackend::load(
+            &judging_path,
+            Some(&manifest.models.judging.sha256),
+            manifest.skeleton_id,
+            manifest.window_config.num_steps,
+            refs_path.exists().then_some(refs_path.as_path()),
+        )?;
+
+        let mut guard = self.judging.lock().expect("judging mutex");
+        *guard = Some(backend);
+        drop(guard);
+
+        let mut info_guard = self.bundle_info.lock().expect("bundle_info mutex");
+        *info_guard = Some(LoadedBundleInfo {
+            bundle_version: manifest.bundle_version.clone(),
+            skeleton_id: manifest.skeleton_id,
+            judging_model_path: manifest.models.judging.path.clone(),
+            pose_model_id: manifest.models.pose.path.clone(),
+            bundle_dir: resolved.display().to_string(),
+        });
+        Ok(manifest.bundle_version)
+    }
+
+    pub fn resolve_bundle_dir(&self, dir_str: &str) -> PathBuf {
+        let p = PathBuf::from(dir_str.trim());
+        if p.is_relative() {
+            self.repo_root.join(p)
+        } else {
+            p
+        }
+    }
+
+    pub async fn create_job(&self, kind: &str) -> String {
+        let id = format!("job_{}_{}", kind, now_ms());
+        let rec = JobRecord {
+            job_id: id.clone(),
+            kind: kind.to_string(),
+            status: JobStatus::Queued,
+            progress: 0.0,
+            logs: Vec::new(),
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+            error: None,
+        };
+        self.jobs.write().await.insert(id.clone(), rec);
+        id
+    }
+
+    pub async fn push_job_log(&self, job_id: &str, status: JobStatus, progress: f32, line: String) {
+        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
+            job.status = status.clone();
+            job.progress = progress.clamp(0.0, 1.0);
+            job.logs.push(line.clone());
+            if matches!(status, JobStatus::Succeeded | JobStatus::Failed) {
+                job.finished_at_ms = Some(now_ms());
+            }
+        }
+        let _ = self.job_tx.send(JobEvent {
+            job_id: job_id.to_string(),
+            status,
+            progress: progress.clamp(0.0, 1.0),
+            line,
+            timestamp_ms: now_ms(),
+        });
+    }
+
+    pub async fn fail_job(&self, job_id: &str, err: String) {
+        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
+            job.error = Some(err.clone());
+        }
+        self.push_job_log(job_id, JobStatus::Failed, 1.0, format!("ERROR: {err}"))
+            .await;
+    }
+
+    pub fn register_local_model_sha(path: &Path) -> Result<String> {
+        sha256_file(path)
+    }
+}
+
+/// Live session state kept per WebSocket connection for `/ws/live`.
+pub struct LiveSession {
+    pub exercise: ExerciseId,
+    pub buffer: BridgeBuffer,
+    pub baseline: AngleRuleEvaluator,
+}
+
+impl LiveSession {
+    pub fn new(
+        exercise: ExerciseId,
+        width: u32,
+        height: u32,
+        skeleton: SkeletonId,
+        bridge_config: BridgeConfig,
+    ) -> Self {
+        Self {
+            exercise,
+            buffer: BridgeBuffer::new(
+                width,
+                height,
+                skeleton,
+                CoordinateSpace::Pixels,
+                bridge_config,
+            ),
+            baseline: AngleRuleEvaluator::new(exercise),
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_entry_without_dataset_fields_still_loads() {
+        let legacy = serde_json::json!({
+            "video_id": "vid_1",
+            "filename": "clip.mp4",
+            "local_path": "/tmp/clip.mp4",
+            "person_id": "p1",
+            "exercise_id": "squat",
+            "split": "train",
+            "is_reference": false,
+            "width": 640,
+            "height": 480,
+            "fps": 30.0,
+            "duration_ms": 2000,
+            "dot_table_path": null,
+            "imported_at_ms": 12345
+        });
+        let entry: VideoEntry = serde_json::from_value(legacy).expect("legacy video entry loads");
+        assert_eq!(entry.video_id, "vid_1");
+        assert_eq!(entry.dataset, None);
+        assert_eq!(entry.licence, None);
+        assert_eq!(entry.commercial_ok, None);
+        assert_eq!(entry.camera_view, None);
+
+        let index = serde_json::json!({
+            "videos": [serde_json::to_value(&entry).unwrap()],
+            "labels": [],
+            "models": [],
+            "active_pose_model_id": null,
+            "active_bundle_dir": "bundle",
+            "benchmark_report_path": "benchmark.json"
+        });
+        let project: ProjectIndex =
+            serde_json::from_value(index).expect("project index without new fields loads");
+        assert!(project.settings.validate().is_ok());
+        assert!(!project.test_split_locked);
+    }
+
+    #[test]
+    fn default_settings_pass_validate() {
+        assert!(WorkbenchSettings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_rep_label_and_settings_deserialize_with_v2_defaults() {
+        let legacy = serde_json::json!({
+            "label_id": "lbl_legacy_1",
+            "video_id": "vid_1",
+            "person_id": "p1",
+            "exercise_id": "squat",
+            "start_ms": 100,
+            "end_ms": 1600,
+            "quality": "needs_work",
+            "fault_joints": ["left_knee"],
+            "notes": "legacy note",
+            "created_at_ms": 12345
+        });
+        let label: RepLabel = serde_json::from_value(legacy).expect("legacy label loads");
+        assert_eq!(label.status, LabelStatus::Accepted);
+        assert_eq!(label.source, LabelSource::Human);
+        assert_eq!(label.rep_id, None);
+        assert_eq!(label.rubric_version, None);
+        assert_eq!(label.card_sha256, None);
+        assert!(label.fault_verdicts.is_empty());
+        assert!(label.submissions.is_empty());
+        assert!(label.gold_reference.is_none());
+        assert_eq!(label.quality, "needs_work");
+        assert_eq!(label.fault_joints, vec!["left_knee"]);
+
+        // Settings saved before v2 lack consensus_min_votes and label_lease_secs.
+        let old_settings = serde_json::to_value(WorkbenchSettings {
+            consensus_min_votes: 0, // overwritten below via raw JSON removal
+            label_lease_secs: 0,
+            ..WorkbenchSettings::default()
+        })
+        .unwrap();
+        let mut old_map = old_settings.as_object().unwrap().clone();
+        old_map.remove("consensus_min_votes");
+        old_map.remove("label_lease_secs");
+        let parsed: WorkbenchSettings =
+            serde_json::from_value(serde_json::Value::Object(old_map)).expect("old settings load");
+        assert_eq!(parsed.consensus_min_votes, 2);
+        assert_eq!(parsed.label_lease_secs, 300);
+        assert!(parsed.validate().is_ok());
+
+        let mut bad = parsed.clone();
+        bad.consensus_min_votes = 0;
+        assert!(bad.validate().is_err());
+        bad.consensus_min_votes = 6;
+        assert!(bad.validate().is_err());
+        bad.consensus_min_votes = 2;
+        bad.label_lease_secs = 10;
+        assert!(bad.validate().is_err());
+        bad.label_lease_secs = 3601;
+        assert!(bad.validate().is_err());
+        bad.label_lease_secs = 30;
+        assert!(bad.validate().is_ok());
+        bad.label_lease_secs = 3600;
+        bad.consensus_min_votes = 5;
+        assert!(bad.validate().is_ok());
+    }
+}

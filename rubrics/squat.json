@@ -1,0 +1,95 @@
+{
+  "exercise_id": "squat",
+  "rubric_version": "1.0.0",
+  "title": "Bodyweight Squat Form Rubric",
+  "summary": "Checks squat depth, trunk lean, side-to-side knee balance, and lower-limb and spinal alignment. Code measures angles and symmetry; reviewers judge visual alignment and control.",
+  "faults": [
+    {
+      "id": "shallow_depth",
+      "title": "Shallow squat depth",
+      "description": "The hips do not lower far enough for the target repetition depth; minimum knee flexion stays too extended at the bottom of the squat.",
+      "decided_by": "code",
+      "required_views": ["side"],
+      "focus_phases": ["peak"],
+      "code_rule": {
+        "metric": "primary_min_deg",
+        "op": "gt",
+        "threshold": 105.0,
+        "explanation_template": "Lowest mean knee angle during the squat is {value} degrees, above the {threshold} degree shallow-depth threshold."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "excessive_torso_lean",
+      "title": "Excessive forward torso lean",
+      "description": "The trunk pitches too far forward from vertical during the descent or bottom of the squat, shifting load away from the hips and legs onto the lower back.",
+      "decided_by": "code",
+      "required_views": ["side"],
+      "focus_phases": ["descent_mid", "peak"],
+      "code_rule": {
+        "metric": "torso_tilt_max_deg",
+        "op": "gt",
+        "threshold": 45.0,
+        "explanation_template": "Maximum forward torso tilt from vertical reaches {value} degrees, above the {threshold} degree threshold."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "knee_lr_asymmetry",
+      "title": "Uneven left-right knee angle",
+      "description": "Left and right knees bend to noticeably different angles at the bottom of the squat, indicating an uneven weight shift between legs.",
+      "decided_by": "code",
+      "required_views": ["front"],
+      "focus_phases": ["peak"],
+      "code_rule": {
+        "metric": "knee_lr_diff_deg",
+        "op": "gt",
+        "threshold": 15.0,
+        "explanation_template": "Left-right knee angle difference at peak flexion is {value} degrees, above the {threshold} degree symmetry limit."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "knee_valgus",
+      "title": "Knee valgus (inward knee collapse)",
+      "description": "One or both knees cave inward toward the midline relative to the feet during descent, bottom, or ascent instead of tracking in line with the second toe.",
+      "decided_by": "llm",
+      "required_views": ["front"],
+      "focus_phases": ["descent_mid", "peak", "ascent_mid"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "heel_lift",
+      "title": "Heel lift",
+      "description": "One or both heels rise off the ground during the squat instead of staying planted with even pressure through the whole foot.",
+      "decided_by": "llm",
+      "required_views": ["side"],
+      "focus_phases": ["descent_mid", "peak"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "rounded_back",
+      "title": "Rounded lower back (butt wink)",
+      "description": "The lower back rounds (lumbar flexion or posterior pelvic tilt) near the bottom of the squat instead of maintaining a neutral spine curve.",
+      "decided_by": "llm",
+      "required_views": ["side"],
+      "focus_phases": ["descent_mid", "peak", "ascent_mid"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    }
+  ]
+}

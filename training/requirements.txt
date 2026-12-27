@@ -1,0 +1,8 @@
+# Offline training dependencies (CPU PyTorch recommended for local dev):
+#   pip install --index-url https://download.pytorch.org/whl/cpu torch
+numpy>=2.0
+onnx>=1.16
+onnxscript>=0.2
+onnxruntime>=1.19
+pytest>=8.0
+maturin>=1.7,<2.0

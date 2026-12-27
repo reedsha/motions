@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/motions-core",
+    "crates/motions-inference",
+    "crates/motions-workbench",
+    "crates/motions-cli",
+]
+exclude = [
+    "crates/motions-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+sha2 = "0.10"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
+clap = { version = "4.6", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower-http = { version = "0.7", features = ["fs", "cors", "util"] }
+ureq = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+imageproc = { version = "0.27", default-features = false, features = ["text"] }
+ab_glyph = "0.2"
+base64 = "0.22"

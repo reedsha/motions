@@ -1,0 +1,95 @@
+{
+  "exercise_id": "glute_bridge",
+  "rubric_version": "1.0.0",
+  "title": "Glute Bridge Form Rubric",
+  "summary": "Checks hip extension height, left-right hip balance, and smooth repetition timing, plus visual lumbar, pelvic, and knee control. Code measures angles and tempo; reviewers judge spinal and pelvic position.",
+  "faults": [
+    {
+      "id": "insufficient_hip_extension",
+      "title": "Incomplete hip extension",
+      "description": "The hips do not rise high enough at the top of the bridge to reach full hip extension, reducing gluteus maximus activation.",
+      "decided_by": "code",
+      "required_views": ["side"],
+      "focus_phases": ["peak"],
+      "code_rule": {
+        "metric": "primary_max_deg",
+        "op": "lt",
+        "threshold": 150.0,
+        "explanation_template": "Highest mean hip angle at the top of the bridge is {value} degrees, below the {threshold} degree full-extension target."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "hip_lr_asymmetry",
+      "title": "Uneven left-right hip lift",
+      "description": "Left and right hip angles differ noticeably at peak hip lift, indicating one side is lifting higher or working harder than the other.",
+      "decided_by": "code",
+      "required_views": ["front"],
+      "focus_phases": ["peak"],
+      "code_rule": {
+        "metric": "hip_lr_diff_deg",
+        "op": "gt",
+        "threshold": 15.0,
+        "explanation_template": "Left-right hip angle difference at peak lift is {value} degrees, above the {threshold} degree symmetry limit."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "jerky_repetition",
+      "title": "Jerky or repeated bouncing movement",
+      "description": "The hip angle curve reverses direction repeatedly inside a single repetition instead of one smooth lift and lower.",
+      "decided_by": "code",
+      "required_views": ["side"],
+      "focus_phases": ["descent_mid", "peak", "ascent_mid"],
+      "code_rule": {
+        "metric": "direction_reversals",
+        "op": "gt",
+        "threshold": 4.0,
+        "explanation_template": "The hip angle curve reverses direction {value} times during one rep, above the {threshold} reversal limit."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "lumbar_hyperextension",
+      "title": "Lumbar hyperextension",
+      "description": "The lower back arches excessively at the top of the bridge (ribs flare and lumbar spine over-extends) instead of stopping at neutral hip extension driven by the glutes.",
+      "decided_by": "llm",
+      "required_views": ["side"],
+      "focus_phases": ["peak"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "pelvic_drop",
+      "title": "Pelvic drop or rotation",
+      "description": "One side of the pelvis drops or twists lower than the other at the top of the bridge instead of the pelvis staying level.",
+      "decided_by": "llm",
+      "required_views": ["front"],
+      "focus_phases": ["peak"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "knee_valgus",
+      "title": "Knee valgus during bridge",
+      "description": "The knees fall inward toward each other during the lift or hold instead of staying aligned over the feet and hips.",
+      "decided_by": "llm",
+      "required_views": ["front"],
+      "focus_phases": ["descent_mid", "peak", "ascent_mid"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    }
+  ]
+}

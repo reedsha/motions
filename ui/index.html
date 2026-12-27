@@ -1,0 +1,1325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>motions — Local Workbench</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to workspace</a>
+
+  <div class="app-shell" id="appShell">
+    <!-- ==================== LEFT APP SIDEBAR ==================== -->
+    <aside class="app-sidebar" id="appSidebar" aria-label="Workbench navigation">
+      <div class="sidebar-header">
+        <div class="sidebar-brand-text">
+          <span class="wordmark">motions</span>
+          <span class="brand-sub">Workbench</span>
+        </div>
+        <button
+          type="button"
+          id="btnToggleSidebar"
+          class="sidebar-collapse-btn"
+          aria-expanded="true"
+          aria-controls="appSidebar"
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar (Ctrl+B)"
+        >
+          <svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M5.75 2.5v11" stroke="currentColor" stroke-width="1.4"/></svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" role="tablist" aria-orientation="vertical" aria-label="Workbench views">
+        <button
+          type="button"
+          class="tab active"
+          role="tab"
+          id="tab-btn-testing"
+          data-tab="testing"
+          aria-selected="true"
+          aria-controls="panel-testing"
+          title="Testing (Alt+1)"
+        >
+          <svg class="nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4" />
+            <path d="M4 8h1.8l1.2-2.6 2 5.2 1.2-2.6H12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span class="tab-label">Testing</span>
+          <kbd class="nav-kbd">1</kbd>
+        </button>
+
+        <button
+          type="button"
+          class="tab"
+          role="tab"
+          id="tab-btn-training"
+          data-tab="training"
+          aria-selected="false"
+          aria-controls="panel-training"
+          tabindex="-1"
+          title="Training Pipeline (Alt+2)"
+        >
+          <svg class="nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+            <circle cx="4" cy="3.8" r="1.8" stroke="currentColor" stroke-width="1.4" />
+            <circle cx="12" cy="3.8" r="1.8" stroke="currentColor" stroke-width="1.4" />
+            <circle cx="8" cy="12.2" r="1.8" stroke="currentColor" stroke-width="1.4" />
+            <path d="M5.3 5.2 7 10.3M10.7 5.2 9 10.3M5.8 3.8h4.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+          <span class="tab-label">Training</span>
+          <span class="nav-badge" id="sidebarTrainingBadge">0/5</span>
+        </button>
+
+        <div class="sidebar-subnav" role="presentation">
+          <button
+            type="button"
+            class="tab tab-sub"
+            role="tab"
+            id="tab-btn-pipeline"
+            data-tab="training"
+            aria-selected="false"
+            aria-controls="panel-training"
+            tabindex="-1"
+            title="Training › Pipeline (Alt+2)"
+          >
+            <span class="tab-label">Pipeline</span>
+          </button>
+          <button
+            type="button"
+            class="tab tab-sub"
+            role="tab"
+            id="tab-btn-labeling"
+            data-tab="labeling"
+            aria-selected="false"
+            aria-controls="panel-labeling"
+            tabindex="-1"
+            title="Training › Labeling (Alt+3)"
+          >
+            <svg class="nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M2.2 2.8h4.1l7.1 7.1-3.5 3.5-7.1-7.1V2.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <circle cx="5.1" cy="5.1" r="1" fill="currentColor" />
+            </svg>
+            <span class="tab-label">Labeling</span>
+            <span class="nav-badge" id="sidebarLabelBadge">0</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="tab"
+          role="tab"
+          id="tab-btn-settings"
+          data-tab="settings"
+          aria-selected="false"
+          aria-controls="panel-settings"
+          tabindex="-1"
+          title="Settings (Alt+4)"
+        >
+          <svg class="nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+            <path d="M2 3.5h12M2 8h12M2 12.5h12" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            <circle cx="10.2" cy="3.5" r="1.6" fill="currentColor" />
+            <circle cx="5.4" cy="8" r="1.6" fill="currentColor" />
+            <circle cx="9.6" cy="12.5" r="1.6" fill="currentColor" />
+          </svg>
+          <span class="tab-label">Settings</span>
+          <span class="nav-dirty-dot hidden" id="sidebarSettingsDot" aria-label="Unsaved changes"></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-summary" aria-label="Workspace summary">
+        <div class="summary-heading">Workspace Summary</div>
+        <div class="summary-row">
+          <span class="summary-label">Videos</span>
+          <span id="sidebarVideoCount" class="mono">0</span>
+        </div>
+        <div class="summary-row">
+          <span class="summary-label">Rep Labels</span>
+          <span id="sidebarLabelCount" class="mono">0</span>
+        </div>
+        <div class="summary-row">
+          <span class="summary-label">Seeing Model</span>
+          <span id="sidebarModelName" class="summary-truncate">None</span>
+        </div>
+        <div class="summary-row">
+          <span class="summary-label">Trained Model</span>
+          <span id="sidebarBundleState" class="summary-truncate">Not trained</span>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <span class="privacy-badge" title="Local only · Zero uploads">
+          <svg class="icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+            <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+            <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span class="privacy-label">Local only</span>
+        </span>
+      </div>
+    </aside>
+
+    <!-- ==================== MAIN AREA ==================== -->
+    <main id="main-content" class="app-main">
+      <!-- ==================== TESTING PAGE (TRAINED ONNX MODEL) ==================== -->
+      <section
+        id="panel-testing"
+        class="page active"
+        role="tabpanel"
+        aria-labelledby="tab-btn-testing"
+      >
+        <div class="window-toolbar toolbar-testing">
+          <div class="toolbar-left">
+            <h1>Testing</h1>
+            <span class="badge neutral" id="trainedModelPill">No trained model</span>
+            <div class="session-pill" id="sessionPill">Idle</div>
+          </div>
+          <div class="toolbar-controls">
+            <div class="toolbar-field">
+              <label for="sourceSelect">Source</label>
+              <select id="sourceSelect">
+                <option value="">No imported videos yet</option>
+                <option value="webcam">Local Webcam (preview)</option>
+              </select>
+            </div>
+            <div class="toolbar-field">
+              <label for="testExercise">Exercise</label>
+              <select id="testExercise">
+                <option value="squat">Squat</option>
+                <option value="glute_bridge">Glute Bridge</option>
+                <option value="bird_dog">Bird-Dog</option>
+              </select>
+            </div>
+            <div class="toolbar-field">
+              <label for="testEngine">Model</label>
+              <select id="testEngine">
+                <option value="onnx" selected>Trained Model (ONNX)</option>
+                <option value="baseline">Angle Rules (Baseline)</option>
+              </select>
+            </div>
+            <button type="button" id="btnTogglePlay" class="btn btn-primary btn-sm">
+              <svg class="icon" id="playIcon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4.5 3.5v9l7-4.5-7-4.5Z" fill="currentColor" />
+              </svg>
+              <span id="playLabel">Start Session</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="testing-workbench">
+          <div class="stage-pane">
+            <div class="stage" id="stageViewport">
+              <video id="localVideo" playsinline muted></video>
+              <canvas id="overlayCanvas" width="640" height="480" aria-label="Live skeleton overlay canvas"></canvas>
+
+              <div id="stageIdle" class="stage-overlay">
+                <svg class="stage-icon" viewBox="0 0 24 24" width="40" height="40" fill="none" aria-hidden="true">
+                  <circle cx="12" cy="5.5" r="2.2" stroke="currentColor" stroke-width="1.5" />
+                  <path d="M12 8.2v5.3m0 0-3.5 5m3.5-5 3.5 5M6.5 11.2l5.5-1.4 5.5 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <p class="stage-overlay-title">Evaluate movement with your trained model</p>
+                <p class="stage-overlay-copy">Choose an imported clip above and start a session to score reps with your trained ONNX bundle. Complete Training (Steps 1–5) to export a model, or switch Model to Angle Rules (Baseline).</p>
+                <div id="testingGateActions" class="stage-gate-actions hidden">
+                  <button type="button" id="btnTestingGoTraining" class="btn btn-primary btn-sm">Open Training</button>
+                  <button type="button" id="btnTestingReloadBundle" class="btn btn-secondary btn-sm">Reload Bundle</button>
+                </div>
+              </div>
+
+              <div id="stageLoading" class="stage-overlay hidden" role="status" aria-live="polite">
+                <span class="spinner" aria-hidden="true"></span>
+                <p class="stage-overlay-title" id="stageLoadingText">Connecting local stream</p>
+              </div>
+
+              <div id="notSureBanner" class="not-sure-banner" role="alert" aria-live="assertive">
+                <svg class="icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M8 2.2 14 13H2L8 2.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                  <path d="M8 6.4v3.1m0 1.8h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+                <div>
+                  <strong>NOT SURE</strong>
+                  <span id="notSureReasons">Unreliable frame geometry</span>
+                </div>
+              </div>
+            </div>
+
+            <div id="stageError" class="inline-banner error hidden" role="alert"></div>
+
+            <div class="telemetry-dock" aria-label="Movement phase and joint angles">
+              <div class="phase-rail" role="list" aria-label="Movement phase rail">
+                <div class="phase-step" role="listitem" data-phase="rest">Rest</div>
+                <div class="phase-step" role="listitem" data-phase="initiating">Initiating</div>
+                <div class="phase-step" role="listitem" data-phase="peak">Peak</div>
+                <div class="phase-step" role="listitem" data-phase="returning">Returning</div>
+              </div>
+              <div class="telemetry-divider" aria-hidden="true"></div>
+              <div class="angles-row">
+                <div class="angle-cell">
+                  <span class="angle-label">L Knee</span>
+                  <span class="angle-val" id="angLKnee">--</span>
+                </div>
+                <div class="angle-cell">
+                  <span class="angle-label">R Knee</span>
+                  <span class="angle-val" id="angRKnee">--</span>
+                </div>
+                <div class="angle-cell">
+                  <span class="angle-label">L Hip</span>
+                  <span class="angle-val" id="angLHip">--</span>
+                </div>
+                <div class="angle-cell">
+                  <span class="angle-label">R Hip</span>
+                  <span class="angle-val" id="angRHip">--</span>
+                </div>
+                <div class="angle-cell">
+                  <span class="angle-label">Torso Tilt</span>
+                  <span class="angle-val" id="angTorso">--</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="inspector-pane" aria-label="Evaluation and trained model bundle">
+            <section class="inspector-section">
+              <div class="panel-head">
+                <h2>Live Evaluation</h2>
+                <span class="engine-tag" id="activeEngineTag">Trained ONNX</span>
+              </div>
+
+              <div class="kpi-row">
+                <div class="kpi-cell">
+                  <span class="kpi-label">Reps</span>
+                  <span class="kpi-value" id="statReps">0</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-label">Quality Score</span>
+                  <span class="kpi-value" id="statScore">--</span>
+                </div>
+              </div>
+
+              <div class="meter-track" aria-hidden="true">
+                <div class="meter-fill" id="qualityMeter"></div>
+              </div>
+
+              <div class="meta-pair-row">
+                <div class="meta-pair">
+                  <span class="meta-label">Current Phase</span>
+                  <span class="meta-value" id="statPhase">Rest</span>
+                </div>
+                <div class="meta-pair">
+                  <span class="meta-label">Reference Match</span>
+                  <span class="meta-value mono" id="statSim">--</span>
+                </div>
+              </div>
+
+              <div class="subhead-row">
+                <h3>Joint Feedback</h3>
+              </div>
+              <div id="feedbackList" class="feedback-list">
+                <p class="empty-inline">No joint deviations detected.</p>
+              </div>
+
+              <p class="disclaimer">
+                <svg class="icon" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M8 7.3v3.5m0-5.4h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+                <span>Research workbench — not for clinical decisions.</span>
+              </p>
+            </section>
+
+            <section class="inspector-section">
+              <div class="panel-head">
+                <h2>Trained Model Bundle</h2>
+              </div>
+              <dl class="env-list">
+                <div class="env-row">
+                  <dt>Status</dt>
+                  <dd id="testBundleStatus">Not loaded</dd>
+                </div>
+                <div class="env-row">
+                  <dt>Version</dt>
+                  <dd class="mono" id="testBundleVersion">--</dd>
+                </div>
+                <div class="env-row">
+                  <dt>Encoder</dt>
+                  <dd class="mono" id="testBundleFile">--</dd>
+                </div>
+                <div class="env-row">
+                  <dt>Skeleton</dt>
+                  <dd class="mono" id="testBundleSkeleton">--</dd>
+                </div>
+              </dl>
+              <div class="action-row bundle-actions">
+                <button type="button" id="btnInspectorReloadBundle" class="btn btn-secondary btn-sm">Reload Bundle</button>
+                <button type="button" id="btnInspectorGoTraining" class="btn btn-secondary btn-sm">Open Training</button>
+              </div>
+            </section>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== TRAINING PAGE ==================== -->
+      <section
+        id="panel-training"
+        class="page"
+        role="tabpanel"
+        aria-labelledby="tab-btn-training"
+        hidden
+      >
+        <div class="window-toolbar toolbar-training">
+          <div class="toolbar-left">
+            <h1>Training</h1>
+            <div class="subview-switch" role="group" aria-label="Training views">
+              <button type="button" class="subview-btn active" aria-current="page">Pipeline</button>
+              <button type="button" class="subview-btn" id="btnSwitchToLabeling">Labeling</button>
+            </div>
+            <div class="session-pill" id="workflowProgressPill">0 of 5 steps done</div>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" id="btnRetryBenchmark" class="btn btn-secondary btn-sm">Refresh Benchmark</button>
+          </div>
+        </div>
+
+        <div class="training-workbench">
+          <div class="workflow-pane">
+            <section class="monitor-banner" aria-label="Agent-operated mode">
+              <div class="monitor-banner-copy">
+                <div class="monitor-banner-title">
+                  <svg class="icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                    <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+                    <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  </svg>
+                  <h2>Agent-Operated Mode</h2>
+                  <span class="badge accent" id="trainingModeBadge">Agent-Operated</span>
+                </div>
+                <p class="monitor-banner-desc" id="trainingModeDesc">AI agents run import, extraction, splits, labeling, and training. Pipeline controls are read-only until you click Manual Override.</p>
+              </div>
+              <button type="button" id="btnTrainingManualOverride" class="btn btn-secondary btn-sm override-toggle-btn" aria-pressed="false">Manual Override</button>
+            </section>
+
+            <section class="monitor-section" aria-labelledby="pipelineStatusHeading">
+              <div class="monitor-section-head">
+                <div class="monitor-title-group">
+                  <h2 id="pipelineStatusHeading">Agent Pipeline Status</h2>
+                  <span class="badge neutral" id="pipelineStepsDoneBadge">0 / 8 done</span>
+                </div>
+                <button type="button" id="btnRefreshPipelineStatus" class="btn btn-secondary btn-sm">Refresh Status</button>
+              </div>
+              <div class="next-action-box" id="pipelineNextActionBox">
+                <div class="next-action-head">
+                  <span class="next-action-label">Next action</span>
+                  <code class="mono next-action-command" id="pipelineNextCommand">Loading...</code>
+                </div>
+                <p class="next-action-explain" id="pipelineNextExplanation">Reading pipeline status from the local workbench server...</p>
+              </div>
+              <div class="pipeline-steps-list" id="pipelineStepsList" role="list" aria-label="Eight agent pipeline steps">
+                <p class="empty-inline padded-empty">Loading pipeline steps...</p>
+              </div>
+            </section>
+
+            <div class="training-stepper horizontal-stepper" aria-label="Manual workflow steps">
+              <div class="panel-head">
+                <h2>Manual Workflow Steps (5)</h2>
+                <span class="mono manual-lock-tag" id="manualWorkflowLockHint">Locked · Managed by agents</span>
+              </div>
+              <ol class="stepper-list" id="workflowStepper">
+                <li>
+                  <button type="button" class="stepper-item is-current" data-jump-step="1">
+                    <span class="stepper-dot" id="stepperDot1">1</span>
+                    <span class="stepper-meta">
+                      <strong>Register seeing model</strong>
+                      <span id="stepperSub1">Not registered</span>
+                    </span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="stepper-item" data-jump-step="2">
+                    <span class="stepper-dot" id="stepperDot2">2</span>
+                    <span class="stepper-meta">
+                      <strong>Import local videos</strong>
+                      <span id="stepperSub2">0 videos</span>
+                    </span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="stepper-item" data-jump-step="3">
+                    <span class="stepper-dot" id="stepperDot3">3</span>
+                    <span class="stepper-meta">
+                      <strong>Extract body dots</strong>
+                      <span id="stepperSub3">0 of 0 done</span>
+                    </span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="stepper-item" data-jump-step="4">
+                    <span class="stepper-dot" id="stepperDot4">4</span>
+                    <span class="stepper-meta">
+                      <strong>Label &amp; split people</strong>
+                      <span id="stepperSub4">0 labels</span>
+                    </span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="stepper-item" data-jump-step="5">
+                    <span class="stepper-dot" id="stepperDot5">5</span>
+                    <span class="stepper-meta">
+                      <strong>Train &amp; export bundle</strong>
+                      <span id="stepperSub5">Waiting</span>
+                    </span>
+                  </button>
+                </li>
+              </ol>
+            </div>
+
+            <article class="wf-section step-card is-current" id="wf-step-1" data-step="1">
+              <button type="button" class="step-head step-toggle" aria-expanded="true" aria-controls="wf-step-1-body" data-step-toggle="1">
+                <div class="step-title-group">
+                  <span class="step-tag">Step 1</span>
+                  <h2>Register a Seeing Model</h2>
+                </div>
+                <span class="step-head-meta">
+                  <span class="step-collapsed-summary mono" id="wfStep1Summary"></span>
+                  <span class="badge neutral" id="wfStep1Badge">Current step</span>
+                  <svg class="icon step-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                </span>
+              </button>
+              <div class="step-body" id="wf-step-1-body">
+                <p class="step-desc">First, choose the local AI file that locates body dots in your videos. motions uses this model to turn video frames into skeleton points.</p>
+                <div class="step-action-bar">
+                  <p class="step-status-copy" id="wfStep1Copy">Checking registered seeing models...</p>
+                  <div class="step-action-controls">
+                    <div id="step1ModelPicker" class="step1-model-picker hidden">
+                      <label for="step1ModelSelect">Active model</label>
+                      <select id="step1ModelSelect" data-agent-lock></select>
+                    </div>
+                    <button type="button" id="btnGoSettingsModel" class="btn btn-primary btn-sm">Open Settings</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <article class="wf-section step-card" id="wf-step-2" data-step="2">
+              <button type="button" class="step-head step-toggle" aria-expanded="true" aria-controls="wf-step-2-body" data-step-toggle="2">
+                <div class="step-title-group">
+                  <span class="step-tag">Step 2</span>
+                  <h2>Import Local Exercise Videos</h2>
+                </div>
+                <span class="step-head-meta">
+                  <span class="step-collapsed-summary mono" id="wfStep2Summary"></span>
+                  <span class="badge neutral" id="wfStep2Badge">Up next</span>
+                  <svg class="icon step-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                </span>
+              </button>
+              <div class="step-body" id="wf-step-2-body">
+                <p class="step-desc">Add exercise recordings from this computer. Tag each clip with an anonymous person ID (like person_01) so the same person is never used for both training and testing.</p>
+
+                <form id="importForm" class="import-grid">
+                  <div class="field field-wide">
+                    <label for="importPath">Local video path</label>
+                    <input type="text" id="importPath" class="input-mono" placeholder="/path/to/clip.mp4" required data-agent-lock />
+                  </div>
+                  <div class="field">
+                    <label for="importPerson">Person ID</label>
+                    <input type="text" id="importPerson" placeholder="person_01" required data-agent-lock />
+                  </div>
+                  <div class="field">
+                    <label for="importExercise">Exercise</label>
+                    <select id="importExercise" data-agent-lock>
+                      <option value="squat">Squat</option>
+                      <option value="glute_bridge">Glute Bridge</option>
+                      <option value="bird_dog">Bird-Dog</option>
+                    </select>
+                  </div>
+                  <div class="field field-action">
+                    <button type="submit" id="btnImportVideo" class="btn btn-primary" data-agent-lock>Import Video</button>
+                  </div>
+                </form>
+                <div id="importError" class="inline-banner error hidden" role="alert"></div>
+                <p id="wfStep2Tip" class="step-tip hidden"></p>
+
+                <div class="subhead-row">
+                  <h3>Imported Videos</h3>
+                  <span class="count-tag" id="videosCount">0</span>
+                </div>
+                <div class="table-wrap">
+                  <table id="videosTable">
+                    <thead>
+                      <tr>
+                        <th>Video ID</th>
+                        <th>File</th>
+                        <th>Person ID</th>
+                        <th>Exercise</th>
+                        <th>Split</th>
+                        <th class="num">Res / FPS</th>
+                        <th class="center">Dots</th>
+                      </tr>
+                    </thead>
+                    <tbody id="videosTbody">
+                      <tr class="skeleton-row"><td colspan="7"><span class="skeleton-line"></span></td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </article>
+
+            <article class="wf-section step-card" id="wf-step-3" data-step="3">
+              <button type="button" class="step-head step-toggle" aria-expanded="true" aria-controls="wf-step-3-body" data-step-toggle="3">
+                <div class="step-title-group">
+                  <span class="step-tag">Step 3</span>
+                  <h2>Extract Body Dots</h2>
+                </div>
+                <span class="step-head-meta">
+                  <span class="step-collapsed-summary mono" id="wfStep3Summary"></span>
+                  <span class="badge neutral" id="wfStep3Badge">Up next</span>
+                  <svg class="icon step-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                </span>
+              </button>
+              <div class="step-body" id="wf-step-3-body">
+                <p class="step-desc">Run your seeing model over each imported video to save a lightweight body-dot file on disk. You only need to do this once per video.</p>
+                <div class="step-action-bar">
+                  <p class="step-status-copy" id="wfStep3Copy">Complete Steps 1 and 2 first.</p>
+                  <button type="button" id="btnExtractAll" class="btn btn-primary btn-sm" disabled data-agent-lock>Extract Body Dots</button>
+                </div>
+              </div>
+            </article>
+
+            <article class="wf-section step-card" id="wf-step-4" data-step="4">
+              <button type="button" class="step-head step-toggle" aria-expanded="true" aria-controls="wf-step-4-body" data-step-toggle="4">
+                <div class="step-title-group">
+                  <span class="step-tag">Step 4</span>
+                  <h2>Label Reps &amp; Separate People</h2>
+                </div>
+                <span class="step-head-meta">
+                  <span class="step-collapsed-summary mono" id="wfStep4Summary"></span>
+                  <span class="badge neutral" id="wfStep4Badge">Up next</span>
+                  <svg class="icon step-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                </span>
+              </button>
+              <div class="step-body" id="wf-step-4-body">
+                <p class="step-desc">Mark a few reps as Good or Needs Work, then split your people into separate training and testing groups so the model is tested fairly on unseen people.</p>
+
+                <div class="step-action-bar">
+                  <div class="step-subblock">
+                    <h3>Label sample reps</h3>
+                    <p class="step-status-copy" id="wfStep4LabelsCopy">0 rep labels saved yet.</p>
+                  </div>
+                  <button type="button" id="btnGoLabeling" class="btn btn-secondary btn-sm">Open Labeling</button>
+                </div>
+
+                <div class="divider" aria-hidden="true"></div>
+
+                <div class="step-action-bar">
+                  <div class="step-subblock">
+                    <h3>Separate training and test people</h3>
+                    <p class="step-status-copy" id="wfStep4SplitCopy">Waiting for imported videos.</p>
+                  </div>
+                  <button type="button" id="btnAutoSplit" class="btn btn-secondary btn-sm" disabled data-agent-lock>Auto-Assign Splits</button>
+                </div>
+                <div id="splitBanner" class="inline-banner info" role="status" aria-live="polite">
+                  Loading person-level split health...
+                </div>
+              </div>
+            </article>
+
+            <article class="wf-section step-card" id="wf-step-5" data-step="5">
+              <button type="button" class="step-head step-toggle" aria-expanded="true" aria-controls="wf-step-5-body" data-step-toggle="5">
+                <div class="step-title-group">
+                  <span class="step-tag">Step 5</span>
+                  <h2>Train, Compare &amp; Export</h2>
+                </div>
+                <span class="step-head-meta">
+                  <span class="step-collapsed-summary mono" id="wfStep5Summary"></span>
+                  <span class="badge neutral" id="wfStep5Badge">Up next</span>
+                  <svg class="icon step-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                </span>
+              </button>
+              <div class="step-body" id="wf-step-5-body">
+                <p class="step-desc">Train the movement model on your labeled reps, compare it against simple angle rules on unseen test people, and export the ready-to-use ONNX bundle.</p>
+
+                <div class="step-action-bar">
+                  <p class="step-status-copy" id="wfStep5Copy">Complete Steps 1–4 before training.</p>
+                  <div class="step-action-controls">
+                    <button type="button" id="btnRunTrain" class="btn btn-primary btn-sm" disabled data-agent-lock>Train &amp; Export Model</button>
+                    <button type="button" id="btnGoTestingTrained" class="btn btn-secondary" disabled>Test Trained Model</button>
+                  </div>
+                </div>
+
+                <div class="subhead-row benchmark-subhead">
+                  <h3>Model Comparison Results</h3>
+                </div>
+                <p class="panel-note">Higher Phase Acc and Quality/Fault F1 are better; lower Rep Error is better. Only adopt a trained model if it beats Rust Angle Rules. Use Refresh Benchmark in the toolbar to reload results.</p>
+                <div class="table-wrap">
+                  <table id="benchmarkTable">
+                    <thead>
+                      <tr>
+                        <th>Model</th>
+                        <th class="num">Labels Used</th>
+                        <th class="num">Phase Acc</th>
+                        <th class="num">Rep Error</th>
+                        <th class="num">Quality F1</th>
+                        <th class="num">Fault F1</th>
+                      </tr>
+                    </thead>
+                    <tbody id="benchmarkTbody">
+                      <tr class="skeleton-row"><td colspan="6"><span class="skeleton-line"></span></td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <aside class="training-dock" aria-label="Agent activity feed and job log">
+            <div class="agent-feed-panel">
+              <div class="panel-head activity-log-head">
+                <h2>Agent Activity Feed</h2>
+                <div class="inline-actions">
+                  <span class="count-tag" id="agentLogCount">0</span>
+                  <button type="button" id="btnRefreshAgentLog" class="btn btn-secondary btn-sm">Refresh</button>
+                </div>
+              </div>
+              <div class="agent-feed-subbar">
+                <span class="feed-live-label"><span class="status-dot connecting" aria-hidden="true"></span>Auto-refresh 4s</span>
+                <span class="mono feed-updated" id="agentLogUpdated">Loading...</span>
+              </div>
+              <div id="agentFeedList" class="agent-feed-list" aria-label="Last 50 agent actions">
+                <p class="empty-inline agent-feed-empty">Loading agent activity...</p>
+              </div>
+            </div>
+
+            <div class="activity-log dock-job-log">
+              <div class="panel-head activity-log-head">
+                <h2>Job Log</h2>
+                <span class="badge neutral" id="jobStatusBadge">Idle</span>
+              </div>
+              <div class="progress-track" aria-hidden="true">
+                <div id="jobProgress" class="progress-fill"></div>
+              </div>
+              <pre id="jobLogs" class="console" aria-live="polite">Ready. Run Step 3 (Extract Body Dots) or Step 5 (Train &amp; Export) to watch live progress here.</pre>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== TRAINING › LABELING SUB-VIEW ==================== -->
+      <section
+        id="panel-labeling"
+        class="page"
+        role="tabpanel"
+        aria-labelledby="tab-btn-labeling"
+        hidden
+      >
+        <div class="window-toolbar toolbar-labeling">
+          <div class="toolbar-left">
+            <h1>Training</h1>
+            <div class="subview-switch" role="group" aria-label="Training views">
+              <button type="button" class="subview-btn" id="btnSwitchToPipeline">Pipeline</button>
+              <button type="button" class="subview-btn active" aria-current="page">Labeling</button>
+            </div>
+            <div class="session-pill" id="labelingSessionPill">Monitor</div>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" id="btnRefreshLabelMonitor" class="btn btn-secondary btn-sm">Refresh Monitor</button>
+          </div>
+        </div>
+
+        <div class="labeling-monitor-topbar">
+          <div class="monitor-banner-copy">
+            <div class="monitor-banner-title">
+              <svg class="icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+                <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <h2>Read-Only Label &amp; Calibration Monitor</h2>
+              <span class="badge accent" id="labelingModeBadge">Read-only</span>
+            </div>
+            <p class="monitor-banner-desc" id="labelingModeDesc">AI agents label reps and calibrate them against expert gold labels. Unlock Manual Override only for emergency overrides or manual clip scoring.</p>
+          </div>
+          <button type="button" id="btnLabelManualOverride" class="btn btn-secondary btn-sm override-toggle-btn" aria-pressed="false">Manual Override</button>
+        </div>
+
+        <div class="queue-summary-strip" id="queueSummaryStrip" role="list" aria-label="Label queue summary">
+          <div class="queue-stat" role="listitem">
+            <span class="queue-stat-label">Total</span>
+            <span class="queue-stat-val" id="qsTotal">0</span>
+          </div>
+          <div class="queue-stat" role="listitem">
+            <span class="queue-stat-label">Pending</span>
+            <span class="queue-stat-val" id="qsPending">0</span>
+          </div>
+          <div class="queue-stat" role="listitem">
+            <span class="queue-stat-label">Leased</span>
+            <span class="queue-stat-val" id="qsLeased">0</span>
+          </div>
+          <div class="queue-stat" role="listitem">
+            <span class="queue-stat-label">Proposed</span>
+            <span class="queue-stat-val" id="qsProposed">0</span>
+          </div>
+          <div class="queue-stat" role="listitem">
+            <span class="queue-stat-label">Accepted</span>
+            <span class="queue-stat-val" id="qsAccepted">0</span>
+          </div>
+          <div class="queue-stat" role="listitem">
+            <span class="queue-stat-label">Disputed</span>
+            <span class="queue-stat-val" id="qsDisputed">0</span>
+          </div>
+          <div class="queue-stat" role="listitem">
+            <span class="queue-stat-label">Gold</span>
+            <span class="queue-stat-val" id="qsGold">0</span>
+          </div>
+        </div>
+
+        <div class="labeling-workbench labeling-monitor-workbench">
+          <div class="label-browser-pane">
+            <div class="browser-head">
+              <div class="panel-head browser-head-row">
+                <h2>Task Card &amp; Label Browser</h2>
+                <span class="count-tag" id="browserCount">0</span>
+              </div>
+              <div class="label-filter-bar" id="labelStatusFilters" role="group" aria-label="Filter by label status">
+                <button type="button" class="filter-btn active" data-label-filter="all" aria-pressed="true">All</button>
+                <button type="button" class="filter-btn" data-label-filter="accepted" aria-pressed="false">Accepted</button>
+                <button type="button" class="filter-btn" data-label-filter="disputed" aria-pressed="false">Disputed</button>
+                <button type="button" class="filter-btn" data-label-filter="proposed" aria-pressed="false">Proposed</button>
+                <button type="button" class="filter-btn" data-label-filter="gold" aria-pressed="false">Gold</button>
+              </div>
+            </div>
+            <div id="repBrowserList" class="rep-browser-list">
+              <p class="empty-inline browser-empty">Loading reps and labels...</p>
+            </div>
+          </div>
+
+          <div class="label-detail-pane">
+            <section class="monitor-section label-detail-section" aria-label="Selected rep task card">
+              <div id="repDetailContent">
+                <p class="empty-inline padded-empty">Select a rep on the left to inspect its task card, code-checked faults, and label submissions.</p>
+              </div>
+            </section>
+
+            <section class="monitor-section calibration-section" aria-labelledby="calibrationHeading">
+              <div class="monitor-section-head">
+                <div class="monitor-title-group">
+                  <h2 id="calibrationHeading">Calibration Against Expert Gold</h2>
+                  <span class="badge neutral" id="calibrationBadge">Not run</span>
+                </div>
+                <button type="button" id="btnRefreshCalibration" class="btn btn-secondary btn-sm">Refresh</button>
+              </div>
+              <div id="calibrationContent">
+                <p class="empty-inline padded-empty">Loading calibration report...</p>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <div id="labelManualOverridePanel" class="labeling-manual-panel hidden" aria-label="Manual clip scoring (Manual Override)">
+          <div class="manual-panel-bar">
+            <div class="manual-panel-fields">
+              <div class="toolbar-field">
+                <label for="labelSourceSelect">Clip</label>
+                <select id="labelSourceSelect">
+                  <option value="">No imported videos yet</option>
+                </select>
+              </div>
+              <div class="toolbar-field">
+                <label for="labelExercise">Exercise</label>
+                <select id="labelExercise">
+                  <option value="squat">Squat</option>
+                  <option value="glute_bridge">Glute Bridge</option>
+                  <option value="bird_dog">Bird-Dog</option>
+                </select>
+              </div>
+              <button type="button" id="btnLabelTogglePlay" class="btn btn-primary btn-sm">
+                <svg class="icon" id="labelPlayIcon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4.5 3.5v9l7-4.5-7-4.5Z" fill="currentColor" />
+                </svg>
+                <span id="labelPlayLabel">Play Clip</span>
+              </button>
+            </div>
+            <span class="manual-panel-note">Manual Override unlocked · labels saved here use source: human, status: accepted.</span>
+          </div>
+          <div class="manual-panel-body">
+            <div class="stage-pane">
+              <div class="stage" id="labelStageViewport">
+                <video id="labelVideo" playsinline muted></video>
+                <canvas id="labelOverlayCanvas" width="640" height="480" aria-label="Labeling skeleton overlay"></canvas>
+
+                <div id="labelStageIdle" class="stage-overlay">
+                  <svg class="stage-icon" viewBox="0 0 24 24" width="40" height="40" fill="none" aria-hidden="true">
+                    <rect x="3" y="5" width="18" height="14" rx="2" stroke="currentColor" stroke-width="1.5" />
+                    <path d="M8 10.5v3M12 9v6M16 8v8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  </svg>
+                  <p class="stage-overlay-title">No clip selected for labeling</p>
+                  <p class="stage-overlay-copy">Import local videos in the Training Pipeline, then choose a clip above to play, scrub, and mark rep start and end times. Skeleton overlays appear whenever body dots have been extracted.</p>
+                  <div class="stage-gate-actions">
+                    <button type="button" id="btnLabelGoPipeline" class="btn btn-primary btn-sm">Import Videos in Pipeline</button>
+                  </div>
+                </div>
+
+                <div id="labelStageLoading" class="stage-overlay hidden" role="status" aria-live="polite">
+                  <span class="spinner" aria-hidden="true"></span>
+                  <p class="stage-overlay-title" id="labelStageLoadingText">Loading clip preview</p>
+                </div>
+              </div>
+
+              <div id="labelStageError" class="inline-banner error hidden" role="alert"></div>
+
+              <div class="label-transport-dock" aria-label="Clip timeline">
+                <input type="range" id="labelScrubber" class="label-scrubber" min="0" max="1000" value="0" aria-label="Clip timeline scrubber" disabled />
+                <span id="labelTimeReadout" class="mono label-time-readout">0.0s / 0.0s</span>
+              </div>
+            </div>
+
+            <aside class="inspector-pane" aria-label="Clinician rep scoring">
+              <section class="inspector-section">
+                <div class="panel-head">
+                  <h2>Clinician Rep Scoring</h2>
+                  <span class="mono clip-range" id="clipRange">0.0s – 0.0s</span>
+                </div>
+
+                <div class="action-row">
+                  <button type="button" id="btnMarkStart" class="btn btn-secondary btn-sm">Mark Start</button>
+                  <button type="button" id="btnMarkEnd" class="btn btn-secondary btn-sm">Mark End</button>
+                  <label class="inline-check" for="chkLoopClip">
+                    <input type="checkbox" id="chkLoopClip" />
+                    <span>Loop clip</span>
+                  </label>
+                </div>
+
+                <div class="segmented" role="group" aria-label="Rep form quality">
+                  <button type="button" id="btnGood" class="seg-btn quality-btn active" data-q="good" aria-pressed="true">Good</button>
+                  <button type="button" id="btnNeedsWork" class="seg-btn quality-btn" data-q="needs_work" aria-pressed="false">Needs Work</button>
+                </div>
+
+                <fieldset class="chip-fieldset">
+                  <legend>Off body parts (optional)</legend>
+                  <div class="chip-group" id="faultChips">
+                    <label class="chip"><input type="checkbox" value="left_knee" /><span>Left Knee</span></label>
+                    <label class="chip"><input type="checkbox" value="right_knee" /><span>Right Knee</span></label>
+                    <label class="chip"><input type="checkbox" value="left_hip" /><span>Left Hip</span></label>
+                    <label class="chip"><input type="checkbox" value="right_hip" /><span>Right Hip</span></label>
+                    <label class="chip"><input type="checkbox" value="left_shoulder" /><span>Left Shoulder</span></label>
+                    <label class="chip"><input type="checkbox" value="right_shoulder" /><span>Right Shoulder</span></label>
+                    <label class="chip"><input type="checkbox" value="torso" /><span>Torso</span></label>
+                  </div>
+                </fieldset>
+
+                <div class="field">
+                  <label for="labelNotes">Clinician note</label>
+                  <input type="text" id="labelNotes" placeholder="Optional observation for this rep" />
+                </div>
+
+                <div id="labelError" class="inline-banner error hidden" role="alert"></div>
+
+                <button type="button" id="btnSaveLabel" class="btn btn-primary full-width">Save Rep Label</button>
+
+                <div class="subhead-row saved-subhead">
+                  <h3>Saved Rep Labels</h3>
+                  <span class="count-tag" id="labelsCount">0</span>
+                </div>
+                <div id="savedLabels" class="saved-labels-list">
+                  <p class="empty-inline">No rep labels saved yet.</p>
+                </div>
+              </section>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SETTINGS PAGE ==================== -->
+      <section
+        id="panel-settings"
+        class="page"
+        role="tabpanel"
+        aria-labelledby="tab-btn-settings"
+        hidden
+      >
+        <div class="window-toolbar">
+          <div class="toolbar-left">
+            <h1>Preferences</h1>
+            <span class="badge neutral" id="settingsDirtyBadge">Saved</span>
+          </div>
+          <div class="header-actions">
+            <button type="button" id="btnSettingsManualEdit" class="btn btn-secondary btn-sm override-toggle-btn" aria-pressed="false">Manual Edit</button>
+            <button type="button" id="btnResetSettings" class="btn btn-secondary btn-sm">Reset Defaults</button>
+            <button type="button" id="btnSaveSettings" class="btn btn-primary btn-sm">Save Settings</button>
+          </div>
+        </div>
+
+        <div class="settings-workbench">
+          <nav class="settings-nav" aria-label="Preference categories">
+            <button type="button" class="settings-nav-item active" data-pref-target="pref-models">Seeing Models</button>
+            <button type="button" class="settings-nav-item" data-pref-target="pref-bridge">Bridge &amp; Uncertainty</button>
+            <button type="button" class="settings-nav-item" data-pref-target="pref-tracker">Tracker &amp; Training</button>
+            <button type="button" class="settings-nav-item" data-pref-target="pref-bundle">ONNX Bundle</button>
+            <button type="button" class="settings-nav-item" data-pref-target="pref-env">Environment</button>
+          </nav>
+
+          <div class="settings-detail">
+            <div class="settings-lock-banner" id="settingsLockBanner" role="status" aria-live="polite">
+              <svg class="icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+                <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <span id="settingsLockText">Settings are managed by AI agents. Unlock Manual Edit for emergency changes.</span>
+            </div>
+            <div id="settingsBanner" class="inline-banner info hidden" role="status" aria-live="polite"></div>
+
+            <div class="settings-detail-inner">
+              <!-- Seeing models registration lives OUTSIDE settingsForm (never nest forms). -->
+              <section class="pref-section" id="pref-models" aria-labelledby="pref-models-title">
+                <div class="panel-head">
+                  <h2 id="pref-models-title">Seeing Models &amp; Local Registration</h2>
+                  <span class="badge neutral">Pose ONNX</span>
+                </div>
+                <p class="panel-note">Registers the local Apache-2.0 .onnx file that finds body dots in your videos (needed for Steps 3 and 5).</p>
+
+                <div class="pref-row" id="activeModelRow">
+                  <div class="pref-copy">
+                    <label for="activeModelSelect">Active seeing model</label>
+                    <p class="field-help">Used for Step 3 dot extraction and Step 5 export. Switch here whenever more than one model is installed.</p>
+                  </div>
+                  <div class="pref-control">
+                    <select id="activeModelSelect" class="model-select" disabled>
+                      <option value="">No models installed</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="modelsList" class="models-list">
+                  <p class="empty-inline">Loading registered models...</p>
+                </div>
+
+                <h3>Download Recommended Seeing Models</h3>
+                <p class="field-note">Commercially clean Apache-2.0 ONNX models verified by SHA-256 checksum after download.</p>
+                <div id="downloadableModelsList" class="models-list"></div>
+
+                <div id="modelDownloadWrap" class="download-progress-wrap hidden" role="status" aria-live="polite">
+                  <div class="download-progress-head">
+                    <span id="modelDownloadStatus">Downloading seeing model...</span>
+                    <span id="modelDownloadPct" class="mono">0%</span>
+                  </div>
+                  <div class="progress-track" aria-hidden="true">
+                    <div id="modelDownloadProgress" class="progress-fill"></div>
+                  </div>
+                </div>
+
+                <form id="registerModelForm" class="register-grid">
+                  <div class="field">
+                    <label for="regModelId">Model ID</label>
+                    <input type="text" id="regModelId" placeholder="rtmo_s_local" aria-describedby="help-regModelId" required />
+                    <p class="field-help" id="help-regModelId">Short label saved inside dot tables.</p>
+                  </div>
+                  <div class="field field-wide">
+                    <label for="regModelPath">Local ONNX path</label>
+                    <input type="text" id="regModelPath" class="input-mono" placeholder="/path/to/pose.onnx" aria-describedby="help-regModelPath" required />
+                    <p class="field-help" id="help-regModelPath">Full path on this machine to your .onnx file.</p>
+                  </div>
+                  <div class="field field-action">
+                    <button type="submit" id="btnRegisterModel" class="btn btn-secondary">Register</button>
+                  </div>
+                </form>
+                <div id="modelError" class="inline-banner error hidden" role="alert"></div>
+              </section>
+
+              <form id="settingsForm">
+                <section class="pref-section" id="pref-bridge" aria-labelledby="pref-bridge-title">
+                  <div class="panel-head">
+                    <h2 id="pref-bridge-title">Bridge Window &amp; Uncertainty Gate</h2>
+                    <span class="badge neutral">motions-core</span>
+                  </div>
+                  <p class="panel-note">Controls how raw body dots are turned into fixed time windows, and when motions pauses scoring to show "NOT SURE" instead of guessing.</p>
+
+                  <div class="pref-rows">
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setWindowMs">Window duration (ms)</label>
+                        <p class="field-help" id="help-setWindowMs">How much recent movement is watched at once (5000 ms = 5 seconds for slow physio reps).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setWindowMs" min="500" max="30000" step="100" aria-describedby="help-setWindowMs" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setNumSteps">Resampled steps (T)</label>
+                        <p class="field-help" id="help-setNumSteps">Evenly spaced time slices per window so 15 fps and 60 fps cameras look the same.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setNumSteps" min="5" max="300" step="1" aria-describedby="help-setNumSteps" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setSampleHz">Sample rate (Hz)</label>
+                        <p class="field-help" id="help-setSampleHz">Target snapshots per second inside the window (Steps divided by seconds).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setSampleHz" min="1" max="60" step="0.5" aria-describedby="help-setSampleHz" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setStrideMs">Live stride (ms)</label>
+                        <p class="field-help" id="help-setStrideMs">How often live scoring updates during playback (100 ms = 10 updates per second).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setStrideMs" min="20" max="2000" step="10" aria-describedby="help-setStrideMs" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMinKpScore">Min keypoint confidence</label>
+                        <p class="field-help" id="help-setMinKpScore">Minimum certainty (0–1) for a body dot to count. Raise to ignore shaky dots.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMinKpScore" min="0" max="1" step="0.05" aria-describedby="help-setMinKpScore" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMinCoreVis">Min core visibility</label>
+                        <p class="field-help" id="help-setMinCoreVis">Share of main torso and limb dots that must be visible before showing "NOT SURE".</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMinCoreVis" min="0.05" max="1" step="0.05" aria-describedby="help-setMinCoreVis" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setEdgeMargin">Edge clip margin (%)</label>
+                        <p class="field-help" id="help-setEdgeMargin">Border strip along video edges. Limbs entering this zone trigger "NOT SURE".</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setEdgeMargin" min="0" max="25" step="0.5" aria-describedby="help-setEdgeMargin" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMaxTiltDeg">Max camera tilt (°)</label>
+                        <p class="field-help" id="help-setMaxTiltDeg">Maximum sideways camera angle allowed before asking you to straighten it.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMaxTiltDeg" min="1" max="90" step="1" aria-describedby="help-setMaxTiltDeg" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMaxJump">Max step jump (norm)</label>
+                        <p class="field-help" id="help-setMaxJump">Largest frame-to-frame jump allowed before flagging sudden glitches or limb swaps.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMaxJump" min="0.1" max="5" step="0.1" aria-describedby="help-setMaxJump" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMinScalePx">Min person scale (px)</label>
+                        <p class="field-help" id="help-setMinScalePx">Smallest body height (pixels) accepted; triggers "NOT SURE" if too far away.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMinScalePx" min="1" max="500" step="1" aria-describedby="help-setMinScalePx" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setScaleFloorPx">Scale safety floor (px)</label>
+                        <p class="field-help" id="help-setScaleFloorPx">Prevents math distortion when bending toward the camera. Must stay at or below Min person scale.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setScaleFloorPx" min="1" max="500" step="1" aria-describedby="help-setScaleFloorPx" required />
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="pref-section" id="pref-tracker" aria-labelledby="pref-tracker-title">
+                  <div class="panel-head">
+                    <h2 id="pref-tracker-title">Person Tracker &amp; Training Defaults</h2>
+                  </div>
+                  <p class="panel-note">Controls how motions stays locked onto one patient during video extraction, plus defaults used in Step 4 splits and Step 5 training.</p>
+
+                  <div class="pref-rows">
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setRedetectInterval">Detector refresh (frames)</label>
+                        <p class="field-help" id="help-setRedetectInterval">Re-checks the full frame for the person every N frames; tracks the crop in between for speed.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setRedetectInterval" min="1" max="300" step="1" aria-describedby="help-setRedetectInterval" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMinDetScore">Min detection score</label>
+                        <p class="field-help" id="help-setMinDetScore">Minimum certainty (0–1) required to lock onto a detected person and ignore background noise.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMinDetScore" min="0.05" max="1" step="0.05" aria-describedby="help-setMinDetScore" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setCropPad">Crop padding (%)</label>
+                        <p class="field-help" id="help-setCropPad">Extra space kept around the person's box so moving arms and legs stay inside the frame.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setCropPad" min="0" max="100" step="1" aria-describedby="help-setCropPad" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMaxMissed">Max missed frames</label>
+                        <p class="field-help" id="help-setMaxMissed">Frames a person can vanish before the tracker resets and searches the full screen.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMaxMissed" min="1" max="120" step="1" aria-describedby="help-setMaxMissed" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setEpochs">Default training epochs</label>
+                        <p class="field-help" id="help-setEpochs">Full passes over your labeled reps during Step 5 training. More passes take longer.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setEpochs" min="1" max="200" step="1" aria-describedby="help-setEpochs" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setDefaultEngine">Default judging engine</label>
+                        <p class="field-help" id="help-setDefaultEngine">Which judge opens first on Testing: your trained ONNX bundle or built-in Angle Rules.</p>
+                      </div>
+                      <div class="pref-control">
+                        <select id="setDefaultEngine" aria-describedby="help-setDefaultEngine">
+                          <option value="baseline">Rust Angle Rules</option>
+                          <option value="onnx">ONNX Judging Bundle</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setTrainRatio">Train split ratio</label>
+                        <p class="field-help" id="help-setTrainRatio">Share of people used to teach the model (0–1). Remaining people go to validation and test.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setTrainRatio" min="0" max="1" step="0.05" aria-describedby="help-setTrainRatio" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setValRatio">Validation split ratio</label>
+                        <p class="field-help" id="help-setValRatio">Share of people held out for tuning (0–1). Train plus Validation must be 1.0 or less.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setValRatio" min="0" max="1" step="0.05" aria-describedby="help-setValRatio" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setSplitSeed">Split seed</label>
+                        <p class="field-help" id="help-setSplitSeed">Fixed number so Auto-Assign Splits creates the exact same person groups every time.</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setSplitSeed" min="0" step="1" aria-describedby="help-setSplitSeed" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setConsensusMinVotes">Agent label consensus votes</label>
+                        <p class="field-help" id="help-setConsensusMinVotes">Independent model votes a rep label needs before consensus accepts or disputes it (1–5).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setConsensusMinVotes" min="1" max="5" step="1" aria-describedby="help-setConsensusMinVotes" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setLabelLeaseSecs">Label task lease (seconds)</label>
+                        <p class="field-help" id="help-setLabelLeaseSecs">How long one agent holds a task card before another agent can claim it (30–3600 seconds).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setLabelLeaseSecs" min="30" max="3600" step="30" aria-describedby="help-setLabelLeaseSecs" required />
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="pref-section" id="pref-bundle" aria-labelledby="pref-bundle-title">
+                  <div class="panel-head">
+                    <h2 id="pref-bundle-title">Shipping Bundle &amp; Verification</h2>
+                    <div class="inline-actions">
+                      <button type="button" id="btnVerifyBundle" class="btn btn-secondary btn-sm">Verify Bundle</button>
+                      <button type="button" id="btnReloadBundle" class="btn btn-secondary btn-sm">Reload ONNX</button>
+                    </div>
+                  </div>
+                  <p class="panel-note">Folder holding exported manifest.json and .onnx models. Verify checks SHA-256 fingerprints and runs a smoke test; Reload loads it for live scoring.</p>
+                  <div class="pref-row pref-row-path">
+                    <div class="pref-copy">
+                      <label for="setBundleDir">Bundle directory path</label>
+                      <p class="field-help" id="help-setBundleDir">Folder where Step 5 writes exported models and live ONNX mode loads from.</p>
+                    </div>
+                    <div class="pref-control-path">
+                      <input type="text" id="setBundleDir" class="input-mono" placeholder="bundle" aria-describedby="help-setBundleDir" required />
+                    </div>
+                  </div>
+                  <pre id="bundleStatus" class="bundle-pre" aria-live="polite">No bundle verification run yet.</pre>
+                </section>
+
+                <section class="pref-section" id="pref-env" aria-labelledby="pref-env-title">
+                  <div class="panel-head">
+                    <h2 id="pref-env-title">Local Environment &amp; Privacy</h2>
+                    <span class="badge ok">Local only</span>
+                  </div>
+                  <p class="panel-note">Read-only check of local storage paths. Videos and dot tables stay strictly on this computer.</p>
+                  <dl class="env-list">
+                    <div class="env-row"><dt>Bridge version</dt><dd class="mono" id="envBridgeVer">--</dd></div>
+                    <div class="env-row"><dt>Local data dir</dt><dd class="mono" id="envDataDir">--</dd></div>
+                    <div class="env-row"><dt>ONNX bundle</dt><dd id="envBundleState">--</dd></div>
+                    <div class="env-row"><dt>Video uploads</dt><dd>Disabled (stays on device)</dd></div>
+                  </dl>
+                </section>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ==================== BOTTOM STATUS BAR ==================== -->
+    <footer class="statusbar">
+      <div class="statusbar-left">
+        <div class="status-health" id="healthIndicator" aria-live="polite">
+          <span class="status-dot connecting" id="healthDot" aria-hidden="true"></span>
+          <span id="healthText">Connecting</span>
+        </div>
+        <span class="statusbar-divider" aria-hidden="true"></span>
+        <span class="statusbar-privacy">Local only · On-device processing</span>
+      </div>
+      <div class="statusbar-right">
+        <span>Alt+1–4 Views · Ctrl+B Sidebar · Space Play/Stop · [ ] Mark Rep</span>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toastRegion" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,526 @@
+//! Pluggable 1-stage and 2-stage pose estimation backends over ONNX Runtime (`ort`).
+
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use motions_core::{
+    BoundingBox, CoordinateSpace, DetectionCandidate, DotTable, DotTableFrame, DotTableHeader,
+    Keypoint, PersonTracker, SkeletonId, TrackerConfig,
+};
+use ort::session::Session;
+use ort::value::{Tensor, TensorElementType, ValueType};
+use serde::{Deserialize, Serialize};
+
+use crate::checksum::sha256_file;
+use crate::video::{
+    DecodedFrame, crop_and_resize_rgb, letterbox_rgb, read_video_frames, rgb_to_nchw_f32,
+};
+
+/// Provenance metadata recorded into every emitted dot table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoseModelInfo {
+    pub model_id: String,
+    pub model_version: String,
+    pub skeleton_id: SkeletonId,
+    pub pose_sha256: String,
+    pub detector_model_id: Option<String>,
+    pub detector_sha256: Option<String>,
+}
+
+/// Output of one frame's pose inference step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoseFrameResult {
+    pub detections: Vec<DetectionCandidate>,
+    pub ran_detector: bool,
+    pub inference_ms: f32,
+}
+
+/// Unified interface implemented by 1-stage and 2-stage ONNX pose backends.
+pub trait PoseBackend: Send {
+    fn info(&self) -> &PoseModelInfo;
+    fn infer_frame(
+        &mut self,
+        frame: &DecodedFrame,
+        hint_crop: Option<BoundingBox>,
+    ) -> Result<PoseFrameResult>;
+}
+
+/// Output tensor decoding format for 1-stage ONNX pose models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OneStageFormat {
+    /// RTMO-style `[1, N, 5]` boxes + `[1, N, K, 3]` keypoints (falls back to `[1, K, 3]`).
+    RtmoCoco17,
+    /// MoveNet-style `[1, 1, 17, 3]` normalized `[y, x, score]`.
+    MoveNet17,
+    /// Direct `[1, K, 3]` normalized `[x, y, score]`.
+    SimpleKeypoints,
+}
+
+/// One-stage ONNX Runtime pose backend (e.g., RTMO or MoveNet).
+pub struct OneStageOnnxPoseBackend {
+    info: PoseModelInfo,
+    session: Session,
+    input_w: usize,
+    input_h: usize,
+    format: OneStageFormat,
+}
+
+impl OneStageOnnxPoseBackend {
+    pub fn load(
+        model_path: &Path,
+        model_id: &str,
+        model_version: &str,
+        skeleton_id: SkeletonId,
+        input_w: usize,
+        input_h: usize,
+        format: OneStageFormat,
+    ) -> Result<Self> {
+        let sha = sha256_file(model_path)?;
+        let session = crate::ort_err(
+            crate::ort_err(
+                crate::ort_err(Session::builder(crate::ort_env()))?
+                    .with_intra_threads(4),
+            )?
+            .commit_from_file(model_path),
+        )
+        .with_context(|| format!("load pose ONNX model: {}", model_path.display()))?;
+
+        Ok(Self {
+            info: PoseModelInfo {
+                model_id: model_id.to_string(),
+                model_version: model_version.to_string(),
+                skeleton_id,
+                pose_sha256: sha,
+                detector_model_id: None,
+                detector_sha256: None,
+            },
+            session,
+            input_w: input_w.max(16),
+            input_h: input_h.max(16),
+            format,
+        })
+    }
+}
+
+impl PoseBackend for OneStageOnnxPoseBackend {
+    fn info(&self) -> &PoseModelInfo {
+        &self.info
+    }
+
+    fn infer_frame(
+        &mut self,
+        frame: &DecodedFrame,
+        _hint_crop: Option<BoundingBox>,
+    ) -> Result<PoseFrameResult> {
+        let start = Instant::now();
+        let (letterboxed, transform) = letterbox_rgb(
+            &frame.rgb24,
+            frame.width as usize,
+            frame.height as usize,
+            self.input_w,
+            self.input_h,
+        );
+        let (is_nhwc, elem_ty) = match self.session.inputs().first().map(|i| i.dtype()) {
+            Some(ValueType::Tensor { ty, shape, .. }) => {
+                let is_nhwc = shape.get(3) == Some(&3)
+                    || (self.format == OneStageFormat::MoveNet17
+                        && shape.len() == 4
+                        && shape[3] == 3);
+                (is_nhwc, *ty)
+            }
+            _ => (false, TensorElementType::Float32),
+        };
+        let outputs = if is_nhwc {
+            match elem_ty {
+                TensorElementType::Int32 => {
+                    let data_i32: Vec<i32> = letterboxed.iter().map(|&b| i32::from(b)).collect();
+                    let input =
+                        Tensor::from_array(([1usize, self.input_h, self.input_w, 3], data_i32))
+                            .context("build pose NHWC int32 input tensor")?;
+                    self.session
+                        .run(ort::inputs![input])
+                        .context("run 1-stage pose inference")?
+                }
+                TensorElementType::Uint8 => {
+                    let input =
+                        Tensor::from_array(([1usize, self.input_h, self.input_w, 3], letterboxed))
+                            .context("build pose NHWC uint8 input tensor")?;
+                    self.session
+                        .run(ort::inputs![input])
+                        .context("run 1-stage pose inference")?
+                }
+                _ => {
+                    let data_f32: Vec<f32> = letterboxed.iter().map(|&b| f32::from(b)).collect();
+                    let input =
+                        Tensor::from_array(([1usize, self.input_h, self.input_w, 3], data_f32))
+                            .context("build pose NHWC float32 input tensor")?;
+                    self.session
+                        .run(ort::inputs![input])
+                        .context("run 1-stage pose inference")?
+                }
+            }
+        } else {
+            let nchw = rgb_to_nchw_f32(&letterboxed, self.input_w, self.input_h);
+            let input = Tensor::from_array(([1usize, 3, self.input_h, self.input_w], nchw))
+                .context("build pose input tensor")?;
+            self.session
+                .run(ort::inputs![input])
+                .context("run 1-stage pose inference")?
+        };
+
+        let k_expected = self.info.skeleton_id.num_joints();
+        let mut detections = Vec::new();
+
+        if outputs.len() >= 2 && self.format == OneStageFormat::RtmoCoco17 {
+            let (det_shape, det_data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .context("extract RTMO dets tensor")?;
+            let (_kp_shape, kp_data) = outputs[1]
+                .try_extract_tensor::<f32>()
+                .context("extract RTMO keypoints tensor")?;
+            let n_det = det_shape.get(1).copied().unwrap_or(0).max(0) as usize;
+            for i in 0..n_det {
+                let d_base = i * 5;
+                if d_base + 4 >= det_data.len() {
+                    break;
+                }
+                let score = det_data[d_base + 4];
+                if score < 0.25 {
+                    continue;
+                }
+                let p1 = transform.unletterbox_point(det_data[d_base], det_data[d_base + 1]);
+                let p2 = transform.unletterbox_point(det_data[d_base + 2], det_data[d_base + 3]);
+                let mut kps = Vec::with_capacity(k_expected);
+                let kp_base = i * k_expected * 3;
+                for k in 0..k_expected {
+                    let o = kp_base + k * 3;
+                    if o + 2 < kp_data.len() {
+                        let pt = transform.unletterbox_point(kp_data[o], kp_data[o + 1]);
+                        kps.push(Keypoint::new(pt[0], pt[1], kp_data[o + 2]));
+                    } else {
+                        kps.push(Keypoint::new(0.0, 0.0, 0.0));
+                    }
+                }
+                detections.push(DetectionCandidate {
+                    bbox: BoundingBox::new(p1[0], p1[1], p2[0], p2[1], score),
+                    keypoints: Some(kps),
+                });
+            }
+        } else {
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .context("extract 1-stage keypoints tensor")?;
+            let mut kps = Vec::with_capacity(k_expected);
+            let is_yxs = self.format == OneStageFormat::MoveNet17
+                || (shape.len() == 4 && shape[2] == 17 && shape[3] == 3);
+            for k in 0..k_expected {
+                let o = k * 3;
+                if o + 2 < data.len() {
+                    let (nx, ny, s) = if is_yxs {
+                        (data[o + 1], data[o], data[o + 2])
+                    } else {
+                        (data[o], data[o + 1], data[o + 2])
+                    };
+                    let lx = nx.clamp(0.0, 1.0) * self.input_w as f32;
+                    let ly = ny.clamp(0.0, 1.0) * self.input_h as f32;
+                    let pt = transform.unletterbox_point(lx, ly);
+                    kps.push(Keypoint::new(pt[0], pt[1], s.clamp(0.0, 1.0)));
+                } else {
+                    kps.push(Keypoint::new(0.0, 0.0, 0.0));
+                }
+            }
+            let bbox = bbox_from_kps(&kps, frame.width as f32, frame.height as f32);
+            detections.push(DetectionCandidate {
+                bbox,
+                keypoints: Some(kps),
+            });
+        }
+
+        Ok(PoseFrameResult {
+            detections,
+            ran_detector: false,
+            inference_ms: start.elapsed().as_secs_f32() * 1000.0,
+        })
+    }
+}
+
+/// Two-stage top-down ONNX Runtime pose backend (person detector + crop pose model).
+///
+/// Reuses `hint_crop` on intermediate frames to skip the detector for speed.
+pub struct TwoStageOnnxPoseBackend {
+    info: PoseModelInfo,
+    detector_session: Session,
+    pose_session: Session,
+    det_w: usize,
+    det_h: usize,
+    pose_w: usize,
+    pose_h: usize,
+}
+
+impl TwoStageOnnxPoseBackend {
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        detector_path: &Path,
+        detector_id: &str,
+        pose_path: &Path,
+        pose_id: &str,
+        pose_version: &str,
+        skeleton_id: SkeletonId,
+        det_w: usize,
+        det_h: usize,
+        pose_w: usize,
+        pose_h: usize,
+    ) -> Result<Self> {
+        let det_sha = sha256_file(detector_path)?;
+        let pose_sha = sha256_file(pose_path)?;
+
+        let detector_session = crate::ort_err(
+            crate::ort_err(
+                crate::ort_err(Session::builder(crate::ort_env()))?
+                    .with_intra_threads(4),
+            )?
+            .commit_from_file(detector_path),
+        )
+        .with_context(|| format!("load detector ONNX: {}", detector_path.display()))?;
+        let pose_session = crate::ort_err(
+            crate::ort_err(
+                crate::ort_err(Session::builder(crate::ort_env()))?
+                    .with_intra_threads(4),
+            )?
+            .commit_from_file(pose_path),
+        )
+        .with_context(|| format!("load top-down pose ONNX: {}", pose_path.display()))?;
+
+        Ok(Self {
+            info: PoseModelInfo {
+                model_id: pose_id.to_string(),
+                model_version: pose_version.to_string(),
+                skeleton_id,
+                pose_sha256: pose_sha,
+                detector_model_id: Some(detector_id.to_string()),
+                detector_sha256: Some(det_sha),
+            },
+            detector_session,
+            pose_session,
+            det_w: det_w.max(16),
+            det_h: det_h.max(16),
+            pose_w: pose_w.max(16),
+            pose_h: pose_h.max(16),
+        })
+    }
+}
+
+impl PoseBackend for TwoStageOnnxPoseBackend {
+    fn info(&self) -> &PoseModelInfo {
+        &self.info
+    }
+
+    fn infer_frame(
+        &mut self,
+        frame: &DecodedFrame,
+        hint_crop: Option<BoundingBox>,
+    ) -> Result<PoseFrameResult> {
+        let start = Instant::now();
+        let fw = frame.width as f32;
+        let fh = frame.height as f32;
+
+        let (crop, ran_detector) = if let Some(hint) = hint_crop {
+            (hint, false)
+        } else {
+            let (lb, transform) =
+                letterbox_rgb(&frame.rgb24, frame.width as usize, frame.height as usize, self.det_w, self.det_h);
+            let nchw = rgb_to_nchw_f32(&lb, self.det_w, self.det_h);
+            let input = Tensor::from_array(([1usize, 3, self.det_h, self.det_w], nchw))?;
+            let outputs = self.detector_session.run(ort::inputs![input])?;
+            let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+            let detected = if data.len() >= 5 {
+                let p1 = transform.unletterbox_point(data[0], data[1]);
+                let p2 = transform.unletterbox_point(data[2], data[3]);
+                BoundingBox::new(p1[0], p1[1], p2[0], p2[1], data[4].clamp(0.0, 1.0))
+            } else {
+                BoundingBox::new(0.0, 0.0, fw, fh, 0.5)
+            };
+            (detected, true)
+        };
+
+        let cropped = crop_and_resize_rgb(
+            &frame.rgb24,
+            frame.width as usize,
+            frame.height as usize,
+            crop,
+            self.pose_w,
+            self.pose_h,
+        );
+        let nchw = rgb_to_nchw_f32(&cropped, self.pose_w, self.pose_h);
+        let input = Tensor::from_array(([1usize, 3, self.pose_h, self.pose_w], nchw))?;
+        let outputs = self.pose_session.run(ort::inputs![input])?;
+
+        let k_expected = self.info.skeleton_id.num_joints();
+        let cw = crop.width().max(1.0);
+        let ch = crop.height().max(1.0);
+        let mut kps = Vec::with_capacity(k_expected);
+
+        if outputs.len() >= 2 {
+            // SimCC output: simcc_x [1, K, W*2], simcc_y [1, K, H*2]
+            let (sx_shape, sx_data) = outputs[0].try_extract_tensor::<f32>()?;
+            let (sy_shape, sy_data) = outputs[1].try_extract_tensor::<f32>()?;
+            let wx = sx_shape.get(2).copied().unwrap_or(1).max(1) as usize;
+            let wy = sy_shape.get(2).copied().unwrap_or(1).max(1) as usize;
+            for k in 0..k_expected {
+                let (ix, vx) = argmax(&sx_data[k * wx..((k + 1) * wx).min(sx_data.len())]);
+                let (iy, vy) = argmax(&sy_data[k * wy..((k + 1) * wy).min(sy_data.len())]);
+                let px = crop.x1 + (ix as f32 / wx as f32) * cw;
+                let py = crop.y1 + (iy as f32 / wy as f32) * ch;
+                let score = ((vx + vy) * 0.5).clamp(0.0, 1.0);
+                kps.push(Keypoint::new(px, py, score));
+            }
+        } else {
+            let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+            for k in 0..k_expected {
+                let o = k * 3;
+                if o + 2 < data.len() {
+                    let px = crop.x1 + data[o].clamp(0.0, 1.0) * cw;
+                    let py = crop.y1 + data[o + 1].clamp(0.0, 1.0) * ch;
+                    kps.push(Keypoint::new(px, py, data[o + 2].clamp(0.0, 1.0)));
+                } else {
+                    kps.push(Keypoint::new(0.0, 0.0, 0.0));
+                }
+            }
+        }
+
+        Ok(PoseFrameResult {
+            detections: vec![DetectionCandidate {
+                bbox: crop,
+                keypoints: Some(kps),
+            }],
+            ran_detector,
+            inference_ms: start.elapsed().as_secs_f32() * 1000.0,
+        })
+    }
+}
+
+/// Runs `ffmpeg` decoding, single-patient tracking (skipping the detector between
+/// refreshes), and emits a validated checksummed [`DotTable`].
+pub fn extract_dot_table(
+    video_path: &Path,
+    video_id: &str,
+    person_id: &str,
+    backend: &mut dyn PoseBackend,
+    tracker_cfg: TrackerConfig,
+    max_frames: Option<usize>,
+) -> Result<(DotTable, f32, usize)> {
+    let (meta, decoded_frames) = read_video_frames(video_path, max_frames)?;
+    if decoded_frames.is_empty() {
+        bail!("no video frames decoded from {}", video_path.display());
+    }
+
+    let info = backend.info().clone();
+    let mut tracker = PersonTracker::new(tracker_cfg);
+    let mut hint_crop: Option<BoundingBox> = None;
+    let mut rows = Vec::with_capacity(decoded_frames.len());
+    let mut total_ms = 0.0f32;
+    let mut skipped_detector_frames = 0usize;
+
+    for frame in &decoded_frames {
+        let res = backend.infer_frame(frame, hint_crop)?;
+        total_ms += res.inference_ms;
+        if !res.ran_detector && info.detector_model_id.is_some() {
+            skipped_detector_frames += 1;
+        }
+
+        let update = tracker.update(&res.detections, frame.width, frame.height);
+        hint_crop = if update.should_run_detector {
+            None
+        } else {
+            update.next_crop_box
+        };
+
+        let keypoints = update
+            .selected_index
+            .and_then(|idx| res.detections.get(idx))
+            .and_then(|d| d.keypoints.clone())
+            .unwrap_or_else(|| vec![Keypoint::new(0.0, 0.0, 0.0); info.skeleton_id.num_joints()]);
+
+        rows.push(DotTableFrame {
+            frame_index: frame.frame_index,
+            timestamp_ms: frame.timestamp_ms,
+            person_bbox: update.bbox,
+            keypoints,
+        });
+    }
+
+    let header = DotTableHeader {
+        video_id: video_id.to_string(),
+        person_id: person_id.to_string(),
+        source_fps: meta.fps,
+        width: meta.width,
+        height: meta.height,
+        duration_ms: meta
+            .duration_ms
+            .max(rows.last().map_or(0, |r| r.timestamp_ms)),
+        skeleton_id: info.skeleton_id,
+        joint_names: info
+            .skeleton_id
+            .joint_names()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        coordinate_space: CoordinateSpace::Pixels,
+        pose_model_id: info.model_id,
+        pose_model_version: info.model_version,
+        pose_model_sha256: info.pose_sha256,
+        detector_model_id: info.detector_model_id,
+        detector_model_sha256: info.detector_sha256,
+    };
+
+    let table = DotTable {
+        header,
+        frames: rows,
+    };
+    table.validate().context("extracted dot table failed validation")?;
+    Ok((table, total_ms, skipped_detector_frames))
+}
+
+fn bbox_from_kps(kps: &[Keypoint], fw: f32, fh: f32) -> BoundingBox {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut score_sum = 0.0f32;
+    let mut count = 0usize;
+    for kp in kps {
+        if kp.is_finite() && kp.score >= 0.25 {
+            min_x = min_x.min(kp.x);
+            min_y = min_y.min(kp.y);
+            max_x = max_x.max(kp.x);
+            max_y = max_y.max(kp.y);
+            score_sum += kp.score;
+            count += 1;
+        }
+    }
+    if count >= 2 && max_x > min_x && max_y > min_y {
+        BoundingBox::new(
+            min_x.clamp(0.0, fw),
+            min_y.clamp(0.0, fh),
+            max_x.clamp(0.0, fw),
+            max_y.clamp(0.0, fh),
+            (score_sum / count as f32).clamp(0.0, 1.0),
+        )
+    } else {
+        BoundingBox::new(0.0, 0.0, fw, fh, 0.0)
+    }
+}
+
+fn argmax(slice: &[f32]) -> (usize, f32) {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in slice.iter().enumerate() {
+        if v.is_finite() && v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    (best_i, if best_v.is_finite() { best_v } else { 0.0 })
+}

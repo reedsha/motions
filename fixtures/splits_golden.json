@@ -1,0 +1,70 @@
+{
+  "cases": [
+    {
+      "name": "valid_person_splits",
+      "description": "Each person_id belongs to exactly one split partition.",
+      "records": [
+        {
+          "video_id": "v1",
+          "person_id": "p1",
+          "exercise_id": "squat",
+          "split": "train"
+        },
+        {
+          "video_id": "v2",
+          "person_id": "p1",
+          "exercise_id": "glute_bridge",
+          "split": "train"
+        },
+        {
+          "video_id": "v3",
+          "person_id": "p2",
+          "exercise_id": "squat",
+          "split": "val"
+        },
+        {
+          "video_id": "v4",
+          "person_id": "p3",
+          "exercise_id": "bird_dog",
+          "split": "test"
+        }
+      ],
+      "expect_ok": true,
+      "expected_error_kind": null
+    },
+    {
+      "name": "person_leakage_across_splits",
+      "description": "p1 appears in both train and test; must fail hard.",
+      "records": [
+        {
+          "video_id": "v1",
+          "person_id": "p1",
+          "exercise_id": "squat",
+          "split": "train"
+        },
+        {
+          "video_id": "v2",
+          "person_id": "p1",
+          "exercise_id": "squat",
+          "split": "test"
+        }
+      ],
+      "expect_ok": false,
+      "expected_error_kind": "person_leakage"
+    },
+    {
+      "name": "empty_person_id",
+      "description": "Blank person_id must fail hard.",
+      "records": [
+        {
+          "video_id": "v1",
+          "person_id": "  ",
+          "exercise_id": "squat",
+          "split": "train"
+        }
+      ],
+      "expect_ok": false,
+      "expected_error_kind": "empty_person_id"
+    }
+  ]
+}

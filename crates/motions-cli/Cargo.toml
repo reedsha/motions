@@ -1,0 +1,24 @@
+[package]
+name = "motions-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin HTTP command-line client for the local motions workbench server."
+
+[[bin]]
+name = "motions"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+motions-core = { path = "../motions-core" }
+motions-workbench = { path = "../motions-workbench" }
+tokio.workspace = true

@@ -1,0 +1,262 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-27T12:00:00Z",
+  "title": "Design System: motions Local Workbench",
+  "extensions": {
+    "colorMeta": {
+      "ground-paper": {
+        "role": "neutral",
+        "displayName": "Ground Paper",
+        "canonical": "#edf1f1",
+        "tonalRamp": [
+          "#202626",
+          "#3a4545",
+          "#576868",
+          "#788d8d",
+          "#9db0b0",
+          "#c2d0d0",
+          "#dce4e4",
+          "#edf1f1"
+        ]
+      },
+      "surface-alabaster": {
+        "role": "neutral",
+        "displayName": "Surface Alabaster",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#242626",
+          "#424646",
+          "#666b6b",
+          "#8c9191",
+          "#b3b8b8",
+          "#d6d9d9",
+          "#edefef",
+          "#ffffff"
+        ]
+      },
+      "shell-pine": {
+        "role": "neutral",
+        "displayName": "Shell Pine",
+        "canonical": "#132a2c",
+        "tonalRamp": [
+          "#0c1b1d",
+          "#132a2c",
+          "#1e3f42",
+          "#2d595d",
+          "#47787c",
+          "#749ea1",
+          "#b0cacb",
+          "#e4eeee"
+        ]
+      },
+      "clinical-teal": {
+        "role": "primary",
+        "displayName": "Clinical Teal",
+        "canonical": "#0f6b64",
+        "tonalRamp": [
+          "#073330",
+          "#0a524c",
+          "#0f6b64",
+          "#1b867e",
+          "#3da199",
+          "#72bfb9",
+          "#addbd7",
+          "#e2f1ef"
+        ]
+      },
+      "amber-caution": {
+        "role": "neutral",
+        "displayName": "Amber Caution",
+        "canonical": "#9a5508",
+        "tonalRamp": [
+          "#3d2002",
+          "#693804",
+          "#9a5508",
+          "#c27012",
+          "#de9032",
+          "#ebb46c",
+          "#f6d9ae",
+          "#fdf1df"
+        ]
+      },
+      "crimson-alert": {
+        "role": "neutral",
+        "displayName": "Crimson Alert",
+        "canonical": "#b8332a",
+        "tonalRamp": [
+          "#47110e",
+          "#82211a",
+          "#b8332a",
+          "#d24f45",
+          "#e27a72",
+          "#eea8a2",
+          "#f7d0cc",
+          "#fbe8e6"
+        ]
+      },
+      "sage-pass": {
+        "role": "neutral",
+        "displayName": "Sage Pass",
+        "canonical": "#1b7a4a",
+        "tonalRamp": [
+          "#0a301d",
+          "#125433",
+          "#1b7a4a",
+          "#2b9961",
+          "#51b581",
+          "#85cfa7",
+          "#b9e4cd",
+          "#e3f3ea"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "One main page heading per tab (28px Space Grotesk)."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Section and card titles (18px Space Grotesk)."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Readable UI prose and table rows (14px IBM Plex Sans)."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Explicit form labels, column headers, and badges (13px IBM Plex Sans)."
+      },
+      "telemetry": {
+        "displayName": "Telemetry",
+        "purpose": "Tabular-numeral rep counter and headline quality figure (32px IBM Plex Mono)."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "File paths, joint angles, timestamps, and live job logs (13px IBM Plex Mono)."
+      }
+    },
+    "shadows": [
+      {
+        "name": "card-hairline",
+        "value": "0 1px 2px rgba(19, 42, 44, 0.04)",
+        "purpose": "Subtle grounding on alabaster panels."
+      },
+      {
+        "name": "toast-float",
+        "value": "0 10px 28px rgba(19, 42, 44, 0.16), 0 2px 6px rgba(19, 42, 44, 0.08)",
+        "purpose": "Non-blocking floating toast notifications."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.23, 1, 0.32, 1)",
+        "purpose": "Strong ease-out for press feedback, banners, and reveals."
+      },
+      {
+        "name": "ease-in-out",
+        "value": "cubic-bezier(0.77, 0, 0.175, 1)",
+        "purpose": "Sliding tab pill indicator."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary workflow action such as Start Session, Import, or Run Training.",
+      "html": "<button class=\"ds-btn-primary\">Start Session</button>",
+      "css": ".ds-btn-primary { background: #0f6b64; color: #fbfaf7; border: 1px solid #0f6b64; border-radius: 6px; padding: 8px 14px; font-weight: 500; cursor: pointer; transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1); } .ds-btn-primary:hover { background: #0a524c; } .ds-btn-primary:active { transform: scale(0.97); } .ds-btn-primary:focus-visible { outline: 2px solid #0f6b64; outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Supporting action such as Auto-Assign Splits or Mark Start.",
+      "html": "<button class=\"ds-btn-secondary\">Mark Start</button>",
+      "css": ".ds-btn-secondary { background: #fbfaf7; color: #162124; border: 1px solid #d6d1c6; border-radius: 6px; padding: 8px 14px; font-weight: 500; cursor: pointer; transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), border-color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 140ms cubic-bezier(0.23, 1, 0.32, 1); } .ds-btn-secondary:hover { background: #eae6dd; border-color: #b4ada0; } .ds-btn-secondary:active { transform: scale(0.97); } .ds-btn-secondary:focus-visible { outline: 2px solid #0f6b64; outline-offset: 2px; }"
+    },
+    {
+      "name": "Input Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Text input with high-contrast placeholder and explicit teal focus ring.",
+      "html": "<input class=\"ds-input\" placeholder=\"/path/to/clip.mp4\" />",
+      "css": ".ds-input { background: #fbfaf7; color: #162124; border: 1px solid #d6d1c6; border-radius: 6px; padding: 8px 12px; font-size: 14px; } .ds-input::placeholder { color: #48585d; } .ds-input:focus-visible { outline: 2px solid #0f6b64; outline-offset: 1px; border-color: #0f6b64; }"
+    },
+    {
+      "name": "Active Tab Pill",
+      "kind": "nav",
+      "refersTo": "tab-active",
+      "description": "Top navigation tab inside the deep pine shell.",
+      "html": "<button class=\"ds-tab-active\">Testing &amp; Labeling</button>",
+      "css": ".ds-tab-active { background: #0f6b64; color: #fbfaf7; border: none; border-radius: 6px; padding: 7px 14px; font-size: 13px; font-weight: 500; cursor: pointer; }"
+    },
+    {
+      "name": "Caution Safety Banner",
+      "kind": "custom",
+      "refersTo": "status-banner-caution",
+      "description": "Deterministic NOT SURE banner suppressing quality scores on unreliable frames.",
+      "html": "<div class=\"ds-caution\">NOT SURE — low_confidence, clipped_edge</div>",
+      "css": ".ds-caution { background: #fdf1df; color: #693804; border: 1px solid #9a5508; border-radius: 10px; padding: 10px 14px; font-size: 13px; font-weight: 600; }"
+    },
+    {
+      "name": "Inspection Card",
+      "kind": "card",
+      "refersTo": "card-surface",
+      "description": "Flat alabaster surface with hairline stone border.",
+      "html": "<div class=\"ds-card\">Live Evaluation</div>",
+      "css": ".ds-card { background: #fbfaf7; color: #162124; border: 1px solid #d6d1c6; border-radius: 14px; padding: 20px; box-shadow: 0 1px 2px rgba(19, 42, 44, 0.04); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Clinical Gait Lab",
+    "overview": "The motions local workbench is a desktop instrument used by clinicians, researchers, and engineers inspecting physiotherapy and Pilates movement footage on-device. Instead of a generic dark developer dashboard or consumer fitness app, it borrows the calm legibility of a daylight movement lab: warm limestone paper grounds, alabaster inspection panels, a deep pine navigation bar that anchors the frame, and a matte charcoal stage reserved strictly for video playback, skeleton overlays, and terminal logs.\n\nEvery color and typographic step carries functional meaning. High-contrast slate typography keeps tables, labels, and form controls effortless to scan over long labeling sessions. Semantic amber marks uncertain model outputs (\"NOT SURE\") and suppresses scores cleanly so clinicians never mistake unreliable detections for clinical truth. All fonts are self-hosted inside ui/fonts/ with zero external network or CDN calls, preserving the local-only privacy invariant.",
+    "keyCharacteristics": [
+      "Cool clinical mineral mist ground (#edf1f1) with crisp white surfaces (#ffffff) and a deep pine topbar (#132a2c).",
+      "Charcoal cinema stage (#10181a) reserved strictly for video/skeleton canvases and live job log output.",
+      "Self-hosted variable webfonts (Space Grotesk, IBM Plex Sans, IBM Plex Mono) with tabular numerals across telemetry and tables.",
+      "Explicit loading, empty, error, disabled, and \"NOT SURE\" safety states on every data view and interactive control.",
+      "Restrained, compositor-only motion using exponential ease-out (cubic-bezier(0.23, 1, 0.32, 1)) and intentional prefers-reduced-motion alternatives."
+    ],
+    "rules": [
+      {
+        "name": "The One Dark Stage Rule",
+        "body": "Keep dark charcoal (#10181a) strictly inside the video/skeleton canvas and the live job terminal; never invert entire inspector cards or forms onto dark backgrounds.",
+        "section": "colors"
+      },
+      {
+        "name": "The Suppressed Uncertainty Rule",
+        "body": "Whenever the bridge triggers \"NOT SURE\", pair the amber caution banner with a suppressed quality score (—) and an empty fault list so visual polish never implies false clinical confidence.",
+        "section": "colors"
+      },
+      {
+        "name": "The No Nested Cards Rule",
+        "body": "Separate related content inside a card with horizontal hairlines, spacing, or linen wells — never place bordered cards inside bordered cards.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do use semantic :root CSS tokens for every color, border, radius, and spacing value.",
+      "Do self-host all fonts inside ui/fonts/ with zero external CDN requests.",
+      "Do keep explicit <label> elements on every input and select, and maintain >= 4.5:1 contrast for all body and placeholder text.",
+      "Do provide loading, empty, error, and disabled states for every asynchronous panel and table.",
+      "Do gate hover effects with @media (hover: hover) and (pointer: fine) and honor prefers-reduced-motion: reduce with gentler opacity-only transitions.",
+      "Do render tabular numerals (font-variant-numeric: tabular-nums) on all counters, angles, timestamps, and benchmark metrics."
+    ],
+    "donts": [
+      "Don't use transition: all, ease-in on UI transitions, scale(0) entrances, or layout-property (width/height) animations for progress bars.",
+      "Don't use browser alert() dialogs for validation or API errors; use inline error banners and non-blocking toasts.",
+      "Don't use Unicode glyphs or emoji in place of authored SVG icons.",
+      "Don't add numeric step prefixes (1., 2., 3.) to static section headings when sequence is not enforced.",
+      "Don't display a numeric quality score while deterministic \"NOT SURE\" flags are active."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "28d6068df2a78183242b10969fabea127899fc9f8a8e25cb3fa18744ae6bb2e4"
+  }
+}

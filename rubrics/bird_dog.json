@@ -1,0 +1,95 @@
+{
+  "exercise_id": "bird_dog",
+  "rubric_version": "1.0.0",
+  "title": "Bird Dog Form Rubric",
+  "summary": "Checks opposite arm and leg extension, controlled movement duration, and trunk steadiness for quadruped bird dog. Code measures limb extension and timing; reviewers judge pelvic rotation and spinal neutrality.",
+  "faults": [
+    {
+      "id": "insufficient_limb_extension",
+      "title": "Incomplete arm or leg extension",
+      "description": "The lifted arm and opposite leg do not extend far enough into a straight line with the trunk at the peak of the repetition.",
+      "decided_by": "code",
+      "required_views": ["side"],
+      "focus_phases": ["peak"],
+      "code_rule": {
+        "metric": "primary_max_deg",
+        "op": "lt",
+        "threshold": 145.0,
+        "explanation_template": "Peak limb extension angle is {value} degrees, below the {threshold} degree target for full opposite-arm-and-leg reach."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "rushed_tempo",
+      "title": "Rushed repetition tempo",
+      "description": "The repetition is performed too quickly to demonstrate controlled trunk stability, finishing in under the minimum controlled duration.",
+      "decided_by": "code",
+      "required_views": ["side"],
+      "focus_phases": ["descent_mid", "peak", "ascent_mid"],
+      "code_rule": {
+        "metric": "duration_ms",
+        "op": "lt",
+        "threshold": 800.0,
+        "explanation_template": "The whole repetition lasted {value} milliseconds, below the {threshold} ms minimum controlled duration."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "jerky_limb_movement",
+      "title": "Jerky or wobbling limb movement",
+      "description": "The extension angle reverses direction repeatedly during one repetition, indicating wobbling or re-adjusting rather than a smooth controlled reach.",
+      "decided_by": "code",
+      "required_views": ["side"],
+      "focus_phases": ["descent_mid", "peak", "ascent_mid"],
+      "code_rule": {
+        "metric": "direction_reversals",
+        "op": "gt",
+        "threshold": 5.0,
+        "explanation_template": "The extension angle curve reverses direction {value} times in one rep, above the {threshold} reversal limit."
+      },
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "pelvis_rotation",
+      "title": "Pelvic rotation (hip opening)",
+      "description": "The pelvis rotates or opens toward the side of the lifted leg (lifted hip externally rotates and points outward) instead of staying level and square to the floor.",
+      "decided_by": "llm",
+      "required_views": ["side", "front"],
+      "focus_phases": ["peak"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "lumbar_sag",
+      "title": "Lumbar sag (lower back arching)",
+      "description": "The lower back sags toward the floor into excessive extension during limb lift instead of maintaining a neutral, braced spine.",
+      "decided_by": "llm",
+      "required_views": ["side"],
+      "focus_phases": ["descent_mid", "peak", "ascent_mid"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    },
+    {
+      "id": "neck_strain",
+      "title": "Neck craning or head drop",
+      "description": "The head and neck crane upward or drop down excessively instead of staying in a neutral line continuing from the upper back.",
+      "decided_by": "llm",
+      "required_views": ["side"],
+      "focus_phases": ["peak"],
+      "code_rule": null,
+      "good_example": null,
+      "bad_example": null,
+      "auto_label_enabled": true
+    }
+  ]
+}

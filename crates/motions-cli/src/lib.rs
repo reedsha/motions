@@ -1,0 +1,1337 @@
+//! `motions` — thin HTTP command-line client for the running workbench server.
+//!
+//! Every command writes exactly one JSON document to stdout and exits with a
+//! stable code: 0 success, 1 API error or failed/timed-out job, 2 usage error,
+//! 3 server unreachable.
+
+pub mod client;
+pub mod mcp;
+
+pub use client::Client as MotionsClient;
+
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use clap::{Parser, Subcommand, error::ErrorKind};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::client::{Client, ClientError, encode_path_segment};
+
+/// Exit-code categories for the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitClass {
+    /// Command succeeded (HTTP 2xx or job succeeded).
+    Success,
+    /// Non-2xx API response, failed/timed-out job, or local input application error.
+    ApiError,
+    /// Invalid command-line usage (clap default exit code 2).
+    Usage,
+    /// Workbench server could not be reached over HTTP.
+    Unreachable,
+}
+
+/// Maps a [`ExitClass`] to the process exit code.
+pub fn exit_code(class: ExitClass) -> i32 {
+    match class {
+        ExitClass::Success => 0,
+        ExitClass::ApiError => 1,
+        ExitClass::Usage => 2,
+        ExitClass::Unreachable => 3,
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "motions", version, about = "CLI client for the local motions workbench server")]
+pub struct Cli {
+    /// Workbench base URL (defaults to MOTIONS_SERVER or http://127.0.0.1:8765).
+    #[arg(long, global = true)]
+    pub server: Option<String>,
+    /// Actor name recorded in the server audit log (defaults to MOTIONS_ACTOR or agent:unknown).
+    #[arg(long, global = true)]
+    pub actor: Option<String>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Show pipeline steps and the exact next command to run.
+    Status,
+    /// Show workbench server health.
+    Health,
+    /// Show the full project index.
+    Index,
+    /// Import, list, or update videos.
+    Videos {
+        #[command(subcommand)]
+        command: VideosCommand,
+    },
+    /// Import public datasets from a JSON manifest.
+    Dataset {
+        #[command(subcommand)]
+        command: DatasetCommand,
+    },
+    /// Extract body-dot tables from videos.
+    Extract {
+        /// Only extract this video ID (defaults to all imported videos).
+        #[arg(long)]
+        video_id: Option<String>,
+        /// Wait for the background job to finish and print the final job record.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait when --wait is set.
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
+    /// Assign dataset splits.
+    Splits {
+        #[command(subcommand)]
+        command: SplitsCommand,
+    },
+    /// Train, benchmark, and export the judging bundle.
+    Train {
+        #[arg(long)]
+        epochs: Option<u32>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
+    /// List, inspect, or wait on background jobs.
+    Jobs {
+        #[command(subcommand)]
+        command: JobsCommand,
+    },
+    /// Download, register, or select seeing models.
+    Models {
+        #[command(subcommand)]
+        command: ModelsCommand,
+    },
+    /// List, create, or delete rep labels.
+    Labels {
+        #[command(subcommand)]
+        command: LabelsCommand,
+    },
+    /// Propose rep evidence task cards, list them, or download card files.
+    Reps {
+        #[command(subcommand)]
+        command: RepsCommand,
+    },
+    /// List or inspect versioned exercise rubrics.
+    Rubrics {
+        #[command(subcommand)]
+        command: RubricsCommand,
+    },
+    /// Pull, submit, and resolve labels through the consensus label queue.
+    Label {
+        #[command(subcommand)]
+        command: LabelCommand,
+    },
+    /// Verify or load an ONNX bundle.
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+    /// Read the latest benchmark report.
+    Benchmark,
+    /// Inspect, preview, update, or reset workbench settings.
+    Settings {
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
+    /// Read recent entries from the server audit log.
+    Log {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Run a JSON-RPC 2.0 stdio MCP server for AI agents (stdout is protocol-only).
+    Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VideosCommand {
+    /// Print only the `videos` array from the project index.
+    List,
+    /// Import one local video file.
+    Import {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        person_id: String,
+        #[arg(long)]
+        exercise_id: String,
+        #[arg(long)]
+        is_reference: bool,
+    },
+    /// Update fields on an imported video.
+    Update {
+        id: String,
+        #[arg(long)]
+        person_id: Option<String>,
+        #[arg(long)]
+        exercise_id: Option<String>,
+        #[arg(long, value_parser = ["train", "val", "test"])]
+        split: Option<String>,
+        /// Pass `--is-reference` or `--is-reference true|false`.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        is_reference: Option<bool>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DatasetCommand {
+    /// Import all videos listed in a dataset manifest file.
+    Import {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SplitsCommand {
+    /// Automatically assign person-level train/val/test splits.
+    Auto,
+    /// Lock the test split so no video can move into or out of Split::Test.
+    Lock,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobsCommand {
+    List,
+    Get { id: String },
+    Wait {
+        id: String,
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelsCommand {
+    List,
+    Catalog,
+    Download {
+        catalog_id: String,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
+    Use { model_id: String },
+    Register {
+        #[arg(long)]
+        model_id: String,
+        /// Display name (defaults to --model-id).
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long = "local-path", alias = "path")]
+        local_path: String,
+        #[arg(long, default_value = "coco17", value_parser = ["coco17", "halpe26"])]
+        skeleton_id: String,
+        #[arg(long, default_value = "Apache-2.0")]
+        licence: String,
+        #[arg(long)]
+        commercial_ok: bool,
+        #[arg(long)]
+        expected_sha256: Option<String>,
+        #[arg(long, value_parser = ["simple_keypoints", "movenet17", "rtmo_coco17"])]
+        output_format: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LabelsCommand {
+    List,
+    Delete { id: String },
+    /// Record a clinician rep label via POST /api/labels.
+    Create {
+        #[arg(long)]
+        video_id: String,
+        #[arg(long)]
+        person_id: String,
+        #[arg(long)]
+        exercise_id: String,
+        #[arg(long)]
+        start_ms: u64,
+        #[arg(long)]
+        end_ms: u64,
+        #[arg(long, value_parser = ["good", "needs_work"])]
+        quality: String,
+        /// Comma-separated fault joint names (for example left_knee,left_hip).
+        #[arg(long, value_delimiter = ',')]
+        fault_joints: Vec<String>,
+        #[arg(long, default_value = "")]
+        notes: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RepsCommand {
+    /// Find reps and build task cards in the background via POST /api/jobs/reps.
+    Propose {
+        /// Only propose for this video ID (defaults to all videos with dot tables).
+        #[arg(long, alias = "video")]
+        video_id: Option<String>,
+        /// Number of keyframes per rep card (5..=12, server default is 9).
+        #[arg(long)]
+        keyframes: Option<usize>,
+        /// Rebuild cards that already exist on disk.
+        #[arg(long)]
+        overwrite: bool,
+        /// Wait for the background job to finish and print the final job record.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait when --wait is set.
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
+    /// List task cards from GET /api/reps (optionally filtered by video ID).
+    List {
+        #[arg(long, alias = "video")]
+        video_id: Option<String>,
+    },
+    /// Download one card file (grid.png, chart.png, reference.png, clip.mp4, metrics.json, task.json) to --out.
+    File {
+        rep_id: String,
+        name: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RubricsCommand {
+    /// List all loaded exercise rubrics sorted by exercise_id.
+    List,
+    /// Print one exercise rubric by exercise_id (for example `squat`).
+    Get { exercise_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LabelCommand {
+    /// Lease and print the next available task card from the queue.
+    Next {
+        /// Model name of this reviewer (used for lease and independent-vote tracking).
+        #[arg(long)]
+        model: Option<String>,
+        /// Only pull tasks for this exercise_id.
+        #[arg(long)]
+        exercise_id: Option<String>,
+    },
+    /// Submit a label answer JSON from `--file PATH` or from `--stdin`.
+    Submit {
+        rep_id: String,
+        /// Path to a JSON file containing the submission body.
+        #[arg(long, conflicts_with = "stdin", required_unless_present = "stdin")]
+        file: Option<PathBuf>,
+        /// Read the JSON submission body from standard input.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Show label queue counts (total, pending, leased, proposed, accepted, disputed, gold).
+    Summary,
+    /// List labels whose consensus status is `disputed`.
+    Disputed,
+    /// Resolve a disputed label with a human override.
+    Resolve {
+        label_id: String,
+        #[arg(long, value_parser = ["good", "needs_work"])]
+        overall: String,
+        #[arg(long, value_parser = ["accepted", "gold"])]
+        status: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Run the built-in batch vision-LLM auto-labeler job on the server.
+    Autolabel {
+        #[arg(long, value_parser = ["openai_compat", "gemini"])]
+        provider: String,
+        #[arg(long)]
+        model: String,
+        /// Name of the environment variable holding the API key (never pass the key itself).
+        #[arg(long)]
+        api_key_env: String,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        exercise_id: Option<String>,
+        #[arg(long)]
+        max_tasks: Option<usize>,
+        #[arg(long)]
+        max_retries: Option<usize>,
+        #[arg(long)]
+        delay_ms: Option<u64>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
+    /// Import expert gold labels from a JSON file into the server.
+    ImportGold {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Compute calibration of agent labels against expert gold labels.
+    Calibrate {
+        #[arg(long)]
+        exercise_id: Option<String>,
+        #[arg(long)]
+        kappa_threshold: Option<f32>,
+        #[arg(long)]
+        min_samples: Option<usize>,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Print the latest saved calibration report from the server.
+    Calibration,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BundleCommand {
+    Verify,
+    Load {
+        /// Bundle directory override (defaults to settings.bundle_dir on the server).
+        #[arg(long)]
+        dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SettingsCommand {
+    Get,
+    Schema,
+    /// Set one or more dotted KEY=VALUE settings (VALUE parsed as JSON when valid).
+    Set {
+        #[arg(value_name = "KEY=VALUE", required = true, num_args = 1.., value_parser = parse_kv_pair)]
+        pairs: Vec<(String, Value)>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Reset,
+}
+
+/// Parses a `KEY=VALUE` argument. VALUE is parsed as JSON when valid, else kept as a string.
+pub fn parse_kv_pair(raw: &str) -> Result<(String, Value), String> {
+    let Some((key, value_raw)) = raw.split_once('=') else {
+        return Err(format!("expected KEY=VALUE, got '{raw}'"));
+    };
+    if key.trim().is_empty() {
+        return Err(format!("setting key must not be empty in '{raw}'"));
+    }
+    let value = serde_json::from_str::<Value>(value_raw)
+        .unwrap_or_else(|_| Value::String(value_raw.to_string()));
+    Ok((key.trim().to_string(), value))
+}
+
+#[derive(Debug, Serialize)]
+struct ImportVideoPayload<'a> {
+    path: &'a str,
+    person_id: &'a str,
+    exercise_id: &'a str,
+    is_reference: bool,
+}
+
+/// Sets an existing dotted key (for example `bridge.window.duration_ms`) in a JSON object.
+pub fn set_dotted_key(target: &mut Value, dotted: &str, value: Value) -> anyhow::Result<()> {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if dotted.trim().is_empty() || parts.iter().any(|p| p.trim().is_empty()) {
+        bail!("invalid dotted setting key '{dotted}'");
+    }
+    set_dotted_inner(target, &parts, dotted, value)
+}
+
+fn set_dotted_inner(
+    cur: &mut Value,
+    parts: &[&str],
+    full_key: &str,
+    value: Value,
+) -> anyhow::Result<()> {
+    if parts.len() == 1 {
+        let Some(obj) = cur.as_object_mut() else {
+            bail!("unknown setting key '{full_key}': parent is not an object");
+        };
+        let leaf = parts[0];
+        if !obj.contains_key(leaf) {
+            bail!("unknown setting key '{full_key}'");
+        }
+        obj.insert(leaf.to_string(), value);
+        return Ok(());
+    }
+    let Some(next) = cur.get_mut(parts[0]) else {
+        bail!(
+            "unknown setting key '{full_key}': segment '{}' does not exist",
+            parts[0]
+        );
+    };
+    set_dotted_inner(next, &parts[1..], full_key, value)
+}
+
+/// Runs the CLI from the process environment and returns the process exit code.
+pub fn run() -> i32 {
+    run_from(std::env::args_os())
+}
+
+/// Runs the CLI with an explicit argument iterator (useful for tests).
+pub fn run_from<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    match Cli::try_parse_from(args) {
+        Ok(cli) => {
+            if matches!(cli.command, Command::Mcp) {
+                return run_mcp_command(cli);
+            }
+            let (class, out) = execute(cli);
+            print_json(&out);
+            exit_code(class)
+        }
+        Err(err) => {
+            let code = match err.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => 0,
+                _ => 2,
+            };
+            let _ = err.print();
+            code
+        }
+    }
+}
+
+fn print_json(value: &Value) {
+    let text = serde_json::to_string_pretty(value).unwrap_or_else(|err| {
+        json!({ "error": format!("failed to serialize JSON output: {err}"), "status": Value::Null })
+            .to_string()
+    });
+    println!("{text}");
+}
+
+fn ok(value: Value) -> (ExitClass, Value) {
+    (ExitClass::Success, value)
+}
+
+fn from_client(res: Result<Value, ClientError>) -> (ExitClass, Value) {
+    match res {
+        Ok(v) => ok(v),
+        Err(err) => (err.exit_class(), err.to_json()),
+    }
+}
+
+fn resolve_server_actor(
+    server_opt: Option<String>,
+    actor_opt: Option<String>,
+    default_actor: &str,
+) -> (String, String) {
+    let server = server_opt
+        .or_else(|| std::env::var("MOTIONS_SERVER").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8765".to_string());
+    let actor = actor_opt
+        .or_else(|| std::env::var("MOTIONS_ACTOR").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_actor.to_string());
+    (server, actor)
+}
+
+fn run_mcp_command(cli: Cli) -> i32 {
+    let (server, actor) = resolve_server_actor(cli.server, cli.actor, "agent:mcp");
+    let client = Client::new(&server, &actor);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    match mcp::run_mcp_stdio(stdin.lock(), stdout.lock(), &client) {
+        Ok(()) => exit_code(ExitClass::Success),
+        Err(err) => {
+            eprintln!("motions mcp error: {err:#}");
+            exit_code(ExitClass::ApiError)
+        }
+    }
+}
+
+fn execute(cli: Cli) -> (ExitClass, Value) {
+    let (server, actor) = resolve_server_actor(cli.server, cli.actor, "agent:unknown");
+    let client = Client::new(&server, &actor);
+
+    match cli.command {
+        Command::Status => from_client(client.get("/api/pipeline/status")),
+        Command::Health => from_client(client.get("/api/health")),
+        Command::Index => from_client(client.get("/api/index")),
+        Command::Videos { command } => match command {
+            VideosCommand::List => match client.get("/api/index") {
+                Ok(index) => ok(index.get("videos").cloned().unwrap_or(Value::Null)),
+                Err(err) => (err.exit_class(), err.to_json()),
+            },
+            VideosCommand::Import {
+                path,
+                person_id,
+                exercise_id,
+                is_reference,
+            } => {
+                let payload = ImportVideoPayload {
+                    path: &path,
+                    person_id: &person_id,
+                    exercise_id: &exercise_id,
+                    is_reference,
+                };
+                let body = match serde_json::to_value(payload) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return (
+                            ExitClass::ApiError,
+                            json!({ "error": format!("failed to encode request: {err}"), "status": Value::Null }),
+                        );
+                    }
+                };
+                from_client(client.post("/api/videos/import", &body))
+            }
+            VideosCommand::Update {
+                id,
+                person_id,
+                exercise_id,
+                split,
+                is_reference,
+            } => {
+                let mut body = Map::new();
+                if let Some(v) = person_id {
+                    body.insert("person_id".to_string(), json!(v));
+                }
+                if let Some(v) = exercise_id {
+                    body.insert("exercise_id".to_string(), json!(v));
+                }
+                if let Some(v) = split {
+                    body.insert("split".to_string(), json!(v));
+                }
+                if let Some(v) = is_reference {
+                    body.insert("is_reference".to_string(), json!(v));
+                }
+                from_client(client.patch(
+                    &format!("/api/videos/{}", encode_path_segment(&id)),
+                    &Value::Object(body),
+                ))
+            }
+        },
+        Command::Dataset { command } => match command {
+            DatasetCommand::Import { manifest } => from_client(client.post(
+                "/api/datasets/import",
+                &json!({ "manifest_path": manifest.to_string_lossy() }),
+            )),
+        },
+        Command::Extract {
+            video_id,
+            wait,
+            timeout_secs,
+        } => {
+            let body = match video_id {
+                Some(id) => json!({ "video_ids": [id] }),
+                None => json!({}),
+            };
+            start_job(&client, client.post("/api/jobs/extract", &body), wait, timeout_secs)
+        }
+        Command::Splits { command } => match command {
+            SplitsCommand::Auto => from_client(client.post("/api/splits/auto", &json!({}))),
+            SplitsCommand::Lock => from_client(client.post("/api/splits/lock", &json!({}))),
+        },
+        Command::Train {
+            epochs,
+            wait,
+            timeout_secs,
+        } => {
+            let body = match epochs {
+                Some(n) => json!({ "epochs": n }),
+                None => json!({}),
+            };
+            start_job(&client, client.post("/api/jobs/train", &body), wait, timeout_secs)
+        }
+        Command::Jobs { command } => match command {
+            JobsCommand::List => from_client(client.get("/api/jobs")),
+            JobsCommand::Get { id } => from_client(client.get(&format!(
+                "/api/jobs/{}",
+                encode_path_segment(&id)
+            ))),
+            JobsCommand::Wait { id, timeout_secs } => wait_for_job(&client, &id, timeout_secs),
+        },
+        Command::Models { command } => match command {
+            ModelsCommand::List => from_client(client.get("/api/models")),
+            ModelsCommand::Catalog => from_client(client.get("/api/models/catalog")),
+            ModelsCommand::Download {
+                catalog_id,
+                wait,
+                timeout_secs,
+            } => start_job(
+                &client,
+                client.post("/api/models/download", &json!({ "model_id": catalog_id })),
+                wait,
+                timeout_secs,
+            ),
+            ModelsCommand::Use { model_id } => from_client(
+                client.put("/api/models/active", &json!({ "model_id": model_id })),
+            ),
+            ModelsCommand::Register {
+                model_id,
+                name,
+                local_path,
+                skeleton_id,
+                licence,
+                commercial_ok,
+                expected_sha256,
+                output_format,
+            } => {
+                let display_name = name.unwrap_or_else(|| model_id.clone());
+                let mut body = json!({
+                    "model_id": model_id,
+                    "name": display_name,
+                    "local_path": local_path,
+                    "skeleton_id": skeleton_id,
+                    "licence": licence,
+                    "commercial_ok": commercial_ok,
+                });
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(sha) = expected_sha256 {
+                        obj.insert("expected_sha256".to_string(), json!(sha));
+                    }
+                    if let Some(fmt) = output_format {
+                        obj.insert("output_format".to_string(), json!(fmt));
+                    }
+                }
+                from_client(client.post("/api/models/register", &body))
+            }
+        },
+        Command::Labels { command } => match command {
+            LabelsCommand::List => from_client(client.get("/api/labels")),
+            LabelsCommand::Delete { id } => from_client(client.delete(&format!(
+                "/api/labels/{}",
+                encode_path_segment(&id)
+            ))),
+            LabelsCommand::Create {
+                video_id,
+                person_id,
+                exercise_id,
+                start_ms,
+                end_ms,
+                quality,
+                fault_joints,
+                notes,
+            } => from_client(client.post(
+                "/api/labels",
+                &json!({
+                    "video_id": video_id,
+                    "person_id": person_id,
+                    "exercise_id": exercise_id,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "quality": quality,
+                    "fault_joints": fault_joints,
+                    "notes": notes,
+                }),
+            )),
+        },
+        Command::Reps { command } => match command {
+            RepsCommand::Propose {
+                video_id,
+                keyframes,
+                overwrite,
+                wait,
+                timeout_secs,
+            } => {
+                let mut body = Map::new();
+                if let Some(id) = video_id {
+                    body.insert("video_id".to_string(), json!(id));
+                }
+                if let Some(n) = keyframes {
+                    body.insert("keyframes".to_string(), json!(n));
+                }
+                body.insert("overwrite".to_string(), json!(overwrite));
+                start_job(
+                    &client,
+                    client.post("/api/jobs/reps", &Value::Object(body)),
+                    wait,
+                    timeout_secs,
+                )
+            }
+            RepsCommand::List { video_id } => {
+                let query_value = video_id.as_deref().filter(|s| !s.trim().is_empty());
+                let query: &[(&str, &str)] = match query_value {
+                    Some(v) => &[("video_id", v)],
+                    None => &[],
+                };
+                from_client(client.get_with_query("/api/reps", query))
+            }
+            RepsCommand::File { rep_id, name, out } => {
+                let path = format!(
+                    "/api/label-tasks/{}/files/{}",
+                    encode_path_segment(&rep_id),
+                    encode_path_segment(&name)
+                );
+                from_client(client.download_to_file(&path, &out))
+            }
+        },
+        Command::Rubrics { command } => match command {
+            RubricsCommand::List => from_client(client.get("/api/rubrics")),
+            RubricsCommand::Get { exercise_id } => from_client(client.get(&format!(
+                "/api/rubrics/{}",
+                encode_path_segment(&exercise_id)
+            ))),
+        },
+        Command::Label { command } => match command {
+            LabelCommand::Next { model, exercise_id } => {
+                let mut owned: Vec<(&str, &str)> = Vec::new();
+                if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
+                    owned.push(("model", m));
+                }
+                if let Some(e) = exercise_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    owned.push(("exercise_id", e));
+                }
+                from_client(client.get_with_query("/api/label-tasks/next", &owned))
+            }
+            LabelCommand::Submit { rep_id, file, stdin } => {
+                let raw = if stdin {
+                    let mut buf = String::new();
+                    match std::io::stdin().read_to_string(&mut buf) {
+                        Ok(_) => buf,
+                        Err(err) => {
+                            return (
+                                ExitClass::ApiError,
+                                json!({ "error": format!("failed to read submission from stdin: {err}"), "status": Value::Null }),
+                            );
+                        }
+                    }
+                } else if let Some(path) = file {
+                    match std::fs::read_to_string(&path) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return (
+                                ExitClass::ApiError,
+                                json!({ "error": format!("cannot read submission file {}: {err}", path.display()), "status": Value::Null }),
+                            );
+                        }
+                    }
+                } else {
+                    return (
+                        ExitClass::Usage,
+                        json!({ "error": "either --file PATH or --stdin is required", "status": Value::Null }),
+                    );
+                };
+                let body: Value = match serde_json::from_str(&raw) {
+                    Ok(v @ Value::Object(_)) => v,
+                    Ok(_) => {
+                        return (
+                            ExitClass::ApiError,
+                            json!({ "error": "submission JSON must be an object", "status": Value::Null }),
+                        );
+                    }
+                    Err(err) => {
+                        return (
+                            ExitClass::ApiError,
+                            json!({ "error": format!("invalid submission JSON: {err}"), "status": Value::Null }),
+                        );
+                    }
+                };
+                from_client(client.post(
+                    &format!("/api/label-tasks/{}/submit", encode_path_segment(&rep_id)),
+                    &body,
+                ))
+            }
+            LabelCommand::Summary => from_client(client.get("/api/label-tasks/summary")),
+            LabelCommand::Disputed => {
+                from_client(client.get_with_query("/api/labels", &[("status", "disputed")]))
+            }
+            LabelCommand::Resolve {
+                label_id,
+                overall,
+                status,
+                notes,
+            } => {
+                let mut body = json!({ "overall": overall });
+                if let (Some(obj), Some(st)) = (body.as_object_mut(), status) {
+                    obj.insert("status".to_string(), json!(st));
+                }
+                if let (Some(obj), Some(n)) = (body.as_object_mut(), notes) {
+                    obj.insert("notes".to_string(), json!(n));
+                }
+                from_client(client.post(
+                    &format!("/api/labels/{}/resolve", encode_path_segment(&label_id)),
+                    &body,
+                ))
+            }
+            LabelCommand::Autolabel {
+                provider,
+                model,
+                api_key_env,
+                base_url,
+                exercise_id,
+                max_tasks,
+                max_retries,
+                delay_ms,
+                wait,
+                timeout_secs,
+            } => {
+                let mut body = json!({
+                    "provider": provider,
+                    "model": model,
+                    "api_key_env": api_key_env,
+                });
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(u) = base_url {
+                        obj.insert("base_url".to_string(), json!(u));
+                    }
+                    if let Some(e) = exercise_id {
+                        obj.insert("exercise_id".to_string(), json!(e));
+                    }
+                    if let Some(n) = max_tasks {
+                        obj.insert("max_tasks".to_string(), json!(n));
+                    }
+                    if let Some(n) = max_retries {
+                        obj.insert("max_retries".to_string(), json!(n));
+                    }
+                    if let Some(d) = delay_ms {
+                        obj.insert("delay_ms".to_string(), json!(d));
+                    }
+                }
+                start_job(&client, client.post("/api/jobs/autolabel", &body), wait, timeout_secs)
+            }
+            LabelCommand::ImportGold { file } => from_client(client.post(
+                "/api/labels/gold/import",
+                &json!({ "path": file.to_string_lossy() }),
+            )),
+            LabelCommand::Calibrate {
+                exercise_id,
+                kappa_threshold,
+                min_samples,
+                apply,
+            } => {
+                let mut body = json!({ "apply": apply });
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(e) = exercise_id {
+                        obj.insert("exercise_id".to_string(), json!(e));
+                    }
+                    if let Some(k) = kappa_threshold {
+                        obj.insert("kappa_threshold".to_string(), json!(k));
+                    }
+                    if let Some(n) = min_samples {
+                        obj.insert("min_samples".to_string(), json!(n));
+                    }
+                }
+                from_client(client.post("/api/label-tasks/calibrate", &body))
+            }
+            LabelCommand::Calibration => {
+                from_client(client.get("/api/label-tasks/calibration"))
+            }
+        },
+        Command::Bundle { command } => match command {
+            BundleCommand::Verify => from_client(client.get("/api/bundle/verify")),
+            BundleCommand::Load { dir } => {
+                let body = match dir {
+                    Some(d) => json!({ "dir": d }),
+                    None => json!({}),
+                };
+                from_client(client.post("/api/bundle/load", &body))
+            }
+        },
+        Command::Benchmark => from_client(client.get("/api/benchmark")),
+        Command::Settings { command } => match command {
+            SettingsCommand::Get => from_client(client.get("/api/settings")),
+            SettingsCommand::Schema => from_client(client.get("/api/settings/schema")),
+            SettingsCommand::Set { pairs, dry_run } => {
+                let current = match client.get("/api/settings") {
+                    Ok(v) => v.get("settings").cloned().unwrap_or(Value::Null),
+                    Err(err) => return (err.exit_class(), err.to_json()),
+                };
+                let mut updated = current;
+                for (key, value) in pairs {
+                    if let Err(err) = set_dotted_key(&mut updated, &key, value) {
+                        return (
+                            ExitClass::Usage,
+                            json!({ "error": err.to_string(), "status": Value::Null }),
+                        );
+                    }
+                }
+                let query: &[(&str, &str)] = if dry_run {
+                    &[("dry_run", "true")]
+                } else {
+                    &[]
+                };
+                from_client(client.put_with_query("/api/settings", query, &updated))
+            }
+            SettingsCommand::Reset => {
+                from_client(client.post("/api/settings/reset", &json!({})))
+            }
+        },
+        Command::Log { limit } => {
+            let query_value = limit.map(|n| n.to_string());
+            let query: &[(&str, &str)] = match query_value.as_deref() {
+                Some(s) => &[("limit", s)],
+                None => &[],
+            };
+            from_client(client.get_with_query("/api/agent-log", query))
+        }
+        Command::Mcp => unreachable!("mcp handled in run_from"),
+    }
+}
+
+fn start_job(
+    client: &Client,
+    started: Result<Value, ClientError>,
+    wait: bool,
+    timeout_secs: u64,
+) -> (ExitClass, Value) {
+    let started = match started {
+        Ok(v) => v,
+        Err(err) => return (err.exit_class(), err.to_json()),
+    };
+    if !wait {
+        return ok(started);
+    }
+    let Some(job_id) = started.get("job_id").and_then(Value::as_str) else {
+        return (
+            ExitClass::ApiError,
+            json!({
+                "error": "job-start response did not contain a job_id string",
+                "status": Value::Null,
+                "response": started,
+            }),
+        );
+    };
+    wait_for_job(client, job_id, timeout_secs)
+}
+
+fn wait_for_job(client: &Client, job_id: &str, timeout_secs: u64) -> (ExitClass, Value) {
+    let start = Instant::now();
+    let timeout = Duration::from_secs(timeout_secs);
+    let path = format!("/api/jobs/{}", encode_path_segment(job_id));
+
+    loop {
+        match client.get(&path) {
+            Ok(job) => {
+                let status = job.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "succeeded" {
+                    return ok(job);
+                }
+                if status == "failed" {
+                    return (ExitClass::ApiError, job);
+                }
+            }
+            Err(err) => return (err.exit_class(), err.to_json()),
+        }
+
+        if start.elapsed() >= timeout {
+            return (
+                ExitClass::ApiError,
+                json!({
+                    "error": format!("timed out waiting for job {job_id} after {timeout_secs} seconds"),
+                    "status": Value::Null,
+                    "job_id": job_id,
+                }),
+            );
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_mapping_is_stable() {
+        assert_eq!(exit_code(ExitClass::Success), 0);
+        assert_eq!(exit_code(ExitClass::ApiError), 1);
+        assert_eq!(exit_code(ExitClass::Usage), 2);
+        assert_eq!(exit_code(ExitClass::Unreachable), 3);
+    }
+
+    #[test]
+    fn set_dotted_key_updates_nested_and_top_level_values() {
+        let mut settings = serde_json::to_value(SettingsFixture::default()).expect("serialize settings");
+        set_dotted_key(&mut settings, "bridge.window.duration_ms", json!(6000))
+            .expect("set nested key");
+        set_dotted_key(&mut settings, "split_seed", json!(7)).expect("set top-level key");
+
+        assert_eq!(settings["bridge"]["window"]["duration_ms"], json!(6000));
+        assert_eq!(settings["bridge"]["window"]["num_steps"], json!(60));
+        assert_eq!(settings["split_seed"], json!(7));
+    }
+
+    #[test]
+    fn set_dotted_key_rejects_unknown_or_invalid_paths() {
+        let mut settings = json!({ "split_seed": 42, "bridge": { "window": { "num_steps": 60 } } });
+        assert!(set_dotted_key(&mut settings, "typo_key", json!(1)).is_err());
+        assert!(set_dotted_key(&mut settings, "bridge.typo.num_steps", json!(1)).is_err());
+        assert!(set_dotted_key(&mut settings, "split_seed.child", json!(1)).is_err());
+        assert!(set_dotted_key(&mut settings, "", json!(1)).is_err());
+        assert!(set_dotted_key(&mut settings, "bridge..num_steps", json!(1)).is_err());
+        assert_eq!(settings["split_seed"], json!(42));
+    }
+
+    #[test]
+    fn parse_kv_pair_parses_json_values_else_strings() {
+        assert_eq!(
+            parse_kv_pair("bridge.window.duration_ms=6000").unwrap(),
+            ("bridge.window.duration_ms".to_string(), json!(6000))
+        );
+        assert_eq!(
+            parse_kv_pair("default_judging_engine=baseline").unwrap(),
+            ("default_judging_engine".to_string(), json!("baseline"))
+        );
+        assert_eq!(
+            parse_kv_pair("bridge.window.num_steps=60").unwrap().1,
+            json!(60)
+        );
+        assert_eq!(
+            parse_kv_pair("quoted=\"onnx\"").unwrap().1,
+            json!("onnx")
+        );
+        assert_eq!(
+            parse_kv_pair("arr=[1,2]").unwrap().1,
+            json!([1, 2])
+        );
+        assert!(parse_kv_pair("no_equals_sign").is_err());
+        assert!(parse_kv_pair("=5").is_err());
+    }
+
+    #[test]
+    fn reps_cli_arguments_parse() {
+        let cli = Cli::try_parse_from([
+            "motions",
+            "reps",
+            "propose",
+            "--video-id",
+            "vid_1",
+            "--keyframes",
+            "10",
+            "--overwrite",
+            "--wait",
+        ])
+        .expect("propose args parse");
+        match cli.command {
+            Command::Reps {
+                command:
+                    RepsCommand::Propose {
+                        video_id,
+                        keyframes,
+                        overwrite,
+                        wait,
+                        ..
+                    },
+            } => {
+                assert_eq!(video_id.as_deref(), Some("vid_1"));
+                assert_eq!(keyframes, Some(10));
+                assert!(overwrite && wait);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "motions",
+            "reps",
+            "file",
+            "vid_1_r0",
+            "grid.png",
+            "--out",
+            "/tmp/g.png",
+        ])
+        .expect("file args parse");
+        match cli.command {
+            Command::Reps {
+                command:
+                    RepsCommand::File {
+                        rep_id,
+                        name,
+                        out,
+                    },
+            } => {
+                assert_eq!(rep_id, "vid_1_r0");
+                assert_eq!(name, "grid.png");
+                assert_eq!(out, PathBuf::from("/tmp/g.png"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert_eq!(
+            run_from(["motions", "reps", "file", "vid_1_r0", "grid.png"]),
+            2,
+            "missing --out is a usage error"
+        );
+    }
+
+    #[test]
+    fn rubrics_and_label_cli_arguments_parse() {
+        let cli = Cli::try_parse_from(["motions", "rubrics", "get", "squat"]).expect("rubrics get");
+        assert!(matches!(
+            cli.command,
+            Command::Rubrics { command: RubricsCommand::Get { exercise_id } } if exercise_id == "squat"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "motions",
+            "label",
+            "next",
+            "--model",
+            "claude-opus-5-5",
+            "--exercise-id",
+            "squat",
+        ])
+        .expect("label next");
+        assert!(matches!(
+            cli.command,
+            Command::Label {
+                command: LabelCommand::Next { model, exercise_id }
+            } if model.as_deref() == Some("claude-opus-5-5")
+                && exercise_id.as_deref() == Some("squat")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "motions",
+            "label",
+            "submit",
+            "vid_1_r0",
+            "--file",
+            "/tmp/sub.json",
+        ])
+        .expect("label submit --file");
+        assert!(matches!(
+            cli.command,
+            Command::Label {
+                command: LabelCommand::Submit { rep_id, file, stdin }
+            } if rep_id == "vid_1_r0"
+                && file.as_deref() == Some(std::path::Path::new("/tmp/sub.json"))
+                && !stdin
+        ));
+
+        let cli = Cli::try_parse_from([
+            "motions",
+            "label",
+            "submit",
+            "vid_1_r0",
+            "--stdin",
+        ])
+        .expect("label submit --stdin");
+        assert!(matches!(
+            cli.command,
+            Command::Label {
+                command: LabelCommand::Submit { stdin, file: None, .. }
+            } if stdin
+        ));
+
+        let cli = Cli::try_parse_from([
+            "motions",
+            "label",
+            "resolve",
+            "lbl_1",
+            "--overall",
+            "good",
+            "--status",
+            "gold",
+            "--notes",
+            "reviewed by clinician",
+        ])
+        .expect("label resolve");
+        assert!(matches!(
+            cli.command,
+            Command::Label {
+                command: LabelCommand::Resolve { label_id, overall, status, notes }
+            } if label_id == "lbl_1"
+                && overall == "good"
+                && status.as_deref() == Some("gold")
+                && notes.as_deref() == Some("reviewed by clinician")
+        ));
+
+        // Missing --file/--stdin and invalid enum values are usage errors (exit code 2).
+        assert_eq!(
+            run_from(["motions", "label", "submit", "vid_1_r0"]),
+            2
+        );
+        assert_eq!(
+            run_from([
+                "motions",
+                "label",
+                "resolve",
+                "lbl_1",
+                "--overall",
+                "ok",
+            ]),
+            2
+        );
+    }
+
+    #[test]
+    fn step5_and_step6_cli_arguments_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "mcp", "--server", "http://127.0.0.1:9000", "--actor", "agent:custom"]).unwrap().command,
+            Command::Mcp
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "splits", "lock"]).unwrap().command,
+            Command::Splits { command: SplitsCommand::Lock }
+        ));
+        let cli = Cli::try_parse_from([
+            "motions", "label", "autolabel",
+            "--provider", "gemini",
+            "--model", "gemini-2.5-flash",
+            "--api-key-env", "GEMINI_API_KEY",
+            "--base-url", "http://127.0.0.1:8080",
+            "--exercise-id", "squat",
+            "--max-tasks", "10",
+            "--wait",
+        ]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Label {
+                command: LabelCommand::Autolabel { ref provider, ref model, ref api_key_env, max_tasks: Some(10), wait: true, .. }
+            } if provider == "gemini" && model == "gemini-2.5-flash" && api_key_env == "GEMINI_API_KEY"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "label", "import-gold", "--file", "/tmp/gold.json"]).unwrap().command,
+            Command::Label { command: LabelCommand::ImportGold { .. } }
+        ));
+        let cli = Cli::try_parse_from([
+            "motions", "label", "calibrate",
+            "--exercise-id", "squat",
+            "--kappa-threshold", "0.7",
+            "--min-samples", "3",
+            "--apply",
+        ]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Label {
+                command: LabelCommand::Calibrate { exercise_id: Some(_), kappa_threshold: Some(k), min_samples: Some(3), apply: true }
+            } if (k - 0.7).abs() < 1e-6
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "label", "calibration"]).unwrap().command,
+            Command::Label { command: LabelCommand::Calibration }
+        ));
+        // Invalid provider is a clap usage error (exit 2).
+        assert_eq!(
+            run_from(["motions", "label", "autolabel", "--provider", "bad", "--model", "m", "--api-key-env", "E"]),
+            2
+        );
+    }
+
+    #[test]
+    fn usage_errors_map_to_exit_code_two() {
+        assert_eq!(
+            run_from(["motions", "settings", "set", "not_a_pair"]),
+            2
+        );
+        assert_eq!(run_from(["motions", "unknown-command"]), 2);
+    }
+
+    #[derive(Serialize)]
+    struct SettingsFixture {
+        bridge: serde_json::Value,
+        split_seed: u64,
+    }
+
+    impl Default for SettingsFixture {
+        fn default() -> Self {
+            Self {
+                bridge: json!({ "window": { "duration_ms": 5000, "num_steps": 60 } }),
+                split_seed: 42,
+            }
+        }
+    }
+}
