@@ -1152,6 +1152,11 @@ fn mcp_binary_autostarts_local_workbench_on_first_tool_call() {
     let work = temp_workdir("autostart_live");
     let data_dir = work.join("data");
 
+    let stdout_path = work.join("mcp_stdout.txt");
+    let stderr_path = work.join("mcp_stderr.txt");
+    let stdout_file = fs::File::create(&stdout_path).expect("create stdout temp file");
+    let stderr_file = fs::File::create(&stderr_path).expect("create stderr temp file");
+
     let mut child = Command::new(motions_bin)
         .args([
             "mcp",
@@ -1167,8 +1172,8 @@ fn mcp_binary_autostarts_local_workbench_on_first_tool_call() {
         .arg("--data-dir")
         .arg(&data_dir)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .expect("spawn motions mcp");
 
@@ -1181,14 +1186,43 @@ fn mcp_binary_autostarts_local_workbench_on_first_tool_call() {
         );
         stdin.write_all(reqs.as_bytes()).unwrap();
     }
+    drop(child.stdin.take());
 
-    let output = child.wait_with_output().expect("wait motions mcp");
-    assert!(
-        output.status.success(),
-        "motions mcp failed: stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().expect("poll motions mcp") {
+            Some(st) => break st,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let out_txt = fs::read_to_string(&stdout_path).unwrap_or_default();
+                let err_txt = fs::read_to_string(&stderr_path).unwrap_or_default();
+                let wb_log = fs::read_to_string(data_dir.join("workbench.log")).unwrap_or_default();
+                panic!(
+                    "motions mcp timed out after 30s\nstdout={out_txt}\nstderr={err_txt}\nworkbench.log={wb_log}"
+                );
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+
+    // Best-effort cleanup of the detached workbench process spawned for this test port.
+    if let Some(pid_str) = stderr
+        .split("pid=")
+        .nth(1)
+        .and_then(|s| s.split([',', ')']).next())
+        && let Ok(pid) = pid_str.trim().parse::<u32>()
+    {
+        #[cfg(unix)]
+        let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+    }
+
+    assert!(status.success(), "motions mcp failed ({status}): stderr={stderr}");
     let lines: Vec<Value> = stdout
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("non-JSON stdout line {l:?}: {e}")))
@@ -1204,18 +1238,5 @@ fn mcp_binary_autostarts_local_workbench_on_first_tool_call() {
     assert_eq!(health["ok"], json!(true));
     assert!(data_dir.join("workbench.log").is_file());
 
-    // Best-effort cleanup of the detached workbench process spawned for this test port.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if let Some(pid_str) = stderr
-        .split("pid=")
-        .nth(1)
-        .and_then(|s| s.split([',', ')']).next())
-        && let Ok(pid) = pid_str.trim().parse::<u32>()
-    {
-        #[cfg(unix)]
-        let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
-        #[cfg(windows)]
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
-    }
     let _ = fs::remove_dir_all(&work);
 }
