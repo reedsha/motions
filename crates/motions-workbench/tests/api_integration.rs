@@ -63,7 +63,7 @@ async fn workbench_api_and_static_ui_smoke() {
 
     let ui = raw_get("/").await;
     assert!(ui.starts_with("HTTP/1.1 200"), "ui={ui}");
-    assert!(ui.contains("motions — Local Workbench"));
+    assert!(ui.contains("motions-lab — Training &amp; Evaluation"));
 
     let verify = raw_get("/api/bundle/verify").await;
     assert!(verify.starts_with("HTTP/1.1 400"), "verify={verify}");
