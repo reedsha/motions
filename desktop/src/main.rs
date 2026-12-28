@@ -88,6 +88,20 @@ fn pick_loopback_port(preferred: u16) -> Result<u16, String> {
     Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
 }
 
+fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    let start = len.saturating_sub(max_bytes as u64);
+    let _ = file.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    let _ = file.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
 fn spawn_and_wait(
     motions_bin: &Path,
     port: u16,

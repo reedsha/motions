@@ -1272,6 +1272,22 @@ fn copy_motions_with_dlls(src_bin: &Path, dst_dir: &Path) -> PathBuf {
     dst_bin
 }
 
+fn run_cmd_to_files(mut cmd: Command, work: &Path, tag: &str) -> (std::process::ExitStatus, String, String) {
+    let stdout_path = work.join(format!("{tag}.stdout.txt"));
+    let stderr_path = work.join(format!("{tag}.stderr.txt"));
+    let stdout_file = fs::File::create(&stdout_path).expect("create stdout temp file");
+    let stderr_file = fs::File::create(&stderr_path).expect("create stderr temp file");
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .status()
+        .expect("run command");
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, stdout, stderr)
+}
+
 #[test]
 fn single_binary_motions_runs_standalone_with_embedded_ui_and_rubrics() {
     let src_bin = Path::new(env!("CARGO_BIN_EXE_motions"));
@@ -1291,20 +1307,17 @@ fn single_binary_motions_runs_standalone_with_embedded_ui_and_rubrics() {
     let server_url = format!("http://127.0.0.1:{port}");
 
     // 1. Running `motions status` from an empty directory auto-starts `motions serve`.
-    let status_out = Command::new(&solo_bin)
+    let mut status_cmd = Command::new(&solo_bin);
+    status_cmd
         .current_dir(&empty_cwd)
         .env("MOTIONS_DATA_DIR", &data_dir)
         .env("MOTIONS_NO_AUTO_PATH", "1")
-        .args(["--server", &server_url, "status"])
-        .output()
-        .expect("run solo motions status");
-
-    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
-    let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+        .args(["--server", &server_url, "status"]);
+    let (status_exit, status_stdout, status_stderr) =
+        run_cmd_to_files(status_cmd, &work, "solo_status");
     assert!(
-        status_out.status.success(),
-        "solo motions status failed ({}): stdout={status_stdout}\nstderr={status_stderr}",
-        status_out.status
+        status_exit.success(),
+        "solo motions status failed ({status_exit}): stdout={status_stdout}\nstderr={status_stderr}"
     );
     let status_json: Value = serde_json::from_str(&status_stdout).expect("status JSON");
     assert!(status_json.get("steps").is_some(), "status={status_json}");
@@ -1340,15 +1353,15 @@ fn single_binary_motions_runs_standalone_with_embedded_ui_and_rubrics() {
     assert_eq!(health_json["environment"]["training_scripts_ready"], true);
 
     // 3. `motions ui --no-browser` returns ok + URL cleanly.
-    let ui_out = Command::new(&solo_bin)
+    let mut ui_cmd = Command::new(&solo_bin);
+    ui_cmd
         .current_dir(&empty_cwd)
         .env("MOTIONS_DATA_DIR", &data_dir)
         .env("MOTIONS_NO_AUTO_PATH", "1")
-        .args(["--server", &server_url, "ui", "--no-browser"])
-        .output()
-        .expect("run solo motions ui");
-    assert!(ui_out.status.success(), "motions ui failed: {}", String::from_utf8_lossy(&ui_out.stderr));
-    let ui_json: Value = serde_json::from_slice(&ui_out.stdout).expect("ui JSON");
+        .args(["--server", &server_url, "ui", "--no-browser"]);
+    let (ui_exit, ui_stdout, ui_stderr) = run_cmd_to_files(ui_cmd, &work, "solo_ui");
+    assert!(ui_exit.success(), "motions ui failed: {ui_stderr}");
+    let ui_json: Value = serde_json::from_str(&ui_stdout).expect("ui JSON");
     assert_eq!(ui_json["ok"], true);
     assert_eq!(ui_json["browser_opened"], false);
     assert_eq!(ui_json["url"], server_url);
@@ -1398,20 +1411,17 @@ fn server_discovery_status_stop_and_restart_work_end_to_end() {
     };
 
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(&solo_bin)
-            .current_dir(&empty_cwd)
+        let mut cmd = Command::new(&solo_bin);
+        cmd.current_dir(&empty_cwd)
             .env("MOTIONS_DATA_DIR", &data_dir)
             .env("MOTIONS_NO_AUTO_PATH", "1")
-            .args(args)
-            .output()
-            .expect("run motions");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+            .args(args);
+        let tag = args.join("_").replace([':', '/', '.', '-'], "_");
+        let (exit, stdout, stderr) = run_cmd_to_files(cmd, &work, &tag);
         assert!(
-            out.status.success(),
-            "motions {:?} failed ({}): stdout={stdout}\nstderr={stderr}",
+            exit.success(),
+            "motions {:?} failed ({exit}): stdout={stdout}\nstderr={stderr}",
             args,
-            out.status
         );
         serde_json::from_str(&stdout).expect("JSON stdout")
     };
