@@ -301,6 +301,7 @@ fn video_entry(
         licence: Some("CC-BY-4.0".to_string()),
         commercial_ok: Some(true),
         camera_view: Some("side".to_string()),
+        reps_proposed: false,
     }
 }
 

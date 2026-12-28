@@ -858,6 +858,7 @@ dependencies = [
  "clap",
  "image",
  "imageproc",
+ "motions-cli",
  "motions-core",
  "motions-inference",
  "serde",

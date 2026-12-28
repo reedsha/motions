@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::autostart::{AutostartConfig, ensure_workbench_running};
 use crate::ExitClass;
 
 /// HTTP methods used by the workbench API.
@@ -37,7 +38,12 @@ impl ClientError {
     pub fn to_json(&self) -> Value {
         match self {
             Self::Api { status, body } => api_error_json(*status, body),
-            Self::Unreachable { message } | Self::Local { message } => json!({
+            Self::Unreachable { message } => json!({
+                "error": message,
+                "status": Value::Null,
+                "hint": "Start the motions Workbench desktop app or run `motions-workbench --port 8765`, set --server / MOTIONS_SERVER, or run `motions mcp` (which auto-starts a local workbench server automatically).",
+            }),
+            Self::Local { message } => json!({
                 "error": message,
                 "status": Value::Null,
             }),
@@ -86,19 +92,41 @@ pub struct Client {
     agent: ureq::Agent,
     server: String,
     actor: String,
+    autostart: Option<AutostartConfig>,
 }
 
 impl Client {
     pub fn new(server: &str, actor: &str) -> Self {
+        Self::build(server, actor, None)
+    }
+
+    pub fn with_autostart(server: &str, actor: &str, autostart: AutostartConfig) -> Self {
+        Self::build(server, actor, Some(autostart))
+    }
+
+    fn build(server: &str, actor: &str, autostart: Option<AutostartConfig>) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(10)))
             .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_call(Some(Duration::from_secs(120)))
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
             server: server.trim().trim_end_matches('/').to_string(),
             actor: actor.to_string(),
+            autostart,
+        }
+    }
+
+    pub fn autostart_enabled(&self) -> bool {
+        self.autostart.as_ref().is_some_and(|c| c.enabled)
+    }
+
+    fn try_autostart(&self) -> Result<bool, String> {
+        match &self.autostart {
+            Some(cfg) if cfg.enabled => ensure_workbench_running(&self.server, cfg),
+            _ => Ok(false),
         }
     }
 
@@ -140,17 +168,54 @@ impl Client {
         &self.actor
     }
 
+    /// Configured workbench base URL.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
     /// Downloads raw (binary) bytes from a GET endpoint. Non-2xx returns `ClientError::Api`.
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
+        self.get_bytes_with_query(path, &[])
+    }
+
+    /// Downloads raw (binary) bytes from a GET endpoint with query parameters.
+    pub fn get_bytes_with_query(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<u8>, ClientError> {
         let url = format!("{}{}", self.server, path);
-        let resp = self
-            .agent
-            .get(&url)
-            .header("X-Motions-Actor", self.actor.as_str())
-            .call()
-            .map_err(|err| ClientError::Unreachable {
-                message: format!("cannot reach workbench server at {}: {err}", self.server),
-            })?;
+        let send_once = || {
+            let mut req = self
+                .agent
+                .get(&url)
+                .header("X-Motions-Actor", self.actor.as_str());
+            for &(k, v) in query {
+                req = req.query(k, v);
+            }
+            req.call()
+        };
+        let resp = match send_once() {
+            Ok(r) => r,
+            Err(err) => match self.try_autostart() {
+                Ok(true) => send_once().map_err(|retry_err| ClientError::Unreachable {
+                    message: format!("cannot reach workbench server at {}: {retry_err}", self.server),
+                })?,
+                Ok(false) => {
+                    return Err(ClientError::Unreachable {
+                        message: format!("cannot reach workbench server at {}: {err}", self.server),
+                    });
+                }
+                Err(start_err) => {
+                    return Err(ClientError::Unreachable {
+                        message: format!(
+                            "cannot reach workbench server at {}: {err}; auto-start failed: {start_err}",
+                            self.server
+                        ),
+                    });
+                }
+            },
+        };
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
             let mut buf = Vec::new();
@@ -231,7 +296,11 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
         let url = format!("{}{}", self.server, path);
-        let result = match method {
+        let payload = match body {
+            Some(v) => v.to_string(),
+            None => "{}".to_string(),
+        };
+        let send_once = || match method {
             HttpMethod::Get => {
                 let mut req = self
                     .agent
@@ -255,10 +324,6 @@ impl Client {
                 req.call()
             }
             HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch => {
-                let payload = match body {
-                    Some(v) => v.to_string(),
-                    None => "{}".to_string(),
-                };
                 let bytes = payload.as_bytes();
                 match method {
                     HttpMethod::Post => {
@@ -301,9 +366,27 @@ impl Client {
             }
         };
 
-        let mut resp = result.map_err(|err| ClientError::Unreachable {
-            message: format!("cannot reach workbench server at {}: {err}", self.server),
-        })?;
+        let mut resp = match send_once() {
+            Ok(r) => r,
+            Err(err) => match self.try_autostart() {
+                Ok(true) => send_once().map_err(|retry_err| ClientError::Unreachable {
+                    message: format!("cannot reach workbench server at {}: {retry_err}", self.server),
+                })?,
+                Ok(false) => {
+                    return Err(ClientError::Unreachable {
+                        message: format!("cannot reach workbench server at {}: {err}", self.server),
+                    });
+                }
+                Err(start_err) => {
+                    return Err(ClientError::Unreachable {
+                        message: format!(
+                            "cannot reach workbench server at {}: {err}; auto-start failed: {start_err}",
+                            self.server
+                        ),
+                    });
+                }
+            },
+        };
         let status = resp.status().as_u16();
         let text = resp
             .body_mut()

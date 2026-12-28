@@ -53,9 +53,42 @@ pub enum OneStageFormat {
     /// RTMO-style `[1, N, 5]` boxes + `[1, N, K, 3]` keypoints (falls back to `[1, K, 3]`).
     RtmoCoco17,
     /// MoveNet-style `[1, 1, 17, 3]` normalized `[y, x, score]`.
+    #[serde(alias = "movenet17")]
     MoveNet17,
     /// Direct `[1, K, 3]` normalized `[x, y, score]`.
     SimpleKeypoints,
+}
+
+/// Inspects a 1-stage ONNX pose model's first input tensor and returns its static
+/// 4D shape (`[1, H, W, 3]` for NHWC or `[1, 3, H, W]` for NCHW), if statically known.
+pub fn inspect_onnx_input_size(model_path: &Path) -> Result<Option<Vec<usize>>> {
+    let session = crate::ort_err(
+        crate::ort_err(
+            crate::ort_err(Session::builder(crate::ort_env()))?
+                .with_intra_threads(1),
+        )?
+        .commit_from_file(model_path),
+    )
+    .with_context(|| format!("inspect ONNX model: {}", model_path.display()))?;
+
+    let Some(ValueType::Tensor { shape, .. }) = session.inputs().first().map(|i| i.dtype()) else {
+        return Ok(None);
+    };
+    if shape.len() != 4 {
+        return Ok(None);
+    }
+    let d1 = shape[1];
+    let d2 = shape[2];
+    let d3 = shape[3];
+    // NHWC: [N, H, W, 3]
+    if d3 == 3 && d1 > 0 && d2 > 0 {
+        return Ok(Some(vec![1, d1 as usize, d2 as usize, 3]));
+    }
+    // NCHW: [N, 3, H, W]
+    if d1 == 3 && d2 > 0 && d3 > 0 {
+        return Ok(Some(vec![1, 3, d2 as usize, d3 as usize]));
+    }
+    Ok(None)
 }
 
 /// One-stage ONNX Runtime pose backend (e.g., RTMO or MoveNet).

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -495,6 +496,170 @@ pub async fn get_rubric(
     }
 }
 
+/// Updates `auto_label_enabled` for a single LLM-decided fault in `<rubrics_dir>/<exercise>.json`
+/// atomically (validating the full rubric before writing).
+pub fn set_fault_auto_label_enabled(
+    rubrics_dir: &Path,
+    exercise_id: &str,
+    fault_id: &str,
+    enabled: bool,
+) -> std::result::Result<serde_json::Value, (StatusCode, String)> {
+    if !rubrics_dir.is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Rubrics directory not found: {}", rubrics_dir.display()),
+        ));
+    }
+    let mut target_path: Option<PathBuf> = None;
+    let entries = fs::read_dir(rubrics_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read rubrics dir: {e}")))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && val.get("exercise_id").and_then(|v| v.as_str()) == Some(exercise_id)
+        {
+            target_path = Some(p);
+            break;
+        }
+    }
+    let Some(path) = target_path else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("No rubric found for exercise_id '{exercise_id}'"),
+        ));
+    };
+
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("read rubric {}: {e}", path.display()),
+        )
+    })?;
+    let mut doc: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("parse rubric {}: {e}", path.display()),
+        )
+    })?;
+
+    let mut found = false;
+    let mut updated_fault: Option<serde_json::Value> = None;
+    let mut previous: Option<bool> = None;
+    if let Some(arr) = doc.get_mut("faults").and_then(|v| v.as_array_mut()) {
+        for f in arr.iter_mut() {
+            if f.get("id").and_then(|v| v.as_str()) != Some(fault_id) {
+                continue;
+            }
+            found = true;
+            if f.get("decided_by").and_then(|v| v.as_str()) != Some("llm") {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Fault '{fault_id}' in rubric '{exercise_id}' is code-decided; auto_label_enabled only applies to LLM-decided faults."
+                    ),
+                ));
+            }
+            previous = Some(
+                f.get("auto_label_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            );
+            f["auto_label_enabled"] = serde_json::json!(enabled);
+            updated_fault = Some(f.clone());
+            break;
+        }
+    }
+    if !found {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Fault '{fault_id}' not found in rubric '{exercise_id}'"),
+        ));
+    }
+
+    let parsed: Rubric = serde_json::from_value(doc.clone()).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("updated rubric failed schema parse: {e}"),
+        )
+    })?;
+    parsed.validate().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("updated rubric failed validation: {e}"),
+        )
+    })?;
+
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialize rubric: {e}"),
+        )
+    })?;
+    fs::write(&tmp, bytes).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("write {}: {e}", tmp.display()),
+        )
+    })?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("rename {} -> {}: {e}", tmp.display(), path.display()),
+        )
+    })?;
+
+    Ok(serde_json::json!({
+        "exercise_id": parsed.exercise_id,
+        "rubric_version": parsed.rubric_version,
+        "fault_id": fault_id,
+        "previous_auto_label_enabled": previous,
+        "auto_label_enabled": enabled,
+        "fault": updated_fault,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetRubricFaultRequest {
+    pub auto_label_enabled: bool,
+}
+
+pub async fn set_rubric_fault(
+    State(state): State<AppState>,
+    AxumPath((exercise_id, fault_id)): AxumPath<(String, String)>,
+    payload: Result<Json<SetRubricFaultRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid rubric fault update body: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let dir = state.repo_root.join("rubrics");
+    let enabled = req.auto_label_enabled;
+    let res = tokio::task::spawn_blocking(move || {
+        set_fault_auto_label_enabled(&dir, &exercise_id, &fault_id, enabled)
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err((status, msg))) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("rubric update task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +944,44 @@ mod tests {
             load_rubrics_from_dir(&dir).is_err(),
             "duplicate exercise_id across files rejected"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_fault_auto_label_enabled_toggles_llm_and_rejects_code_fault() {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_rubric_toggle_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(repo_root().join("rubrics/squat.json"), dir.join("squat.json")).unwrap();
+
+        let off = set_fault_auto_label_enabled(&dir, "squat", "knee_valgus", false)
+            .expect("disable llm fault");
+        assert_eq!(off["previous_auto_label_enabled"], serde_json::json!(true));
+        assert_eq!(off["auto_label_enabled"], serde_json::json!(false));
+        let reloaded = load_rubric(&dir, "squat").unwrap().unwrap();
+        assert!(!reloaded.fault("knee_valgus").unwrap().auto_label_enabled);
+
+        let on = set_fault_auto_label_enabled(&dir, "squat", "knee_valgus", true)
+            .expect("re-enable llm fault");
+        assert_eq!(on["previous_auto_label_enabled"], serde_json::json!(false));
+        assert_eq!(on["auto_label_enabled"], serde_json::json!(true));
+        let reloaded2 = load_rubric(&dir, "squat").unwrap().unwrap();
+        assert!(reloaded2.fault("knee_valgus").unwrap().auto_label_enabled);
+
+        let code_err = set_fault_auto_label_enabled(&dir, "squat", "shallow_depth", false)
+            .expect_err("code fault must be rejected");
+        assert_eq!(code_err.0, StatusCode::BAD_REQUEST);
+
+        let missing_err = set_fault_auto_label_enabled(&dir, "squat", "no_such_fault", true)
+            .expect_err("unknown fault must return 404");
+        assert_eq!(missing_err.0, StatusCode::NOT_FOUND);
 
         let _ = fs::remove_dir_all(&dir);
     }

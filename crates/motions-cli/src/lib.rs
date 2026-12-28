@@ -4,8 +4,11 @@
 //! stable code: 0 success, 1 API error or failed/timed-out job, 2 usage error,
 //! 3 server unreachable.
 
+pub mod autostart;
 pub mod client;
 pub mod mcp;
+pub mod mcp_install;
+pub mod service;
 
 pub use client::Client as MotionsClient;
 
@@ -92,14 +95,22 @@ pub enum Command {
         #[command(subcommand)]
         command: SplitsCommand,
     },
-    /// Train, benchmark, and export the judging bundle.
+    /// Train, benchmark, and export a versioned judging bundle snapshot.
     Train {
         #[arg(long)]
         epochs: Option<u32>,
+        /// Promote the new snapshot to live bundle/ even if its locked-test score is lower than the current champion.
+        #[arg(long)]
+        force_promote: bool,
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
+    },
+    /// Inspect, promote/roll back, or delete versioned training runs.
+    Runs {
+        #[command(subcommand)]
+        command: RunsCommand,
     },
     /// List, inspect, or wait on background jobs.
     Jobs {
@@ -148,8 +159,95 @@ pub enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Run a JSON-RPC 2.0 stdio MCP server for AI agents (stdout is protocol-only).
-    Mcp,
+    /// Run a JSON-RPC 2.0 stdio MCP server for AI agents (default when no subcommand is given),
+    /// or inspect/install/uninstall `motions` MCP in local AI agent configs.
+    Mcp {
+        /// Optional MCP management subcommand (`status`, `install`, `uninstall`). Omit to run stdio MCP server.
+        #[command(subcommand)]
+        action: Option<McpCommand>,
+        /// Disable automatic startup of `motions-workbench` (also MOTIONS_NO_AUTOSTART=1).
+        #[arg(long)]
+        no_autostart: bool,
+        /// Explicit path to `motions-workbench` binary (also MOTIONS_WORKBENCH_BIN).
+        #[arg(long)]
+        workbench_bin: Option<PathBuf>,
+        /// Explicit repo/resource directory containing `ui/` and `rubrics/` (also MOTIONS_REPO_ROOT).
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        /// Explicit persistent data directory for auto-started workbench (also MOTIONS_DATA_DIR).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Manage optional per-user login auto-start for the local `motions-workbench` & HTTP MCP server.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Detect installed AI agents and check whether `motions` MCP is registered in each.
+    Status,
+    /// Register `motions` MCP with installed (or explicitly chosen) AI agents across Linux, macOS, and Windows.
+    Install {
+        /// Comma-separated or repeated agent IDs (e.g. antigravity,claude-desktop,claude-code,cursor,windsurf,opencode,vscode,codex). Defaults to all detected agents.
+        #[arg(long)]
+        clients: Vec<String>,
+        /// Register in all 8 supported AI agent config locations even if not yet detected on disk.
+        #[arg(long)]
+        all: bool,
+        /// Transport written to configs: `stdio` (default, auto-starts server) or `http` (Streamable HTTP `/mcp`).
+        #[arg(long, default_value = "stdio", value_parser = ["stdio", "http"])]
+        transport: String,
+        /// Explicit `motions` binary path to embed in stdio configs (defaults to current executable).
+        #[arg(long)]
+        motions_bin: Option<String>,
+        /// Preview changes without modifying any config files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove `motions` MCP from AI agent config files without touching other servers.
+    Uninstall {
+        /// Comma-separated or repeated agent IDs. Defaults to all currently installed agents.
+        #[arg(long)]
+        clients: Vec<String>,
+        /// Attempt removal across all 8 supported AI agent config files.
+        #[arg(long)]
+        all: bool,
+        /// Preview removals without modifying any config files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Check whether per-user login auto-start is installed and if `motions-workbench` is running.
+    Status {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+    },
+    /// Install and enable per-user login auto-start (`systemd --user`, `launchd`, or Windows Startup).
+    Install {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        workbench_bin: Option<PathBuf>,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Disable and remove per-user login auto-start.
+    Uninstall {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -391,6 +489,23 @@ pub enum LabelCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum RunsCommand {
+    /// List versioned training runs newest-first.
+    List {
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
+    /// Show details and full benchmark report for one saved run.
+    Get { id: String },
+    /// Promote or roll back live bundle/ to a specific saved run.
+    Promote { id: String },
+    /// Delete a non-active archived training run from disk.
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum BundleCommand {
     Verify,
     Load {
@@ -455,8 +570,48 @@ fn set_dotted_inner(
             bail!("unknown setting key '{full_key}': parent is not an object");
         };
         let leaf = parts[0];
-        if !obj.contains_key(leaf) {
+        let Some(existing) = obj.get(leaf) else {
             bail!("unknown setting key '{full_key}'");
+        };
+        let actual_type = match &value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        match existing {
+            Value::Object(_) => {
+                bail!("setting key '{full_key}' refers to an object; set one of its leaf keys instead")
+            }
+            Value::Array(_) => {
+                if !value.is_array() {
+                    bail!("invalid type for setting '{full_key}': expected array, got {actual_type}");
+                }
+            }
+            Value::Bool(_) => {
+                if !value.is_boolean() {
+                    bail!("invalid type for setting '{full_key}': expected boolean, got {actual_type}");
+                }
+            }
+            Value::String(_) => {
+                if !value.is_string() {
+                    bail!("invalid type for setting '{full_key}': expected string, got {actual_type}");
+                }
+            }
+            Value::Number(n) if n.is_i64() || n.is_u64() => {
+                if !(value.is_i64() || value.is_u64()) {
+                    bail!("invalid type for setting '{full_key}': expected integer, got {actual_type}");
+                }
+            }
+            Value::Number(_) => {
+                if !value.is_number() {
+                    bail!("invalid type for setting '{full_key}': expected number, got {actual_type}");
+                }
+            }
+            Value::Null => {}
         }
         obj.insert(leaf.to_string(), value);
         return Ok(());
@@ -483,7 +638,7 @@ where
 {
     match Cli::try_parse_from(args) {
         Ok(cli) => {
-            if matches!(cli.command, Command::Mcp) {
+            if matches!(cli.command, Command::Mcp { action: None, .. }) {
                 return run_mcp_command(cli);
             }
             let (class, out) = execute(cli);
@@ -539,8 +694,29 @@ fn resolve_server_actor(
 }
 
 fn run_mcp_command(cli: Cli) -> i32 {
+    let (no_autostart, workbench_bin, repo_root, data_dir) = match cli.command {
+        Command::Mcp {
+            action: None,
+            no_autostart,
+            workbench_bin,
+            repo_root,
+            data_dir,
+        } => (no_autostart, workbench_bin, repo_root, data_dir),
+        _ => unreachable!("run_mcp_command only called for Command::Mcp with no subcommand"),
+    };
     let (server, actor) = resolve_server_actor(cli.server, cli.actor, "agent:mcp");
-    let client = Client::new(&server, &actor);
+    let env_no_autostart = std::env::var("MOTIONS_NO_AUTOSTART")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let autostart_cfg = autostart::AutostartConfig {
+        enabled: !no_autostart && !env_no_autostart,
+        workbench_bin: workbench_bin
+            .or_else(|| std::env::var_os("MOTIONS_WORKBENCH_BIN").map(PathBuf::from)),
+        repo_root: repo_root.or_else(|| std::env::var_os("MOTIONS_REPO_ROOT").map(PathBuf::from)),
+        data_dir: data_dir.or_else(|| std::env::var_os("MOTIONS_DATA_DIR").map(PathBuf::from)),
+        ..autostart::AutostartConfig::default()
+    };
+    let client = Client::with_autostart(&server, &actor, autostart_cfg);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     match mcp::run_mcp_stdio(stdin.lock(), stdout.lock(), &client) {
@@ -637,15 +813,49 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         },
         Command::Train {
             epochs,
+            force_promote,
             wait,
             timeout_secs,
         } => {
-            let body = match epochs {
-                Some(n) => json!({ "epochs": n }),
-                None => json!({}),
-            };
-            start_job(&client, client.post("/api/jobs/train", &body), wait, timeout_secs)
+            let mut body = serde_json::Map::new();
+            if let Some(n) = epochs {
+                body.insert("epochs".to_string(), json!(n));
+            }
+            if force_promote {
+                body.insert("force_promote".to_string(), json!(true));
+            }
+            start_job(
+                &client,
+                client.post("/api/jobs/train", &Value::Object(body)),
+                wait,
+                timeout_secs,
+            )
         }
+        Command::Runs { command } => match command {
+            RunsCommand::List { limit, offset } => {
+                let mut owned: Vec<(&str, String)> = Vec::new();
+                if let Some(l) = limit {
+                    owned.push(("limit", l.to_string()));
+                }
+                if let Some(o) = offset {
+                    owned.push(("offset", o.to_string()));
+                }
+                let query: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                from_client(client.get_with_query("/api/runs", &query))
+            }
+            RunsCommand::Get { id } => from_client(client.get(&format!(
+                "/api/runs/{}",
+                encode_path_segment(&id)
+            ))),
+            RunsCommand::Promote { id } => from_client(client.post(
+                &format!("/api/runs/{}/promote", encode_path_segment(&id)),
+                &json!({}),
+            )),
+            RunsCommand::Delete { id } => from_client(client.delete(&format!(
+                "/api/runs/{}",
+                encode_path_segment(&id)
+            ))),
+        },
         Command::Jobs { command } => match command {
             JobsCommand::List => from_client(client.get("/api/jobs")),
             JobsCommand::Get { id } => from_client(client.get(&format!(
@@ -968,7 +1178,172 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             };
             from_client(client.get_with_query("/api/agent-log", query))
         }
-        Command::Mcp => unreachable!("mcp handled in run_from"),
+        Command::Mcp {
+            action: Some(action),
+            ..
+        } => execute_mcp_action(action, &server),
+        Command::Mcp { action: None, .. } => unreachable!("stdio mcp handled in run_from"),
+        Command::Service { command } => execute_service_command(command),
+    }
+}
+
+fn execute_mcp_action(action: McpCommand, server_url: &str) -> (ExitClass, Value) {
+    let env = mcp_install::PlatformEnv::current();
+    match action {
+        McpCommand::Status => {
+            let clients = mcp_install::list_client_statuses(&env);
+            let detected_count = clients.iter().filter(|c| c.detected).count();
+            let installed_count = clients.iter().filter(|c| c.installed).count();
+            ok(json!({
+                "os": env.os,
+                "motions_bin": mcp_install::resolve_motions_binary(),
+                "server_url": server_url,
+                "mcp_http_url": format!("{}/mcp", server_url.trim().trim_end_matches('/')),
+                "detected_count": detected_count,
+                "installed_count": installed_count,
+                "clients": clients,
+            }))
+        }
+        McpCommand::Install {
+            clients,
+            all,
+            transport,
+            motions_bin,
+            dry_run,
+        } => {
+            let Some(tr) = mcp_install::McpTransport::parse(&transport) else {
+                return (
+                    ExitClass::Usage,
+                    json!({ "error": format!("invalid transport '{transport}'"), "status": Value::Null }),
+                );
+            };
+            let selected = match mcp_install::select_target_clients(&env, &clients, all, false) {
+                Ok(list) => list,
+                Err(e) => {
+                    return (
+                        ExitClass::Usage,
+                        json!({ "error": e.to_string(), "status": Value::Null }),
+                    );
+                }
+            };
+            let target = mcp_install::InstallTarget {
+                motions_bin: motions_bin.unwrap_or_else(mcp_install::resolve_motions_binary),
+                server_url: server_url.to_string(),
+                transport: tr,
+            };
+            let results: Vec<_> = selected
+                .iter()
+                .map(|&c| mcp_install::install_for_client(&env, c, &target, dry_run))
+                .collect();
+            let any_err = results.iter().any(|r| r.error.is_some());
+            let class = if any_err {
+                ExitClass::ApiError
+            } else {
+                ExitClass::Success
+            };
+            (
+                class,
+                json!({
+                    "ok": !any_err,
+                    "dry_run": dry_run,
+                    "transport": tr.as_str(),
+                    "motions_bin": target.motions_bin,
+                    "server_url": target.server_url,
+                    "mcp_http_url": target.mcp_http_url(),
+                    "selected_count": selected.len(),
+                    "results": results,
+                    "note": if selected.is_empty() {
+                        Some("No installed AI agent directories were detected. Pass --clients <id> or --all to write configs explicitly.")
+                    } else {
+                        None
+                    },
+                }),
+            )
+        }
+        McpCommand::Uninstall {
+            clients,
+            all,
+            dry_run,
+        } => {
+            let selected = match mcp_install::select_target_clients(&env, &clients, all, true) {
+                Ok(list) => list,
+                Err(e) => {
+                    return (
+                        ExitClass::Usage,
+                        json!({ "error": e.to_string(), "status": Value::Null }),
+                    );
+                }
+            };
+            let results: Vec<_> = selected
+                .iter()
+                .map(|&c| mcp_install::uninstall_for_client(&env, c, dry_run))
+                .collect();
+            let any_err = results.iter().any(|r| r.error.is_some());
+            let class = if any_err {
+                ExitClass::ApiError
+            } else {
+                ExitClass::Success
+            };
+            (
+                class,
+                json!({
+                    "ok": !any_err,
+                    "dry_run": dry_run,
+                    "selected_count": selected.len(),
+                    "results": results,
+                }),
+            )
+        }
+    }
+}
+
+fn execute_service_command(command: ServiceCommand) -> (ExitClass, Value) {
+    let env = mcp_install::PlatformEnv::current();
+    match command {
+        ServiceCommand::Status { port } => {
+            let opts = service::ServiceOptions {
+                port,
+                ..service::ServiceOptions::default()
+            };
+            ok(serde_json::to_value(service::service_status(&env, &opts)).unwrap_or_default())
+        }
+        ServiceCommand::Install {
+            port,
+            workbench_bin,
+            repo_root,
+            data_dir,
+            dry_run,
+        } => {
+            let opts = service::ServiceOptions {
+                port,
+                workbench_bin,
+                repo_root,
+                data_dir,
+                dry_run,
+                apply_os_commands: true,
+            };
+            match service::install_service(&env, &opts) {
+                Ok(res) => ok(serde_json::to_value(res).unwrap_or_default()),
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
+        ServiceCommand::Uninstall { port, dry_run } => {
+            let opts = service::ServiceOptions {
+                port,
+                dry_run,
+                ..service::ServiceOptions::default()
+            };
+            match service::uninstall_service(&env, &opts) {
+                Ok(res) => ok(serde_json::to_value(res).unwrap_or_default()),
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
     }
 }
 
@@ -1010,7 +1385,7 @@ fn wait_for_job(client: &Client, job_id: &str, timeout_secs: u64) -> (ExitClass,
                 if status == "succeeded" {
                     return ok(job);
                 }
-                if status == "failed" {
+                if status == "failed" || status == "cancelled" {
                     return (ExitClass::ApiError, job);
                 }
             }
@@ -1064,6 +1439,38 @@ mod tests {
         assert!(set_dotted_key(&mut settings, "", json!(1)).is_err());
         assert!(set_dotted_key(&mut settings, "bridge..num_steps", json!(1)).is_err());
         assert_eq!(settings["split_seed"], json!(42));
+    }
+
+    #[test]
+    fn set_dotted_key_rejects_wrong_value_types_with_key_name() {
+        let mut settings = json!({
+            "default_train_epochs": 12,
+            "split_train_ratio": 0.7,
+            "default_judging_engine": "onnx",
+            "bridge": { "window": { "num_steps": 60 } }
+        });
+        let err_int = set_dotted_key(&mut settings, "default_train_epochs", json!("twelve"))
+            .unwrap_err()
+            .to_string();
+        assert!(err_int.contains("default_train_epochs") && err_int.contains("integer"), "{err_int}");
+
+        let err_float_in_int = set_dotted_key(&mut settings, "bridge.window.num_steps", json!(12.5))
+            .unwrap_err()
+            .to_string();
+        assert!(err_float_in_int.contains("bridge.window.num_steps"), "{err_float_in_int}");
+
+        let err_str = set_dotted_key(&mut settings, "default_judging_engine", json!(123))
+            .unwrap_err()
+            .to_string();
+        assert!(err_str.contains("default_judging_engine") && err_str.contains("string"), "{err_str}");
+
+        let err_obj = set_dotted_key(&mut settings, "bridge.window", json!(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err_obj.contains("bridge.window"), "{err_obj}");
+
+        // Integer is valid for float fields.
+        assert!(set_dotted_key(&mut settings, "split_train_ratio", json!(1)).is_ok());
     }
 
     #[test]
@@ -1261,7 +1668,27 @@ mod tests {
     fn step5_and_step6_cli_arguments_parse() {
         assert!(matches!(
             Cli::try_parse_from(["motions", "mcp", "--server", "http://127.0.0.1:9000", "--actor", "agent:custom"]).unwrap().command,
-            Command::Mcp
+            Command::Mcp { action: None, no_autostart: false, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "mcp", "--no-autostart", "--data-dir", "/tmp/md"]).unwrap().command,
+            Command::Mcp { action: None, no_autostart: true, data_dir: Some(_), .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "mcp", "status"]).unwrap().command,
+            Command::Mcp { action: Some(McpCommand::Status), .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "mcp", "install", "--clients", "antigravity,cursor", "--transport", "http", "--dry-run"]).unwrap().command,
+            Command::Mcp { action: Some(McpCommand::Install { dry_run: true, .. }), .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "service", "status"]).unwrap().command,
+            Command::Service { command: ServiceCommand::Status { port: 8765 } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "service", "install", "--dry-run"]).unwrap().command,
+            Command::Service { command: ServiceCommand::Install { dry_run: true, .. } }
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "splits", "lock"]).unwrap().command,

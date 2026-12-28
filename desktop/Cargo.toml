@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "motions-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Tauri v2 desktop wrapper that auto-starts motions-workbench and bundles motions MCP."
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde_json = "1.0"
+ureq = "3"

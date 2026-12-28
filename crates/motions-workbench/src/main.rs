@@ -31,15 +31,18 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let state = AppState::new(args.repo_root, args.data_dir, args.ui_dir, args.bundle_dir)?;
-    let app = build_router(state);
 
     let addr = SocketAddr::new(args.host, args.port);
-    if addr.ip().is_loopback() {
-        println!("motions workbench listening at http://{addr} (local-only)");
-    } else {
-        println!("motions workbench listening at http://{addr} (LAN mode — trusted local network only)");
-    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr().unwrap_or(addr);
+    state.set_listen_addr(bound);
+    let app = build_router(state);
+
+    if bound.ip().is_loopback() {
+        println!("motions workbench listening at http://{bound} (local-only, MCP HTTP at http://{bound}/mcp)");
+    } else {
+        println!("motions workbench listening at http://{bound} (LAN mode — trusted local network only, MCP HTTP at http://{bound}/mcp)");
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }

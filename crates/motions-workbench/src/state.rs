@@ -1,8 +1,10 @@
 //! Shared persistent state, registered seeing models, and background job queue.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +15,7 @@ use motions_core::{
 };
 use motions_inference::{OneStageFormat, OnnxJudgingBackend, sha256_file};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Notify, RwLock, broadcast};
 
 /// Metadata for an imported local video (never uploaded anywhere).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,6 +41,24 @@ pub struct VideoEntry {
     pub commercial_ok: Option<bool>,
     #[serde(default)]
     pub camera_view: Option<String>,
+    /// True once rep-proposal has run on the current dot table (even if 0 reps were found).
+    #[serde(default)]
+    pub reps_proposed: bool,
+}
+
+/// Metadata for a quick local video uploaded on the Testing page (isolated from training data).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestingVideoEntry {
+    pub video_id: String,
+    pub filename: String,
+    pub local_path: String,
+    pub exercise_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub duration_ms: u64,
+    pub dot_table_path: Option<String>,
+    pub uploaded_at_ms: u64,
 }
 
 /// Who decides a rubric fault: deterministic Rust code or a vision LLM.
@@ -197,6 +217,9 @@ pub struct RepLabel {
     /// can compare consensus agent answers against expert annotations on the same rep.
     #[serde(default)]
     pub gold_reference: Option<GoldReference>,
+    /// Exact actor who resolved a disputed label via `/api/labels/{id}/resolve` (e.g. `agent:mcp`, `clinician:1`, `ui`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
 }
 
 /// One expert-annotated per-fault verdict inside a [`GoldReference`].
@@ -316,6 +339,212 @@ pub struct LoadedBundleInfo {
     pub bundle_dir: String,
 }
 
+/// Locked-test evaluation metrics captured for one training run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainingRunMetrics {
+    pub phase_accuracy: f64,
+    pub rep_count_mae: f64,
+    pub quality_f1: f64,
+    pub fault_f1: f64,
+    /// `phase_accuracy + quality_f1 + fault_f1` — matches `train_and_eval.py` winner selection.
+    pub combined_score: f64,
+}
+
+/// Promotion lifecycle state for one saved training run snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPromotionStatus {
+    /// Currently promoted to the live shipping `bundle/`.
+    Promoted,
+    /// Previously promoted, later replaced by another run.
+    Superseded,
+    /// Saved as archive because its locked-test score was lower than the current champion.
+    KeptAsArchive,
+}
+
+impl RunPromotionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Promoted => "promoted",
+            Self::Superseded => "superseded",
+            Self::KeptAsArchive => "kept_as_archive",
+        }
+    }
+}
+
+/// Persistent summary of one completed training + export snapshot under `<data_dir>/runs/<run_id>/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainingRunEntry {
+    pub run_id: String,
+    pub created_at_ms: u64,
+    pub epochs: u32,
+    pub selected_model: String,
+    pub metrics: TrainingRunMetrics,
+    pub videos_total: usize,
+    pub train_videos: usize,
+    pub test_videos: usize,
+    pub unique_people: usize,
+    pub labels_used: usize,
+    pub pose_model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    /// Directory containing this run's `artifacts/` and `bundle/` snapshot.
+    pub run_dir: String,
+    /// Self-contained exported bundle snapshot inside `run_dir/bundle`.
+    pub bundle_dir: String,
+    pub status: RunPromotionStatus,
+    #[serde(default)]
+    pub promotion_note: String,
+}
+
+/// Outcome of comparing a newly trained challenger run against the current champion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionDecision {
+    pub promote: bool,
+    pub note: String,
+}
+
+/// Decides whether a new training run should replace the live shipping `bundle/`.
+///
+/// Promotes when:
+/// - `force_promote` is true, OR
+/// - there is no existing live champion (or the live bundle is missing on disk), OR
+/// - the challenger's locked-test `combined_score` beats or ties the champion's score.
+pub fn decide_run_promotion(
+    new_score: f64,
+    champion: Option<&TrainingRunEntry>,
+    live_bundle_exists: bool,
+    force_promote: bool,
+) -> PromotionDecision {
+    match champion {
+        None => PromotionDecision {
+            promote: true,
+            note: format!(
+                "Promoted initial champion (locked-test score {new_score:.3})."
+            ),
+        },
+        Some(_champ) if !live_bundle_exists => PromotionDecision {
+            promote: true,
+            note: format!(
+                "Promoted to restore missing live bundle (locked-test score {new_score:.3})."
+            ),
+        },
+        Some(champ) if force_promote => {
+            let delta = new_score - champ.metrics.combined_score;
+            PromotionDecision {
+                promote: true,
+                note: format!(
+                    "Force-promoted over {} ({new_score:.3} vs {:.3}, delta {delta:+.3}).",
+                    champ.run_id, champ.metrics.combined_score
+                ),
+            }
+        }
+        Some(champ) if new_score + 1e-9 >= champ.metrics.combined_score => {
+            let delta = new_score - champ.metrics.combined_score;
+            PromotionDecision {
+                promote: true,
+                note: format!(
+                    "Promoted: beat/tied champion {} ({new_score:.3} vs {:.3}, delta {delta:+.3}).",
+                    champ.run_id, champ.metrics.combined_score
+                ),
+            }
+        }
+        Some(champ) => {
+            let delta = new_score - champ.metrics.combined_score;
+            PromotionDecision {
+                promote: false,
+                note: format!(
+                    "Kept as archive: score {new_score:.3} < champion {} ({:.3}, delta {delta:+.3}). Live bundle unchanged; promote manually if desired.",
+                    champ.run_id, champ.metrics.combined_score
+                ),
+            }
+        }
+    }
+}
+
+/// Allocates the next sequential `run_XXXX` ID not yet present in `existing` or `runs_dir`.
+pub fn next_run_id(existing: &[TrainingRunEntry], runs_dir: &Path) -> String {
+    let mut n = existing
+        .iter()
+        .filter_map(|r| r.run_id.strip_prefix("run_"))
+        .filter_map(|s| s.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    loop {
+        let candidate = format!("run_{n:04}");
+        let taken_in_index = existing.iter().any(|r| r.run_id == candidate);
+        let taken_on_disk = runs_dir.join(&candidate).exists();
+        if !taken_in_index && !taken_on_disk {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Replaces the files in `dst` with a copy of every top-level file in `src`, using
+/// temp-file renames per file so `dst` never contains half-written binaries.
+pub fn sync_dir_files(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        anyhow::bail!("source snapshot directory not found: {}", src.display());
+    }
+    fs::create_dir_all(dst)?;
+
+    let mut src_names = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|s| s.to_os_string()) else {
+            continue;
+        };
+        src_names.insert(name.clone());
+        let target = dst.join(&name);
+        let tmp = dst.join(format!(
+            ".{}.sync_tmp",
+            name.to_string_lossy()
+        ));
+        fs::copy(&path, &tmp).with_context(|| {
+            format!("copy {} -> {}", path.display(), tmp.display())
+        })?;
+        fs::rename(&tmp, &target).with_context(|| {
+            format!("rename {} -> {}", tmp.display(), target.display())
+        })?;
+    }
+
+    // Remove stale managed files left behind by a previous run (e.g. a different pose model).
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|s| s.to_os_string()) else {
+            continue;
+        };
+        if !src_names.contains(&name) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort read-only short Git commit hash for `repo_root` (returns `None` outside Git).
+pub fn detect_git_commit(repo_root: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if hash.is_empty() { None } else { Some(hash) }
+}
+
 /// Persistent workbench configuration editable on the dedicated Settings page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkbenchSettings {
@@ -432,6 +661,9 @@ impl WorkbenchSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectIndex {
     pub videos: Vec<VideoEntry>,
+    /// Quick local clips uploaded in Testing; isolated from Training splits, labels, and training jobs.
+    #[serde(default)]
+    pub testing_videos: Vec<TestingVideoEntry>,
     pub labels: Vec<RepLabel>,
     pub models: Vec<ModelEntry>,
     pub active_pose_model_id: Option<String>,
@@ -442,6 +674,12 @@ pub struct ProjectIndex {
     /// When true, the test split is frozen (set on first training start or `/api/splits/lock`).
     #[serde(default)]
     pub test_split_locked: bool,
+    /// Ordered history of completed training run snapshots (oldest first; API lists newest first).
+    #[serde(default)]
+    pub runs: Vec<TrainingRunEntry>,
+    /// Currently promoted live `run_id`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
 }
 
 impl ProjectIndex {
@@ -453,6 +691,7 @@ impl ProjectIndex {
         };
         Self {
             videos: Vec::new(),
+            testing_videos: Vec::new(),
             labels: Vec::new(),
             models: Vec::new(),
             active_pose_model_id: None,
@@ -460,6 +699,8 @@ impl ProjectIndex {
             benchmark_report_path: benchmark_path.display().to_string(),
             settings,
             test_split_locked: false,
+            runs: Vec::new(),
+            active_run_id: None,
         }
     }
 
@@ -530,6 +771,60 @@ pub enum JobStatus {
     Running,
     Succeeded,
     Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Cooperative cancellation signal shared between `POST /api/jobs/{id}/cancel` and a worker task.
+#[derive(Clone, Default)]
+pub struct JobCancelHandle {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl JobCancelHandle {
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub fn trigger(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Resolves immediately if already cancelled, or awaits cancellation notification.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Outcome of `AppState::cancel_job`.
+pub enum CancelJobResult {
+    Cancelled(JobRecord),
+    AlreadyFinished(JobStatus),
+    NotFound,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -551,6 +846,75 @@ pub struct JobRecord {
     pub created_at_ms: u64,
     pub finished_at_ms: Option<u64>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<serde_json::Value>,
+}
+
+/// RAII guard that releases an exclusive job scope and cancel handle when the background task finishes or panics.
+pub struct JobScopeGuard {
+    scope: String,
+    job_id: String,
+    cancel: JobCancelHandle,
+    active_scopes: Arc<Mutex<BTreeMap<String, String>>>,
+    job_cancels: Arc<Mutex<BTreeMap<String, JobCancelHandle>>>,
+}
+
+impl JobScopeGuard {
+    pub fn cancel_handle(&self) -> JobCancelHandle {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for JobScopeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.active_scopes.lock()
+            && map.get(&self.scope).is_some_and(|id| id == &self.job_id)
+        {
+            map.remove(&self.scope);
+        }
+        if let Ok(mut cancels) = self.job_cancels.lock() {
+            cancels.remove(&self.job_id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    pub ts_ms: u64,
+    pub actor: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub query: Option<String>,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rep_id: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub is_read: bool,
+}
+
+/// Real-time events pushed to `/ws/activity` subscribers (excluding job logs on `job_tx`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveEvent {
+    Activity { entry: ActivityEvent },
+    Leases { leases: Vec<TaskLease> },
+}
+
+/// Maps a background job `kind` to the matching `pipeline/status` step ID.
+pub fn job_kind_to_step_id(kind: &str) -> Option<&'static str> {
+    match kind {
+        "download_model" => Some("seeing_model"),
+        "extract_dots" => Some("dots"),
+        "reps" => Some("reps"),
+        "autolabel" => Some("labels"),
+        "train_benchmark" => Some("trained"),
+        _ => None,
+    }
 }
 
 /// Shared application state injected into every `axum` handler.
@@ -563,10 +927,15 @@ pub struct AppState {
     pub index_path: PathBuf,
     pub index: Arc<RwLock<ProjectIndex>>,
     pub jobs: Arc<RwLock<BTreeMap<String, JobRecord>>>,
+    pub active_job_scopes: Arc<Mutex<BTreeMap<String, String>>>,
+    pub job_cancels: Arc<Mutex<BTreeMap<String, JobCancelHandle>>>,
     pub label_leases: Arc<RwLock<BTreeMap<String, TaskLease>>>,
     pub job_tx: broadcast::Sender<JobEvent>,
+    pub live_tx: broadcast::Sender<LiveEvent>,
     pub judging: Arc<Mutex<Option<OnnxJudgingBackend>>>,
     pub bundle_info: Arc<Mutex<Option<LoadedBundleInfo>>>,
+    pub listen_addr: Arc<Mutex<Option<SocketAddr>>>,
+    pub mcp_sessions: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl AppState {
@@ -574,7 +943,10 @@ impl AppState {
         fs::create_dir_all(&data_dir)?;
         fs::create_dir_all(data_dir.join("videos"))?;
         fs::create_dir_all(data_dir.join("dots"))?;
+        fs::create_dir_all(data_dir.join("testing_videos"))?;
+        fs::create_dir_all(data_dir.join("testing_dots"))?;
         fs::create_dir_all(data_dir.join("models"))?;
+        fs::create_dir_all(data_dir.join("runs"))?;
 
         let index_path = data_dir.join("project_index.json");
         let benchmark_path = repo_root
@@ -584,6 +956,7 @@ impl AppState {
 
         let index = ProjectIndex::load_or_create(&index_path, &bundle_dir, &benchmark_path)?;
         let (job_tx, _) = broadcast::channel(512);
+        let (live_tx, _) = broadcast::channel(512);
 
         let state = Self {
             repo_root,
@@ -593,15 +966,41 @@ impl AppState {
             index_path,
             index: Arc::new(RwLock::new(index)),
             jobs: Arc::new(RwLock::new(BTreeMap::new())),
+            active_job_scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            job_cancels: Arc::new(Mutex::new(BTreeMap::new())),
             label_leases: Arc::new(RwLock::new(BTreeMap::new())),
             job_tx,
+            live_tx,
             judging: Arc::new(Mutex::new(None)),
             bundle_info: Arc::new(Mutex::new(None)),
+            listen_addr: Arc::new(Mutex::new(None)),
+            mcp_sessions: Arc::new(Mutex::new(BTreeSet::new())),
         };
 
         // Best-effort preload if a verified bundle already exists.
         let _ = state.try_load_bundle();
         Ok(state)
+    }
+
+    /// Records the actual bound socket address so in-process callers (such as Streamable HTTP `/mcp`)
+    /// can address this server over loopback even on ephemeral ports or `0.0.0.0`.
+    pub fn set_listen_addr(&self, addr: SocketAddr) {
+        if let Ok(mut guard) = self.listen_addr.lock() {
+            *guard = Some(addr);
+        }
+    }
+
+    /// Returns a loopback base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) when known.
+    pub fn loopback_base_url(&self) -> Option<String> {
+        let addr = *self.listen_addr.lock().ok()?;
+        let addr = addr?;
+        let host = match addr.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        Some(format!("http://{host}:{}", addr.port()))
     }
 
     pub fn try_load_bundle(&self) -> Result<String> {
@@ -657,7 +1056,14 @@ impl AppState {
     }
 
     pub async fn create_job(&self, kind: &str) -> String {
-        let id = format!("job_{}_{}", kind, now_ms());
+        let mut jobs = self.jobs.write().await;
+        let base = format!("job_{}_{}", kind, now_ms());
+        let mut id = base.clone();
+        let mut n = 1u32;
+        while jobs.contains_key(&id) {
+            id = format!("{base}_{n}");
+            n += 1;
+        }
         let rec = JobRecord {
             job_id: id.clone(),
             kind: kind.to_string(),
@@ -667,23 +1073,147 @@ impl AppState {
             created_at_ms: now_ms(),
             finished_at_ms: None,
             error: None,
+            stats: None,
         };
-        self.jobs.write().await.insert(id.clone(), rec);
+        jobs.insert(id.clone(), rec);
         id
     }
 
-    pub async fn push_job_log(&self, job_id: &str, status: JobStatus, progress: f32, line: String) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.status = status.clone();
-            job.progress = progress.clamp(0.0, 1.0);
+    /// Creates a job only if no other active job holds `scope`.
+    /// Returns `(job_id, guard)` where dropping `guard` releases the scope (even on panic),
+    /// or `Err(active_job_id)` when another job in the same scope is still running.
+    pub async fn try_create_exclusive_job(
+        &self,
+        kind: &str,
+        scope: impl Into<String>,
+    ) -> std::result::Result<(String, JobScopeGuard), String> {
+        let scope = scope.into();
+        {
+            let map = self.active_job_scopes.lock().expect("active_job_scopes mutex");
+            if let Some(existing_id) = map.get(&scope) {
+                return Err(existing_id.clone());
+            }
+        }
+        let job_id = self.create_job(kind).await;
+        let conflict = {
+            let mut map = self.active_job_scopes.lock().expect("active_job_scopes mutex");
+            if let Some(existing_id) = map.get(&scope) {
+                Some(existing_id.clone())
+            } else {
+                map.insert(scope.clone(), job_id.clone());
+                None
+            }
+        };
+        if let Some(existing_id) = conflict {
+            self.jobs.write().await.remove(&job_id);
+            return Err(existing_id);
+        }
+        let cancel = JobCancelHandle::default();
+        {
+            let mut cancels = self.job_cancels.lock().expect("job_cancels mutex");
+            cancels.insert(job_id.clone(), cancel.clone());
+        }
+        let _ = self.job_tx.send(JobEvent {
+            job_id: job_id.clone(),
+            status: JobStatus::Queued,
+            progress: 0.0,
+            line: format!("Job queued ({kind})."),
+            timestamp_ms: now_ms(),
+        });
+        Ok((
+            job_id.clone(),
+            JobScopeGuard {
+                scope,
+                job_id,
+                cancel,
+                active_scopes: Arc::clone(&self.active_job_scopes),
+                job_cancels: Arc::clone(&self.job_cancels),
+            },
+        ))
+    }
+
+    pub fn emit_activity(&self, entry: ActivityEvent) {
+        let _ = self.live_tx.send(LiveEvent::Activity { entry });
+    }
+
+    pub async fn active_leases_snapshot(&self) -> Vec<TaskLease> {
+        let now = now_ms();
+        let mut leases = self.label_leases.write().await;
+        leases.retain(|_, l| l.expires_at_ms > now);
+        leases.values().cloned().collect()
+    }
+
+    pub async fn emit_leases_snapshot(&self) {
+        let leases = self.active_leases_snapshot().await;
+        let _ = self.live_tx.send(LiveEvent::Leases { leases });
+    }
+
+    pub fn active_job_count(&self) -> usize {
+        self.active_job_scopes
+            .lock()
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> CancelJobResult {
+        let cancel_handle = {
+            let cancels = self.job_cancels.lock().expect("job_cancels mutex");
+            cancels.get(job_id).cloned()
+        };
+        let (result, event) = {
+            let mut jobs = self.jobs.write().await;
+            let Some(job) = jobs.get_mut(job_id) else {
+                return CancelJobResult::NotFound;
+            };
+            if job.status.is_terminal() {
+                return CancelJobResult::AlreadyFinished(job.status.clone());
+            }
+            job.status = JobStatus::Cancelled;
+            job.finished_at_ms = Some(now_ms());
+            job.error = Some("Cancelled by request".to_string());
+            let line = "Job cancellation requested.".to_string();
             job.logs.push(line.clone());
-            if matches!(status, JobStatus::Succeeded | JobStatus::Failed) {
-                job.finished_at_ms = Some(now_ms());
+            let evt = JobEvent {
+                job_id: job_id.to_string(),
+                status: JobStatus::Cancelled,
+                progress: job.progress,
+                line,
+                timestamp_ms: now_ms(),
+            };
+            (CancelJobResult::Cancelled(job.clone()), evt)
+        };
+        if let Some(handle) = cancel_handle {
+            handle.trigger();
+        }
+        let _ = self.job_tx.send(event);
+        result
+    }
+
+    pub async fn set_job_stats(&self, job_id: &str, stats: serde_json::Value) {
+        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
+            job.stats = Some(stats);
+        }
+    }
+
+    pub async fn push_job_log(&self, job_id: &str, status: JobStatus, progress: f32, line: String) {
+        let mut effective_status = status.clone();
+        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
+            if job.status == JobStatus::Cancelled {
+                // Never overwrite a Cancelled job back to Running/Succeeded/Failed.
+                job.logs.push(line.clone());
+                effective_status = JobStatus::Cancelled;
+            } else {
+                job.status = status.clone();
+                job.progress = progress.clamp(0.0, 1.0);
+                job.logs.push(line.clone());
+                if status.is_terminal() {
+                    job.finished_at_ms = Some(now_ms());
+                }
             }
         }
         let _ = self.job_tx.send(JobEvent {
             job_id: job_id.to_string(),
-            status,
+            status: effective_status,
             progress: progress.clamp(0.0, 1.0),
             line,
             timestamp_ms: now_ms(),
@@ -691,8 +1221,19 @@ impl AppState {
     }
 
     pub async fn fail_job(&self, job_id: &str, err: String) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.error = Some(err.clone());
+        let already_cancelled = {
+            let mut jobs = self.jobs.write().await;
+            match jobs.get_mut(job_id) {
+                Some(job) if job.status == JobStatus::Cancelled => true,
+                Some(job) => {
+                    job.error = Some(err.clone());
+                    false
+                }
+                None => false,
+            }
+        };
+        if already_cancelled {
+            return;
         }
         self.push_job_log(job_id, JobStatus::Failed, 1.0, format!("ERROR: {err}"))
             .await;
@@ -786,6 +1327,78 @@ mod tests {
         assert!(WorkbenchSettings::default().validate().is_ok());
     }
 
+    #[tokio::test]
+    async fn exclusive_job_scope_blocks_overlap_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_scope_guard_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.clone(), dir.join("data"), dir.join("ui"), dir.join("bundle"))
+            .expect("create state");
+        let (job1, guard1) = state
+            .try_create_exclusive_job("train_benchmark", "train_benchmark")
+            .await
+            .expect("first job acquires scope");
+        let err = state
+            .try_create_exclusive_job("train_benchmark", "train_benchmark")
+            .await
+            .err()
+            .expect("overlapping job must be rejected");
+        assert_eq!(err, job1);
+        drop(guard1);
+        let (_job2, _guard2) = state
+            .try_create_exclusive_job("train_benchmark", "train_benchmark")
+            .await
+            .expect("scope released after guard drop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_job_marks_cancelled_triggers_handle_and_blocks_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_cancel_job_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.clone(), dir.join("data"), dir.join("ui"), dir.join("bundle"))
+            .expect("create state");
+        let (job_id, guard) = state
+            .try_create_exclusive_job("extract_dots", "extract_dots")
+            .await
+            .expect("acquire exclusive job");
+        let handle = guard.cancel_handle();
+        assert!(!handle.is_cancelled());
+        assert_eq!(state.active_job_count(), 1);
+
+        match state.cancel_job(&job_id).await {
+            CancelJobResult::Cancelled(rec) => {
+                assert_eq!(rec.status, JobStatus::Cancelled);
+                assert!(rec.finished_at_ms.is_some());
+            }
+            _ => panic!("expected Cancelled outcome"),
+        }
+        assert!(handle.is_cancelled());
+
+        // Late logs or fail_job must not flip Cancelled back to Running/Succeeded/Failed.
+        state
+            .push_job_log(&job_id, JobStatus::Succeeded, 1.0, "late finish".into())
+            .await;
+        state.fail_job(&job_id, "late err".into()).await;
+        let rec = state.jobs.read().await.get(&job_id).cloned().unwrap();
+        assert_eq!(rec.status, JobStatus::Cancelled);
+
+        assert!(matches!(
+            state.cancel_job(&job_id).await,
+            CancelJobResult::AlreadyFinished(JobStatus::Cancelled)
+        ));
+        drop(guard);
+        assert_eq!(state.active_job_count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn legacy_rep_label_and_settings_deserialize_with_v2_defaults() {
         let legacy = serde_json::json!({
@@ -843,5 +1456,91 @@ mod tests {
         bad.label_lease_secs = 3600;
         bad.consensus_min_votes = 5;
         assert!(bad.validate().is_ok());
+    }
+
+    #[test]
+    fn decide_run_promotion_implements_champion_challenger_rules() {
+        let champ = TrainingRunEntry {
+            run_id: "run_0001".to_string(),
+            created_at_ms: 1000,
+            epochs: 12,
+            selected_model: "baseline_2_supervised_tcn".to_string(),
+            metrics: TrainingRunMetrics {
+                phase_accuracy: 0.80,
+                rep_count_mae: 0.25,
+                quality_f1: 0.70,
+                fault_f1: 0.50,
+                combined_score: 2.00,
+            },
+            videos_total: 20,
+            train_videos: 15,
+            test_videos: 5,
+            unique_people: 6,
+            labels_used: 40,
+            pose_model_id: "movenet_lightning".to_string(),
+            git_commit: Some("abc1234".to_string()),
+            run_dir: "/tmp/runs/run_0001".to_string(),
+            bundle_dir: "/tmp/runs/run_0001/bundle".to_string(),
+            status: RunPromotionStatus::Promoted,
+            promotion_note: String::new(),
+        };
+
+        // First run always promotes.
+        let d0 = decide_run_promotion(1.50, None, false, false);
+        assert!(d0.promote);
+
+        // Beat champion promotes.
+        let d_beat = decide_run_promotion(2.15, Some(&champ), true, false);
+        assert!(d_beat.promote);
+
+        // Exact tie promotes.
+        let d_tie = decide_run_promotion(2.00, Some(&champ), true, false);
+        assert!(d_tie.promote);
+
+        // Worse score stays archived unless forced.
+        let d_worse = decide_run_promotion(1.85, Some(&champ), true, false);
+        assert!(!d_worse.promote);
+        assert!(d_worse.note.contains("archive"));
+
+        // Force promote overrides lower score.
+        let d_force = decide_run_promotion(1.85, Some(&champ), true, true);
+        assert!(d_force.promote);
+        assert!(d_force.note.contains("Force-promoted"));
+
+        // Missing live bundle promotes to restore live Testing.
+        let d_missing = decide_run_promotion(1.50, Some(&champ), false, false);
+        assert!(d_missing.promote);
+    }
+
+    #[test]
+    fn next_run_id_and_sync_dir_files_work_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_run_sync_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let runs_dir = dir.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        assert_eq!(next_run_id(&[], &runs_dir), "run_0001");
+        fs::create_dir_all(runs_dir.join("run_0001")).unwrap();
+        assert_eq!(next_run_id(&[], &runs_dir), "run_0002");
+
+        let src = dir.join("src_bundle");
+        let dst = dir.join("live_bundle");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("stale_pose.onnx"), b"old").unwrap();
+        fs::write(dst.join("manifest.json"), b"old_manifest").unwrap();
+        fs::write(src.join("manifest.json"), b"new_manifest").unwrap();
+        fs::write(src.join("movement_encoder.onnx"), b"new_model").unwrap();
+
+        sync_dir_files(&src, &dst).expect("sync dir files");
+        assert_eq!(fs::read(dst.join("manifest.json")).unwrap(), b"new_manifest");
+        assert_eq!(fs::read(dst.join("movement_encoder.onnx")).unwrap(), b"new_model");
+        assert!(!dst.join("stale_pose.onnx").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

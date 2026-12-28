@@ -25,7 +25,8 @@ use crate::labeling::{
 };
 use crate::rubrics::{Rubric, RubricFault};
 use crate::state::{
-    AppState, FaultDecider, JobStatus, LabelStatus, RepLabel, TaskLease, Verdict, now_ms,
+    AppState, FaultDecider, JobCancelHandle, JobStatus, LabelStatus, RepLabel, TaskLease, Verdict,
+    now_ms,
 };
 
 /// Version of the built-in auto-labeler prompt template.
@@ -587,7 +588,15 @@ impl std::fmt::Debug for ProviderCallConfig {
 
 struct ProviderError {
     retryable: bool,
+    /// True for job-wide configuration errors (401/403/404) where continuing to the next
+    /// task card would only burn repeated failing API calls.
+    fatal_for_job: bool,
     message: String,
+}
+
+struct TaskFailure {
+    message: String,
+    abort_job: bool,
 }
 
 fn percent_encode_component(raw: &str) -> String {
@@ -733,6 +742,7 @@ fn call_provider_once(
 
     let mut resp = result.map_err(|e| ProviderError {
         retryable: true,
+        fatal_for_job: false,
         message: truncate_chars(
             &redact_secret(&format!("provider transport error: {e}"), &cfg.api_key),
             600,
@@ -747,6 +757,7 @@ fn call_provider_once(
         .read_to_string()
         .map_err(|e| ProviderError {
             retryable: true,
+            fatal_for_job: false,
             message: truncate_chars(
                 &redact_secret(&format!("failed reading provider response body: {e}"), &cfg.api_key),
                 600,
@@ -756,6 +767,7 @@ fn call_provider_once(
     if (200..300).contains(&status) {
         let val: Value = serde_json::from_str(&text).map_err(|e| ProviderError {
             retryable: true,
+            fatal_for_job: false,
             message: truncate_chars(
                 &format!("provider returned non-JSON body on HTTP {status}: {e}"),
                 600,
@@ -765,14 +777,17 @@ fn call_provider_once(
             let snippet = truncate_chars(&redact_secret(&text, &cfg.api_key), 400);
             ProviderError {
                 retryable: true,
+                fatal_for_job: false,
                 message: format!("provider HTTP {status} missing expected completion text field: {snippet}"),
             }
         })
     } else {
         let retryable = status == 429 || (500..600).contains(&status);
+        let fatal_for_job = matches!(status, 401 | 403 | 404);
         let snippet = truncate_chars(&redact_secret(&text, &cfg.api_key), 400);
         Err(ProviderError {
             retryable,
+            fatal_for_job,
             message: format!("provider HTTP {status}: {snippet}"),
         })
     }
@@ -861,11 +876,29 @@ pub async fn start_autolabel_job(State(state): State<AppState>, body: axum::body
         Err(msg) => return bad_request(msg),
     };
 
-    let job_id = state.create_job("autolabel").await;
+    let scope = format!("autolabel:{}:{}", cfg.actor, cfg.model);
+    let (job_id, scope_guard) = match state.try_create_exclusive_job("autolabel", scope).await {
+        Ok(pair) => pair,
+        Err(active_job_id) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "An autolabel job for ({}, {}) is already running (job_id: {active_job_id})",
+                        cfg.actor, cfg.model
+                    ),
+                    "active_job_id": active_job_id,
+                })),
+            )
+                .into_response();
+        }
+    };
     let state_bg = state.clone();
     let job_id_bg = job_id.clone();
     tokio::spawn(async move {
-        run_autolabel_job(state_bg, job_id_bg, cfg).await;
+        let cancel = scope_guard.cancel_handle();
+        let _guard = scope_guard;
+        run_autolabel_job(state_bg, job_id_bg, cfg, cancel).await;
     });
 
     (
@@ -875,7 +908,12 @@ pub async fn start_autolabel_job(State(state): State<AppState>, body: axum::body
         .into_response()
 }
 
-async fn run_autolabel_job(state: AppState, job_id: String, cfg: ValidatedAutolabel) {
+async fn run_autolabel_job(
+    state: AppState,
+    job_id: String,
+    cfg: ValidatedAutolabel,
+    cancel: JobCancelHandle,
+) {
     state
         .push_job_log(
             &job_id,
@@ -910,8 +948,13 @@ async fn run_autolabel_job(state: AppState, job_id: String, cfg: ValidatedAutola
     let mut labeled = 0usize;
     let mut failed = 0usize;
     let mut attempts = 0usize;
+    let mut aborted_reason: Option<String> = None;
+    let mut last_failure: Option<String> = None;
 
     while attempts < cfg.max_tasks {
+        if cancel.is_cancelled() {
+            break;
+        }
         let leased = match crate::labeling::lease_one_task_excluding(
             &state,
             &cfg.actor,
@@ -938,7 +981,7 @@ async fn run_autolabel_job(state: AppState, job_id: String, cfg: ValidatedAutola
         let rep_id = leased.lease.rep_id.clone();
         seen_rep_ids.insert(rep_id.clone());
 
-        let outcome: Result<String, String> =
+        let outcome: Result<String, TaskFailure> =
             process_one_task(&state, &agent, &call_cfg, &cfg, &rep_id, &leased.task_json).await;
 
         match outcome {
@@ -956,7 +999,7 @@ async fn run_autolabel_job(state: AppState, job_id: String, cfg: ValidatedAutola
                     )
                     .await;
             }
-            Err(err_msg) => {
+            Err(failure) => {
                 failed += 1;
                 // Release our lease so another reviewer can try this rep right away.
                 {
@@ -964,7 +1007,8 @@ async fn run_autolabel_job(state: AppState, job_id: String, cfg: ValidatedAutola
                     leases.retain(|rid, l| !(rid == &rep_id && l.actor == cfg.actor));
                 }
                 let remaining = remaining_for_job(&state, &cfg, &seen_rep_ids).await;
-                let safe_err = redact_secret(&err_msg, &cfg.api_key);
+                let safe_err = redact_secret(&failure.message, &cfg.api_key);
+                last_failure = Some(safe_err.clone());
                 state
                     .push_job_log(
                         &job_id,
@@ -975,23 +1019,80 @@ async fn run_autolabel_job(state: AppState, job_id: String, cfg: ValidatedAutola
                         ),
                     )
                     .await;
+                if failure.abort_job {
+                    aborted_reason = Some(format!(
+                        "Aborting autolabel early after fatal provider error: {safe_err}"
+                    ));
+                    break;
+                }
             }
         }
 
         if attempts < cfg.max_tasks && cfg.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(cfg.delay_ms)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(cfg.delay_ms)) => {}
+                _ = cancel.cancelled() => { break; }
+            }
         }
     }
 
     let remaining = remaining_for_job(&state, &cfg, &seen_rep_ids).await;
+    let was_cancelled = cancel.is_cancelled();
     state
-        .push_job_log(
+        .set_job_stats(
             &job_id,
-            JobStatus::Succeeded,
-            1.0,
-            format!("autolabel finished: labeled {labeled}, failed {failed}, remaining {remaining}"),
+            json!({
+                "labeled": labeled,
+                "failed": failed,
+                "remaining": remaining,
+                "aborted_early": aborted_reason.is_some(),
+                "cancelled": was_cancelled,
+            }),
         )
         .await;
+
+    if was_cancelled {
+        state
+            .push_job_log(
+                &job_id,
+                JobStatus::Cancelled,
+                1.0,
+                format!(
+                    "Autolabel cancelled after {labeled} labeled, {failed} failed, {remaining} remaining."
+                ),
+            )
+            .await;
+    } else if let Some(reason) = aborted_reason {
+        state
+            .fail_job(
+                &job_id,
+                format!(
+                    "{reason} (labeled {labeled}, failed {failed}, remaining {remaining})"
+                ),
+            )
+            .await;
+    } else if labeled == 0 && failed > 0 {
+        let detail = last_failure
+            .map(|e| format!("; last error: {e}"))
+            .unwrap_or_default();
+        state
+            .fail_job(
+                &job_id,
+                format!(
+                    "autolabel labeled 0 tasks and failed {failed} (remaining {remaining}){detail}"
+                ),
+            )
+            .await;
+    } else {
+        state
+            .push_job_log(
+                &job_id,
+                JobStatus::Succeeded,
+                1.0,
+                format!("autolabel finished: labeled {labeled}, failed {failed}, remaining {remaining}"),
+            )
+            .await;
+    }
 }
 
 async fn remaining_for_job(
@@ -1028,24 +1129,28 @@ async fn process_one_task(
     cfg: &ValidatedAutolabel,
     rep_id: &str,
     leased_task_json: &Value,
-) -> Result<String, String> {
+) -> Result<String, TaskFailure> {
+    let task_err = |message: String| TaskFailure {
+        message,
+        abort_job: false,
+    };
     let (task_val, task, card_metrics) = load_card_files(state.data_dir.clone(), rep_id.to_string())
         .await
-        .map_err(|e| format!("cannot load task card files: {e}"))?;
+        .map_err(|e| task_err(format!("cannot load task card files: {e}")))?;
     let task_json = if task_val.is_object() { task_val } else { leased_task_json.clone() };
 
     let rubric = load_rubric_for(state, &task.exercise_id)
         .await
-        .map_err(|e| format!("cannot load rubric: {e}"))?;
+        .map_err(|e| task_err(format!("cannot load rubric: {e}")))?;
 
     // Read card images from disk (same files served at /api/label-tasks/{rep_id}/files/...).
     let card_dir = state.data_dir.join("label_tasks").join(rep_id);
     let grid_bytes = tokio::fs::read(card_dir.join("grid.png"))
         .await
-        .map_err(|e| format!("cannot read grid.png for '{rep_id}': {e}"))?;
+        .map_err(|e| task_err(format!("cannot read grid.png for '{rep_id}': {e}")))?;
     let chart_bytes = tokio::fs::read(card_dir.join("chart.png"))
         .await
-        .map_err(|e| format!("cannot read chart.png for '{rep_id}': {e}"))?;
+        .map_err(|e| task_err(format!("cannot read chart.png for '{rep_id}': {e}")))?;
     let mut images: Vec<(String, Vec<u8>)> = vec![
         ("grid.png".to_string(), grid_bytes),
         ("chart.png".to_string(), chart_bytes),
@@ -1080,7 +1185,10 @@ async fn process_one_task(
             Ok(Err(perr)) => {
                 last_err = perr.message;
                 if !perr.retryable || attempt == cfg.max_retries {
-                    return Err(format!("after {} attempt(s): {last_err}", attempt + 1));
+                    return Err(TaskFailure {
+                        message: format!("after {} attempt(s): {last_err}", attempt + 1),
+                        abort_job: perr.fatal_for_job,
+                    });
                 }
                 backoff_sleep(cfg.delay_ms, attempt).await;
                 continue;
@@ -1088,7 +1196,7 @@ async fn process_one_task(
             Err(e) => {
                 last_err = format!("LLM request task panicked/join error: {e}");
                 if attempt == cfg.max_retries {
-                    return Err(last_err);
+                    return Err(task_err(last_err));
                 }
                 backoff_sleep(cfg.delay_ms, attempt).await;
                 continue;
@@ -1100,7 +1208,7 @@ async fn process_one_task(
             Err(e) => {
                 last_err = format!("failed to parse model JSON answer: {e}");
                 if attempt == cfg.max_retries {
-                    return Err(last_err);
+                    return Err(task_err(last_err));
                 }
                 backoff_sleep(cfg.delay_ms, attempt).await;
                 continue;
@@ -1135,14 +1243,14 @@ async fn process_one_task(
                     .unwrap_or_else(|| body.to_string());
                 last_err = format!("submit rejected (HTTP {}): {detail}", code.as_u16());
                 if attempt == cfg.max_retries {
-                    return Err(last_err);
+                    return Err(task_err(last_err));
                 }
                 backoff_sleep(cfg.delay_ms, attempt).await;
             }
         }
     }
 
-    Err(last_err)
+    Err(task_err(last_err))
 }
 
 async fn backoff_sleep(base_delay_ms: u64, attempt: usize) {

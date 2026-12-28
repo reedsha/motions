@@ -17,6 +17,7 @@ Working name: **`motions`** (final brand name will be chosen later).
 7. **Deterministic "not sure" checks.** Before the judging model ever outputs a score, simple code checks in the bridge must trigger a `"not sure"` state if too many dots are low-confidence, limbs are cut off by the screen edge, the person is too small, or the camera is tilted.
 8. **Update docs immediately after any change, before reporting.** Whenever code, structure, decisions, or project state changes, update the affected `.md` files right after completing the work and **before** reporting that work back to the user.
 9. **Keep `AGENTS.md` lean (< 10 KB) as a rules + router file.** Detailed technical specs, schemas, data/label plans, risks, and ADRs belong in the routed `docs/*.md` files. **Ask the user before creating any new `.md` file.**
+10. **Keep app, MCP, and all functions in harmony.** Whenever you add, change, or remove any feature, endpoint, setting, or behavior in one part of the system (backend, UI app, CLI, or MCP server), update the matching parts in the same change so everything stays in sync.
 
 ---
 
@@ -67,7 +68,10 @@ motions/
 │   ├── motions-cli/           # Thin `motions` CLI (JSON output) & `motions mcp` stdio server
 │   └── motions-py/            # Thin PyO3 bindings exposing motions-core to Python
 ├── rubrics/                   # Versioned exercise checklists (`squat`, `glute_bridge`, `bird_dog`)
-├── ui/                        # Offline browser UI (human Testing + read-only agent monitors)
+├── assets/
+│   └── brand/                 # Source brand artwork (`app_icon.jpeg`, `logo_no_background.png`, `style.jpeg`)
+├── desktop/                   # Standalone Tauri v2 desktop wrapper + generated `icons/` (outside root workspace)
+├── ui/                        # Offline browser UI (human Testing, agent-led Training w/ per-step takeover, Settings) + assets/
 ├── training/                  # Minimal Python (PyTorch) training, eval & ONNX export
 └── fixtures/                  # Shared golden JSON test examples for bridge math & rep finding
 ```

@@ -40,7 +40,7 @@ pub use judging::{
 };
 pub use pose::{
     OneStageFormat, OneStageOnnxPoseBackend, PoseBackend, PoseFrameResult, PoseModelInfo,
-    TwoStageOnnxPoseBackend, extract_dot_table,
+    TwoStageOnnxPoseBackend, extract_dot_table, inspect_onnx_input_size,
 };
 pub use shootout::{ShootoutMetrics, evaluate_dot_table_stability, run_shootout};
 pub use stress::{StressCaseResult, StressReport, run_stress_suite};

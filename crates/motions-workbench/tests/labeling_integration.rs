@@ -258,6 +258,7 @@ fn video_entry(video_id: &str, path: &Path, person_id: &str, split: Split, dot_p
         licence: Some("CC-BY-4.0".to_string()),
         commercial_ok: Some(true),
         camera_view: Some("side".to_string()),
+        reps_proposed: false,
     }
 }
 
@@ -736,7 +737,7 @@ async fn labeling_queue_checker_and_consensus_end_to_end() {
     assert_eq!(disk_labels[0]["status"], json!("accepted"));
     assert_eq!(disk_labels[0]["submissions"].as_array().unwrap().len(), 2);
 
-    // Pipeline labels step is now done.
+    // Pipeline labels step stays false with only 1 split labeled (train or test missing), preventing premature training.
     let st_after_accept = http_req(addr, "GET", "/api/pipeline/status", None, None).await.json();
     let labels_step = st_after_accept["steps"]
         .as_array()
@@ -744,7 +745,11 @@ async fn labeling_queue_checker_and_consensus_end_to_end() {
         .iter()
         .find(|s| s["id"] == "labels")
         .unwrap();
-    assert_eq!(labels_step["done"], json!(true));
+    assert_eq!(labels_step["done"], json!(false), "single-split accepted label must wait for both train & test labels: {st_after_accept}");
+    let tr = st_after_accept["label_counts"]["accepted_train"].as_u64().unwrap();
+    let te = st_after_accept["label_counts"]["accepted_test"].as_u64().unwrap();
+    assert_eq!(tr + te, 1, "{st_after_accept}");
+    assert!(tr == 0 || te == 0, "only one split has an accepted label so far: {st_after_accept}");
 
     // Accepted reps are skipped by the queue for everyone.
     for probe in [
@@ -930,6 +935,22 @@ async fn labeling_queue_checker_and_consensus_end_to_end() {
     // GET /api/labels with no params returns all labels.
     let all_labels = http_req(addr, "GET", "/api/labels", None, None).await.json();
     assert_eq!(all_labels.as_array().unwrap().len(), 3);
+
+    // GET /api/label-tasks/next without model is rejected (400) to avoid ghost leases.
+    let missing_model = http_req(addr, "GET", "/api/label-tasks/next", None, None).await;
+    assert_eq!(missing_model.status, 400);
+
+    // POST /api/label-tasks/{rep_id}/release returns released=false when no lease exists.
+    let rel_none = http_req(
+        addr,
+        "POST",
+        &format!("/api/label-tasks/{rep0_id}/release"),
+        Some("agent_a"),
+        Some(&json!({ "model": "model_a" })),
+    )
+    .await;
+    assert_eq!(rel_none.status, 200);
+    assert_eq!(rel_none.json()["released"], json!(false));
 
     server.abort();
     let _ = fs::remove_dir_all(&work_dir);

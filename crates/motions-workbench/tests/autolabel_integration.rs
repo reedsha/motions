@@ -292,6 +292,14 @@ async fn mock_llm_fallback(
         )
             .into_response();
     }
+    // Simulate invalid credentials (HTTP 401) for models named "unauth*".
+    if model.starts_with("unauth") {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "error": { "message": "invalid API key" } })),
+        )
+            .into_response();
+    }
 
     let content = mock_answer_text(&model);
     if path.ends_with(":generateContent") {
@@ -537,6 +545,7 @@ fn test_video(video_id: &str, person_id: &str, split: Split, dot_path: Option<St
         licence: Some("CC-BY-4.0".to_string()),
         commercial_ok: Some(true),
         camera_view: Some("side".to_string()),
+        reps_proposed: false,
     }
 }
 
@@ -714,7 +723,7 @@ async fn train_job_start_locks_test_split() {
         idx.save_atomic(&state.index_path).unwrap();
     }
 
-    // Create a label so label_count > 0.
+    // Create a label on train only -> POST /api/jobs/train refuses (400) and leaves test_split_locked false!
     let lbl = http_req(
         addr,
         "POST",
@@ -732,6 +741,29 @@ async fn train_job_start_locks_test_split() {
     )
     .await;
     assert!(lbl.status == 200 || lbl.status == 201, "{}", String::from_utf8_lossy(&lbl.body));
+
+    let premature_train = http_req(addr, "POST", "/api/jobs/train", Some("agent:test"), Some(&json!({}))).await;
+    assert_eq!(premature_train.status, 400, "missing test-split label must refuse train before locking: {}", String::from_utf8_lossy(&premature_train.body));
+    assert!(!state.index.read().await.test_split_locked, "refused train must NOT lock test split");
+
+    // Add a label on the test split video too -> now POST /api/jobs/train accepts and locks test split.
+    let lbl_test = http_req(
+        addr,
+        "POST",
+        "/api/labels",
+        Some("clinician:1"),
+        Some(&json!({
+            "video_id": "vid_s",
+            "person_id": "p_test",
+            "exercise_id": "squat",
+            "start_ms": 0,
+            "end_ms": 1000,
+            "quality": "good",
+            "fault_joints": []
+        })),
+    )
+    .await;
+    assert!(lbl_test.status == 200 || lbl_test.status == 201, "{}", String::from_utf8_lossy(&lbl_test.body));
 
     // Start training -> 202 Accepted -> test_split_locked becomes true immediately.
     let train = http_req(addr, "POST", "/api/jobs/train", Some("agent:test"), Some(&json!({}))).await;
@@ -752,6 +784,67 @@ async fn train_job_start_locks_test_split() {
     .await;
     assert_eq!(mv.status, 409);
 
+    wb_handle.abort();
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn autolabel_fails_fast_on_401_and_marks_job_failed() {
+    let work = temp_workdir("failfast");
+    let data_dir = work.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    write_card(&data_dir, "vid_ff1", "vid_ff1_r0", "p_ff1", "sha_ff1");
+    write_card(&data_dir, "vid_ff2", "vid_ff2_r0", "p_ff2", "sha_ff2");
+    write_card(&data_dir, "vid_ff3", "vid_ff3_r0", "p_ff3", "sha_ff3");
+
+    let env_name = format!("MOTIONS_TEST_AUTOLABEL_401_{}", std::process::id());
+    // SAFETY: unique env var name per process/test.
+    unsafe { std::env::set_var(&env_name, "bad-key-secret") };
+
+    let (mock_url, mock_shared, mock_handle) = start_mock_llm().await;
+    let (_state, addr, wb_handle) = start_workbench(&data_dir).await;
+
+    let resp = http_req(
+        addr,
+        "POST",
+        "/api/jobs/autolabel",
+        Some("agent:test"),
+        Some(&json!({
+            "provider": "openai_compat",
+            "model": "unauth-model",
+            "api_key_env": env_name,
+            "base_url": format!("{mock_url}/v1"),
+            "max_tasks": 10,
+            "max_retries": 2,
+            "delay_ms": 0
+        })),
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+    let job_id = resp.json()["job_id"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let final_job = loop {
+        let j = http_req(addr, "GET", &format!("/api/jobs/{job_id}"), None, None).await.json();
+        if matches!(j["status"].as_str(), Some("succeeded" | "failed")) {
+            break j;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for failfast job: {j}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    assert_eq!(final_job["status"], json!("failed"), "401 must fail job, not succeed: {final_job}");
+    assert_eq!(final_job["stats"]["labeled"], json!(0));
+    assert_eq!(final_job["stats"]["failed"], json!(1));
+    assert_eq!(final_job["stats"]["aborted_early"], json!(true));
+    assert!(!final_job.to_string().contains("bad-key-secret"));
+    assert_eq!(
+        mock_shared.lock().unwrap().calls.len(),
+        1,
+        "must abort after 1st 401 instead of burning calls on remaining cards"
+    );
+
+    mock_handle.abort();
     wb_handle.abort();
     let _ = fs::remove_dir_all(&work);
 }

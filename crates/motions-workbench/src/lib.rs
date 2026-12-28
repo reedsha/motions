@@ -32,5 +32,7 @@ pub use rubrics::{
 };
 pub use state::{
     AppState, FaultDecider, FaultVerdict, GoldFaultVerdict, GoldReference, LabelSource, LabelStatus,
-    LabelSubmission, ProjectIndex, RepLabel, TaskLease, Verdict, VideoEntry, WorkbenchSettings,
+    LabelSubmission, ProjectIndex, PromotionDecision, RepLabel, RunPromotionStatus, TaskLease,
+    TrainingRunEntry, TrainingRunMetrics, Verdict, VideoEntry, WorkbenchSettings,
+    decide_run_promotion,
 };

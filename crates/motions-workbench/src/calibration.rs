@@ -855,6 +855,7 @@ pub async fn import_gold_labels(
                     fault_verdicts: top_fvs,
                     submissions: Vec::new(),
                     gold_reference: Some(gold_ref),
+                    resolved_by: None,
                 };
                 idx.labels.push(label.clone());
                 imported_labels.push(label);
@@ -1137,6 +1138,7 @@ mod tests {
                 imported_at_ms: 1,
                 notes: None,
             }),
+            resolved_by: None,
         }
     }
 

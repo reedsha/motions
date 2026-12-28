@@ -564,3 +564,341 @@ async fn agent_control_layer_endpoints_smoke() {
     server.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+
+#[tokio::test]
+async fn streamable_http_mcp_and_client_service_endpoints_work() {
+    let root = repo_root();
+    let data_dir = std::env::temp_dir().join(format!(
+        "motions_mcp_http_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let state = AppState::new(
+        root.clone(),
+        data_dir.clone(),
+        root.join("ui"),
+        data_dir.join("bundle"),
+    )
+    .expect("create workbench state");
+
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    state.set_listen_addr(addr);
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    async fn raw_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &str,
+        body: Option<&serde_json::Value>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            addr.port(),
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read");
+        resp
+    }
+
+    fn json_body(raw: &str) -> serde_json::Value {
+        let sep = raw.find("\r\n\r\n").expect("http header separator");
+        serde_json::from_str(&raw[sep + 4..]).expect("json body")
+    }
+
+    // 1. /api/health reports environment readiness and mcp_http_url
+    let health = json_body(&raw_http(addr, "GET", "/api/health", "", None).await);
+    assert_eq!(health["ok"], json!(true));
+    assert!(health["environment"]["ffmpeg_available"].is_boolean());
+    assert!(health["environment"]["mcp_http_url"].as_str().is_some());
+
+    // 2. /api/mcp/clients lists all 8 AI agents
+    let clients = json_body(&raw_http(addr, "GET", "/api/mcp/clients", "", None).await);
+    assert_eq!(clients["clients"].as_array().unwrap().len(), 8);
+
+    // 3. /api/service/status responds 200
+    let svc = raw_http(addr, "GET", "/api/service/status", "", None).await;
+    assert!(svc.starts_with("HTTP/1.1 200"), "svc={svc}");
+
+    // 4. Non-loopback Origin is rejected with 403
+    let bad_origin = raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        "Origin: https://evil.example\r\n",
+        Some(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})),
+    )
+    .await;
+    assert!(bad_origin.starts_with("HTTP/1.1 403"), "bad_origin={bad_origin}");
+
+    // 5. POST /mcp initialize returns 200, Mcp-Session-Id, onboarding instructions, and prompts capability
+    let init_resp = raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        "",
+        Some(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})),
+    )
+    .await;
+    assert!(init_resp.starts_with("HTTP/1.1 200"), "init_resp={init_resp}");
+    assert!(
+        init_resp.to_ascii_lowercase().contains("mcp-session-id:"),
+        "missing Mcp-Session-Id header: {init_resp}"
+    );
+    let init_json = json_body(&init_resp);
+    assert_eq!(init_json["result"]["capabilities"]["prompts"], json!({}));
+    assert!(
+        init_json["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("ONBOARDING"))
+    );
+
+    // 6. POST /mcp notifications/initialized returns 202 Accepted
+    let notif = raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        "",
+        Some(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+    )
+    .await;
+    assert!(notif.starts_with("HTTP/1.1 202"), "notif={notif}");
+
+    // 7. POST /mcp tools/list returns all 51 tools & prompts/list returns 3 prompts
+    let tools = json_body(
+        &raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            "",
+            Some(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})),
+        )
+        .await,
+    );
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 51);
+
+    let prompts = json_body(
+        &raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            "",
+            Some(&json!({"jsonrpc":"2.0","id":3,"method":"prompts/list"})),
+        )
+        .await,
+    );
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 3);
+
+    // 8. POST /mcp tools/call server_health works end-to-end against this server
+    let call = json_body(
+        &raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            "",
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "server_health", "arguments": {} }
+            })),
+        )
+        .await,
+    );
+    assert_eq!(call["result"]["isError"], json!(false), "call={call}");
+    let tool_text = call["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed_health: serde_json::Value = serde_json::from_str(tool_text).unwrap();
+    assert_eq!(parsed_health["ok"], json!(true));
+    assert!(parsed_health["environment"]["ffmpeg_available"].is_boolean());
+
+    // 9. DELETE /mcp closes session cleanly with 204
+    let del = raw_http(addr, "DELETE", "/mcp", "Mcp-Session-Id: motions-test\r\n", None).await;
+    assert!(del.starts_with("HTTP/1.1 204"), "del={del}");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn testing_videos_stay_isolated_from_training_pipeline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let data_dir = std::env::temp_dir().join(format!(
+        "motions_testing_videos_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Generate a tiny real MP4 clip locally via ffmpeg.
+    let sample_mp4 = data_dir.join("sample_clip.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:r=10:d=0.3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            sample_mp4.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("ffmpeg must be installed to run testing video upload test");
+    assert!(status.success(), "ffmpeg failed generating sample_clip.mp4");
+    let mp4_bytes = std::fs::read(&sample_mp4).unwrap();
+
+    let root = repo_root();
+    let ui_dir = root.join("ui");
+    let bundle_dir = data_dir.join("bundle");
+    let state = AppState::new(root, data_dir.clone(), ui_dir, bundle_dir).unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Build raw multipart/form-data upload request to POST /api/testing/videos/upload.
+    let boundary = "----MotionsTestingBoundary7MA4YWxkTrZu0gW";
+    let mut mp_body: Vec<u8> = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"exercise_id\"\r\n\r\nglute_bridge\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"quick_test.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&mp4_bytes);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /api/testing/videos/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        mp_body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&mp_body).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let upload_resp = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        upload_resp.starts_with("HTTP/1.1 201"),
+        "expected 201 Created, got: {upload_resp}"
+    );
+    let sep = upload_resp.find("\r\n\r\n").unwrap();
+    let created: serde_json::Value = serde_json::from_str(&upload_resp[sep + 4..]).unwrap();
+    let video_id = created["video_id"].as_str().unwrap().to_string();
+    assert!(video_id.starts_with("testvid_"), "video_id={video_id}");
+    assert_eq!(created["exercise_id"], json!("glute_bridge"));
+    let saved_path = PathBuf::from(created["local_path"].as_str().unwrap());
+    assert!(saved_path.is_file(), "uploaded testing file must exist on disk");
+
+    // Helper for simple JSON GET/DELETE requests.
+    async fn req(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req_str = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req_str.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let code: u16 = text
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = text
+            .find("\r\n\r\n")
+            .map(|i| text[i + 4..].to_string())
+            .unwrap_or_default();
+        (code, body)
+    }
+
+    // 1. Testing list contains the clip, while Training videos list & pipeline stay completely clean.
+    let (code, body) = req(addr, "GET", "/api/testing/videos").await;
+    assert_eq!(code, 200);
+    let tv: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tv["total"], json!(1));
+    assert_eq!(tv["videos"][0]["video_id"], json!(video_id));
+
+    let (code, body) = req(addr, "GET", "/api/videos").await;
+    assert_eq!(code, 200);
+    let train_vids: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(train_vids["total"], json!(0), "testing upload must never appear in /api/videos");
+
+    let (code, body) = req(addr, "GET", "/api/index").await;
+    assert_eq!(code, 200);
+    let idx_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(idx_json["videos"].as_array().unwrap().len(), 0);
+    assert_eq!(idx_json["testing_videos"].as_array().unwrap().len(), 1);
+
+    let (code, body) = req(addr, "GET", "/api/pipeline/status").await;
+    assert_eq!(code, 200);
+    let pipe: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let vids_step = pipe["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "videos")
+        .unwrap();
+    assert_eq!(vids_step["done"], json!(false), "testing clip must not advance Training videos step");
+
+    // 2. Streaming works from /api/testing/videos/{id}/stream.
+    let (code, _) = req(addr, "GET", &format!("/api/testing/videos/{video_id}/stream")).await;
+    assert_eq!(code, 200);
+
+    // 3. Even if training test split is locked, deleting a testing clip succeeds and cleans up disk.
+    {
+        let mut idx = state.index.write().await;
+        idx.test_split_locked = true;
+    }
+    let (code, _) = req(addr, "DELETE", &format!("/api/testing/videos/{video_id}")).await;
+    assert_eq!(code, 200);
+    assert!(!saved_path.exists(), "deleted testing clip file should be removed from disk");
+
+    let (code, body) = req(addr, "GET", "/api/testing/videos").await;
+    assert_eq!(code, 200);
+    let tv_after: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tv_after["total"], json!(0));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

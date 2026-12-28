@@ -174,6 +174,7 @@ async fn new_driver_and_calibration_cli_commands_work_end_to_end() {
                 licence: None,
                 commercial_ok: None,
                 camera_view: Some("side".to_string()),
+                reps_proposed: false,
             });
         }
         idx.save_atomic(&state.index_path).unwrap();

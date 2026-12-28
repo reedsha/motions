@@ -91,13 +91,14 @@ Before anything ships to real patients, it must pass **4 hard proof gates**:
 ### Phase 7 — Agentic Pipeline & LLM Labeling (`ADR-013`) *(completed 2026-12-27)*
 - **Goal:** Let AI agents operate the entire Training side (import → dots → splits → rep cards → labeling → calibration → training → bundle → settings) with code-enforced guardrails, while humans use only **Testing**.
 - **Deliverables:**
-  - `crates/motions-cli` (`motions` JSON CLI + `motions mcp` 27-tool stdio MCP server), `GET /api/pipeline/status`, `POST /api/datasets/import`, `GET /api/settings/schema` + `?dry_run=true`, `GET /api/agent-log` audit middleware.
+  - `crates/motions-cli` (`motions` JSON CLI + `motions mcp` 51-tool stdio MCP server), `GET /api/pipeline/status`, `POST /api/datasets/import`, `GET /api/settings/schema` + `?dry_run=true`, `GET /api/agent-log` audit middleware.
   - `crates/motions-core/src/reps.rs` + `fixtures/reps_golden.json` + PyO3 `motions-py` parity (`find_reps`, `pick_keyframes`, `compute_rep_metrics`) and `crates/motions-workbench/src/evidence.rs` deterministic task-card renderer (`grid.png`, `chart.png`, `reference.png`, `clip.mp4`, `metrics.json`, `task.json`).
   - Versioned starter rubrics (`rubrics/squat.json`, `glute_bridge.json`, `bird_dog.json`), Label v2 schema, leased work queue, strict answer checker, code-metric contradiction flagging, and 2–3-way consensus (`labeling.rs`).
   - Provider-agnostic batch auto-labeler (`autolabel.rs`: `openai_compat` & `gemini`), test-split lock (`POST /api/splits/lock`), and per-fault gold-label calibration (`calibration.rs`).
-  - Training label filtering (`accepted`/`gold` only, test-split gold preference, `label_summary` in `benchmark_report.json` and `manifest.json`) and read-only UI monitor views with Manual Override/Edit unlocks (Testing unchanged).
+  - Training label filtering (`accepted`/`gold` only, test-split gold preference, `label_summary` in `benchmark_report.json` and `manifest.json`). UI: **Training Step Workspace** (agent-led with visible run controls, `Ask AI agent` MCP prompt handoff, and per-step `Do this step myself` takeover unlocks, ADR-016), **Testing** human-first with isolated uploads, and **Settings** form tabs with `Manual Edit`.
   - Full automated end-to-end proof test (`crates/motions-workbench/tests/agentic_e2e.rs`).
-- **Exit gate:** Passed — `cargo test --workspace` (85 passed), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `pytest training/tests` (23 passed), `node --check ui/app.js` (OK).
+  - Cross-platform MCP auto-setup (`ADR-015`): dual stdio + Streamable HTTP `/mcp` sharing all 51 tools, onboarding instructions, and 3 guided MCP Prompts (`prompts/list`, `prompts/get`), `motions mcp status|install|uninstall` across 8 AI agents, `motions service status|install|uninstall` for Linux/macOS/Windows login auto-start, unified `org.motions.workbench` data dir, Windows compatibility, Settings **Connect AI Agents (MCP)** + first-run strip, and `.github/workflows/release.yml` cross-platform installer workflow.
+- **Exit gate:** Passed — `cargo test --workspace` (111 passed), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `pytest training/tests` (23 passed), `node --check ui/app.js` (OK), and headless Chromium smoke test passed.
 
 ## 6. Remaining Physical-World Gates
 

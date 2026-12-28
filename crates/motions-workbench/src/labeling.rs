@@ -88,13 +88,25 @@ pub struct NextTaskQuery {
     pub exercise_id: Option<String>,
 }
 
-/// Optional filters for `GET /api/labels` (no filters -> all labels, unchanged from v1).
+/// Optional filters and pagination for `GET /api/labels` (no filters/pagination -> array of all labels, unchanged from v1).
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct LabelFilterQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub exercise_id: Option<String>,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub rep_id: Option<String>,
+    #[serde(default)]
+    pub include_submissions: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub envelope: Option<bool>,
 }
 
 /// Request body for `POST /api/labels/{label_id}/resolve`.
@@ -107,6 +119,8 @@ pub struct ResolveLabelRequest {
     pub fault_verdicts: Option<Vec<FaultVerdict>>,
     #[serde(default)]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
 }
 
 pub fn is_safe_rep_id(s: &str) -> bool {
@@ -653,6 +667,7 @@ pub fn apply_submission_to_labels(
             fault_verdicts,
             submissions,
             gold_reference: None,
+            resolved_by: None,
         };
         labels.push(label.clone());
         label
@@ -956,18 +971,37 @@ pub async fn next_label_task(
         .or_else(|| header_actor(&headers))
         .unwrap_or_else(|| "agent:unknown".to_string());
     let model = q.model.unwrap_or_default().trim().to_string();
+    if model.is_empty() {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "query parameter 'model' is required and must be non-empty (used to track independent reviewer leases and votes)",
+        );
+    }
     let exercise_id = q
         .exercise_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let leased = match lease_one_task_inner(&state, &actor, &model, exercise_id).await {
+    let leased = match lease_one_task_inner(&state, &actor, &model, exercise_id.clone()).await {
         Ok(l) => l,
         Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
     match leased {
         Some(lt) => {
+            state.emit_activity(crate::state::ActivityEvent {
+                ts_ms: now_ms(),
+                actor: lt.lease.actor.clone(),
+                method: "GET".to_string(),
+                path: "/api/label-tasks/next".to_string(),
+                query: None,
+                status: 200,
+                step_id: Some("labels".to_string()),
+                rep_id: Some(lt.lease.rep_id.clone()),
+                summary: format!("Reviewing rep {} ({})", lt.lease.rep_id, lt.lease.model),
+                is_read: true,
+            });
+            state.emit_leases_snapshot().await;
             let files_urls = files_urls_for(&lt.lease.rep_id, &lt.task_json);
             Json(json!({
                 "task": lt.task_json,
@@ -984,19 +1018,161 @@ pub async fn next_label_task(
             }))
             .into_response()
         }
-        None => Json(json!({ "task": Value::Null, "remaining": 0 })).into_response(),
+        None => {
+            let (labels, consensus_min_votes, active_leases) = {
+                let idx = state.index.read().await;
+                let labels = idx.labels.clone();
+                let min_votes = idx.settings.consensus_min_votes;
+                let now = now_ms();
+                let mut leases = state.label_leases.write().await;
+                leases.retain(|_, l| l.expires_at_ms > now);
+                let leases_clone = leases.clone();
+                (labels, min_votes, leases_clone)
+            };
+            let data_dir = state.data_dir.clone();
+            let cards = tokio::task::spawn_blocking(move || {
+                evidence::list_task_cards(&data_dir, None).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+
+            let mut total_cards = 0usize;
+            let mut proposed_awaiting_consensus = 0usize;
+            let mut active_leases_other = 0usize;
+
+            for card in &cards {
+                let Some(rid) = card.get("rep_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(want_ex) = exercise_id.as_deref()
+                    && card.get("exercise_id").and_then(Value::as_str) != Some(want_ex)
+                {
+                    continue;
+                }
+                total_cards += 1;
+                let label_status = label_status_for_rep(&labels, rid);
+                if matches!(
+                    label_status,
+                    Some(LabelStatus::Accepted | LabelStatus::Disputed | LabelStatus::Gold)
+                ) {
+                    continue;
+                }
+                if matches!(active_leases.get(rid), Some(l) if l.actor != actor || l.model != model) {
+                    active_leases_other += 1;
+                }
+                if label_status == Some(LabelStatus::Proposed) {
+                    proposed_awaiting_consensus += 1;
+                }
+            }
+
+            let reason = if total_cards == 0 {
+                "No rep task cards exist yet. Run reps_propose first.".to_string()
+            } else if proposed_awaiting_consensus > 0 {
+                format!(
+                    "No tasks available for ({actor}, {model}). {proposed_awaiting_consensus} card(s) are in 'proposed' status awaiting additional independent votes (consensus_min_votes={consensus_min_votes}). Run label_autolabel with a different model, have another reviewer call label_next_task, or adjust consensus_min_votes."
+                )
+            } else if active_leases_other > 0 {
+                format!(
+                    "No tasks immediately available for ({actor}, {model}); {active_leases_other} card(s) are currently leased by other reviewers."
+                )
+            } else {
+                "All matching rep task cards are already accepted, disputed, or gold.".to_string()
+            };
+
+            Json(json!({
+                "task": Value::Null,
+                "remaining": 0,
+                "total_cards": total_cards,
+                "proposed_awaiting_consensus": proposed_awaiting_consensus,
+                "active_leases_other": active_leases_other,
+                "consensus_min_votes": consensus_min_votes,
+                "reason": reason,
+            }))
+            .into_response()
+        }
     }
 }
 
+/// Optional JSON body for `POST /api/label-tasks/{rep_id}/release`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ReleaseLeaseRequest {
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// `POST /api/label-tasks/{rep_id}/release` — releases an active lease owned by `(actor, model)`.
+pub async fn release_label_task(
+    State(state): State<AppState>,
+    AxumPath(rep_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !is_safe_rep_id(&rep_id) {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid rep_id '{rep_id}': must be a task card folder name like '<video_id>_r0'"
+            ),
+        );
+    }
+    let req: ReleaseLeaseRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReleaseLeaseRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid release request body: {e}"),
+                );
+            }
+        }
+    };
+    let actor = req
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| header_actor(&headers))
+        .unwrap_or_else(|| "agent:unknown".to_string());
+    let model_opt = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let released = {
+        let mut leases = state.label_leases.write().await;
+        match leases.get(&rep_id) {
+            Some(existing)
+                if existing.actor == actor
+                    && model_opt.is_none_or(|m| existing.model == m) =>
+            {
+                leases.remove(&rep_id);
+                true
+            }
+            _ => false,
+        }
+    };
+    if released {
+        state.emit_leases_snapshot().await;
+    }
+    Json(json!({ "released": released, "rep_id": rep_id })).into_response()
+}
+
 pub async fn label_tasks_summary(State(state): State<AppState>) -> Response {
-    let (labels, lease_map) = {
+    let (labels, lease_map, active_leases) = {
         let idx = state.index.read().await;
         let labels = idx.labels.clone();
         let now = now_ms();
         let mut leases = state.label_leases.write().await;
         leases.retain(|_, l| l.expires_at_ms > now);
         let active_ids: BTreeSet<String> = leases.keys().cloned().collect();
-        (labels, active_ids)
+        let active_list: Vec<TaskLease> = leases.values().cloned().collect();
+        (labels, active_ids, active_list)
     };
 
     let data_dir = state.data_dir.clone();
@@ -1059,6 +1235,7 @@ pub async fn label_tasks_summary(State(state): State<AppState>) -> Response {
         "accepted": accepted,
         "disputed": disputed,
         "gold": gold,
+        "active_leases": active_leases,
     }))
     .into_response()
 }
@@ -1169,7 +1346,8 @@ pub(crate) async fn submit_validated_answer(
         outcome
     };
 
-    release_leases_after_submit(state, rep_id, &actor, outcome.label.status).await;
+    let model = req.model.trim();
+    release_leases_after_submit(state, rep_id, &actor, default_actor, model, outcome.label.status).await;
     Ok(json!({
         "idempotent": outcome.idempotent,
         "submission_id": outcome.submission_id,
@@ -1183,13 +1361,25 @@ async fn release_leases_after_submit(
     state: &AppState,
     rep_id: &str,
     actor: &str,
+    default_actor: &str,
+    model: &str,
     status: LabelStatus,
 ) {
-    let mut leases = state.label_leases.write().await;
-    if status != LabelStatus::Proposed {
-        leases.remove(rep_id);
-    } else {
-        leases.retain(|rid, l| !(rid == rep_id && l.actor == actor));
+    let changed = {
+        let mut leases = state.label_leases.write().await;
+        let before = leases.len();
+        if status != LabelStatus::Proposed {
+            leases.remove(rep_id);
+        } else {
+            leases.retain(|rid, l| {
+                !(rid == rep_id
+                    && (l.actor == actor || (l.actor == default_actor && l.model == model)))
+            });
+        }
+        leases.len() != before
+    };
+    if changed {
+        state.emit_leases_snapshot().await;
     }
 }
 
@@ -1218,21 +1408,72 @@ pub async fn list_labels_filtered(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let video_filter = q
+        .video_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rep_filter = q
+        .rep_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_submissions = q.include_submissions.unwrap_or(true);
+    let offset = q.offset.unwrap_or(0);
+    let use_envelope =
+        q.envelope.unwrap_or(false) || q.limit.is_some() || q.offset.is_some();
 
     let idx = state.index.read().await;
-    let out: Vec<RepLabel> = idx
+    let filtered: Vec<&RepLabel> = idx
         .labels
         .iter()
         .filter(|l| status_filter.is_none_or(|s| l.status == s))
         .filter(|l| ex_filter.is_none_or(|ex| l.exercise_id == ex))
-        .cloned()
+        .filter(|l| video_filter.is_none_or(|vid| l.video_id == vid))
+        .filter(|l| rep_filter.is_none_or(|rid| l.rep_id.as_deref() == Some(rid)))
         .collect();
-    Json(out).into_response()
+
+    let total = filtered.len();
+    let page_slice: Vec<&RepLabel> = match q.limit {
+        Some(lim) => filtered.into_iter().skip(offset).take(lim).collect(),
+        None => filtered.into_iter().skip(offset).collect(),
+    };
+    let has_more = offset.saturating_add(page_slice.len()) < total;
+
+    let items: Vec<Value> = page_slice
+        .into_iter()
+        .map(|l| {
+            let mut val = serde_json::to_value(l).unwrap_or(Value::Null);
+            if !include_submissions
+                && let Some(obj) = val.as_object_mut()
+            {
+                let sub_count = l.submissions.len();
+                obj.remove("submissions");
+                obj.insert("submission_count".to_string(), json!(sub_count));
+            }
+            val
+        })
+        .collect();
+
+    if use_envelope {
+        Json(json!({
+            "total": total,
+            "offset": offset,
+            "limit": q.limit,
+            "has_more": has_more,
+            "include_submissions": include_submissions,
+            "labels": items,
+        }))
+        .into_response()
+    } else {
+        Json(items).into_response()
+    }
 }
 
 pub async fn resolve_label(
     State(state): State<AppState>,
     AxumPath(label_id): AxumPath<String>,
+    headers: HeaderMap,
     payload: Result<Json<ResolveLabelRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match payload {
@@ -1287,6 +1528,20 @@ pub async fn resolve_label(
         }
     }
 
+    let actor = req
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| header_actor(&headers))
+        .unwrap_or_else(|| "ui".to_string());
+    let resolved_source = if actor.to_ascii_lowercase().starts_with("agent:") {
+        LabelSource::Agent
+    } else {
+        LabelSource::Human
+    };
+
     let (updated, rep_id_opt) = {
         let mut idx = state.index.write().await;
         let Some(label) = idx.labels.iter_mut().find(|l| l.label_id == label_id) else {
@@ -1298,7 +1553,8 @@ pub async fn resolve_label(
         };
         label.quality = req.overall.clone();
         label.status = new_status;
-        label.source = LabelSource::Human;
+        label.source = resolved_source;
+        label.resolved_by = Some(actor);
         if let Some(fvs) = req.fault_verdicts {
             label.fault_joints = fault_joints_from_verdicts(&fvs);
             label.fault_verdicts = fvs;
@@ -1321,7 +1577,10 @@ pub async fn resolve_label(
     };
 
     if let Some(rid) = rep_id_opt {
-        state.label_leases.write().await.remove(&rid);
+        let removed = state.label_leases.write().await.remove(&rid).is_some();
+        if removed {
+            state.emit_leases_snapshot().await;
+        }
     }
 
     Json(updated).into_response()

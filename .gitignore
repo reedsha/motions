@@ -9,3 +9,5 @@ training/.venv/
 training/artifacts/
 workbench_data/
 bundle/
+desktop/binaries/
+desktop/gen/
