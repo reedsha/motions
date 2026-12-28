@@ -16,13 +16,10 @@ jobs:
         include:
           - platform: linux-x86_64
             os: ubuntu-24.04
-            targets: ""
-          - platform: macos-universal
-            os: macos-15-intel
-            targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - platform: macos-arm64
+            os: macos-15
           - platform: windows-x86_64
             os: windows-latest
-            targets: ""
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -39,7 +36,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -89,36 +85,21 @@ jobs:
         shell: pwsh
         run: Remove-Item -Recurse -Force target/debug -ErrorAction SilentlyContinue
 
-      - name: Prepare sidecar binaries (Linux)
-        if: runner.os == 'Linux'
+      - name: Prepare sidecar binaries (Unix)
+        if: runner.os != 'Windows'
         run: bash desktop/prepare-sidecars.sh
-
-      - name: Prepare sidecar binaries (macOS Universal)
-        if: runner.os == 'macOS'
-        run: |
-          bash desktop/prepare-sidecars.sh --universal
-          rm -rf target/aarch64-apple-darwin target/x86_64-apple-darwin
 
       - name: Prepare sidecar binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./desktop/prepare-sidecars.ps1
 
-      - name: Package standalone CLI archive (Linux)
-        if: runner.os == 'Linux'
+      - name: Package standalone CLI archive (Unix)
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist/cli-pkg dist/release
           cp target/release/motions dist/cli-pkg/motions
           cp target/release/motions-workbench dist/cli-pkg/motions-workbench
-          chmod +x dist/cli-pkg/motions dist/cli-pkg/motions-workbench
-          tar -czf "dist/release/motions-cli-${{ matrix.platform }}.tar.gz" -C dist/cli-pkg motions motions-workbench
-
-      - name: Package standalone CLI archive (macOS Universal)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p dist/cli-pkg dist/release
-          cp desktop/binaries/motions-universal-apple-darwin dist/cli-pkg/motions
-          cp desktop/binaries/motions-workbench-universal-apple-darwin dist/cli-pkg/motions-workbench
           chmod +x dist/cli-pkg/motions dist/cli-pkg/motions-workbench
           tar -czf "dist/release/motions-cli-${{ matrix.platform }}.tar.gz" -C dist/cli-pkg motions motions-workbench
 
@@ -144,10 +125,10 @@ jobs:
           NO_STRIP: "true"
         run: cargo tauri build --bundles deb,appimage
 
-      - name: Build Tauri desktop bundle (macOS Universal)
+      - name: Build Tauri desktop bundle (macOS)
         if: runner.os == 'macOS'
         working-directory: desktop
-        run: cargo tauri build --target universal-apple-darwin --bundles dmg
+        run: cargo tauri build --bundles dmg
 
       - name: Build Tauri desktop bundle (Windows)
         if: runner.os == 'Windows'
@@ -170,11 +151,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p dist/release
-          DMG_DIR="desktop/target/universal-apple-darwin/release/bundle/dmg"
-          if [ ! -d "$DMG_DIR" ]; then
-            DMG_DIR="desktop/target/release/bundle/dmg"
-          fi
-          for src in "$DMG_DIR"/*.dmg; do
+          for src in desktop/target/release/bundle/dmg/*.dmg; do
             [ -f "$src" ] || continue
             base="$(basename "$src" | tr ' ' '-')"
             cp "$src" "dist/release/${base}"
@@ -236,17 +213,17 @@ jobs:
           cat > release-notes.md <<'EOF'
           ## motions __TAG__
 
-          Early cross-platform prototype release built by GitHub Actions across **Linux**, **macOS (Universal: Apple Silicon & Intel)**, and **Windows**.
+          Early cross-platform prototype release built by GitHub Actions across **Linux**, **macOS (Apple Silicon / arm64)**, and **Windows**.
 
           ### Downloads
           - **Linux (`x86_64`):** `.deb` package, `.AppImage`, and standalone CLI archive (`motions-cli-linux-x86_64.tar.gz`)
-          - **macOS (`universal`):** `.dmg` disk image and standalone CLI archive (`motions-cli-macos-universal.tar.gz`)
+          - **macOS (`arm64` / Apple Silicon):** `.dmg` disk image and standalone CLI archive (`motions-cli-macos-arm64.tar.gz`)
           - **Windows (`x86_64`):** `.msi` installer, NSIS `-setup.exe`, and standalone CLI archive (`motions-cli-windows-x86_64.zip`)
           - **Checksums:** `SHA256SUMS.txt`
 
           ### Standalone CLI Install
           ```bash
-          # Linux / macOS
+          # Linux / macOS (Apple Silicon)
           MOTIONS_REPO=reedsha/motions bash scripts/install.sh --version __TAG__
           ```
           ```powershell
@@ -256,6 +233,7 @@ jobs:
 
           ### Notes
           - This is an **early prototype** pre-release; binaries are **unsigned** (macOS Gatekeeper / Windows SmartScreen may show a warning on first launch).
+          - macOS prebuilt binaries currently target **Apple Silicon (`arm64`)** only, because `ort-sys 2.0.0-rc.15` does not ship prebuilt binaries for Intel Macs (`x86_64-apple-darwin`).
           - `ffmpeg` is required on `PATH` for video decoding and evidence clips; Python 3.11+ is optional and only needed for offline model training.
           - All processing runs 100% locally — video never leaves your device.
           EOF

@@ -62,7 +62,12 @@ else
       PLATFORM="linux-${ARCH}"
       ;;
     Darwin)
-      PLATFORM="macos-universal"
+      if [[ "$ARCH" == "arm64" ]]; then
+        PLATFORM="macos-arm64"
+      else
+        echo "Prebuilt macOS archives currently support Apple Silicon (arm64) only (detected: $ARCH)." >&2
+        exit 1
+      fi
       ;;
     *)
       echo "Unsupported OS: $OS" >&2
