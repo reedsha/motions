@@ -51,6 +51,9 @@ jobs:
 
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install ffmpeg
 
       - name: Install ffmpeg (Windows)
@@ -118,7 +121,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/cli-pkg, dist/release | Out-Null
           Copy-Item target/release/motions.exe dist/cli-pkg/motions.exe -Force
           Copy-Item target/release/motions-workbench.exe dist/cli-pkg/motions-workbench.exe -Force
-          Get-ChildItem -Path target/release -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -Path target/release -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
             Copy-Item $_.FullName (Join-Path dist/cli-pkg $_.Name) -Force
           }
           Compress-Archive -Path dist/cli-pkg/* -DestinationPath "dist/release/motions-cli-${{ matrix.platform }}.zip" -Force

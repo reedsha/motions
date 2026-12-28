@@ -37,10 +37,10 @@
       "binaries/motions"
     ],
     "resources": {
-      "../ui/**/*": "ui/",
-      "../rubrics/**/*": "rubrics/",
+      "../ui/": "ui/",
+      "../rubrics/": "rubrics/",
       "../training/*.py": "training/",
-      "../training/requirements.txt": "training/"
+      "../training/requirements.txt": "training/requirements.txt"
     },
     "windows": {
       "nsis": {
