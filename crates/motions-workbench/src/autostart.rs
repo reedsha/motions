@@ -787,7 +787,12 @@ mod tests {
         assert_eq!(resolved3.data_dir, solo_data);
         assert_eq!(resolved3.bundle_dir, solo_data.join("bundle"));
         assert!(is_motions_cli_executable(&solo_bin));
-        assert!(is_motions_cli_executable(Path::new("/tmp/motions-x86_64-unknown-linux-gnu")));
+        let sidecar = if cfg!(windows) {
+            Path::new("/tmp/motions-x86_64-pc-windows-msvc.exe")
+        } else {
+            Path::new("/tmp/motions-x86_64-unknown-linux-gnu")
+        };
+        assert!(is_motions_cli_executable(sidecar));
         assert!(!is_motions_cli_executable(Path::new("/tmp/motions-workbench")));
         assert!(!is_motions_cli_executable(Path::new("/tmp/motions-infer")));
 
