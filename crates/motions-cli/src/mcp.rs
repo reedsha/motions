@@ -34,7 +34,7 @@ fn build_server_instructions(client: &MotionsClient) -> String {
          Connected workbench: {} | Actor: {}\n\
          \n\
          ONBOARDING & WORKING WITH THE USER (follow this whenever a user asks to use motions):\n\
-         1) First call `server_health` AND `pipeline_status` before making assumptions. Check `environment` (`ffmpeg_available`, `python_training_ready`, `training_scripts_ready`), `active_pose_model_id`, `counts`, `bundle_loaded`, `configured_api_key_envs`, and `next_action`.\n\
+         1) First call `server_health` AND `pipeline_status` before making assumptions. Check `environment` (`ffmpeg_available`, `python_training_ready`, `training_scripts_ready`, `motions_cli_on_path`), `active_pose_model_id`, `counts`, `bundle_loaded`, `configured_api_key_envs`, and `next_action`.\n\
          2) Explain in plain, everyday English what `motions` does (trains a local movement-judging model in 8 steps: Seeing Model -> Videos -> Body Dots -> Person Splits -> Rep Cards -> Labels -> Train -> Verified Bundle), what is already ready on this machine, and if anything is missing (e.g., `ffmpeg` or Python training venv).\n\
          3) Ask the user concise, helpful questions before downloading models, importing data, or launching long jobs:\n\
             - What do you want to do right now (start a new training run, import videos, review/label reps, inspect/roll back training runs, or check an exported bundle)?\n\

@@ -2,7 +2,7 @@
 
 [package]
 name = "motions-desktop"
-version = "0.1.0"
+version = "0.0.1-prototype"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Tauri v2 desktop wrapper that auto-starts motions-workbench and bundles motions MCP."

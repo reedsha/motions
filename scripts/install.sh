@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Installs `motions` (and `motions-workbench` when present) into ~/.local/bin
+# and registers ~/.local/bin on PATH automatically.
+#
+# Usage:
+#   bash scripts/install.sh --from-source
+#   MOTIONS_REPO=owner/repo bash scripts/install.sh [--version v0.1.0]
+
+INSTALL_DIR="${HOME}/.local/bin"
+FROM_SOURCE=0
+VERSION=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --from-source)
+      FROM_SOURCE=1
+      shift
+      ;;
+    --version)
+      VERSION="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: install.sh [--from-source] [--version vX.Y.Z]"
+      echo "Env:   MOTIONS_REPO=owner/repo (required when downloading from GitHub Releases)"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+mkdir -p "$INSTALL_DIR"
+
+if [[ "$FROM_SOURCE" -eq 1 ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p motions-cli -p motions-workbench
+  cp "$REPO_ROOT/target/release/motions" "$INSTALL_DIR/motions"
+  cp "$REPO_ROOT/target/release/motions-workbench" "$INSTALL_DIR/motions-workbench"
+  chmod +x "$INSTALL_DIR/motions" "$INSTALL_DIR/motions-workbench"
+else
+  REPO="${MOTIONS_REPO:-}"
+  if [[ -z "$REPO" ]] && command -v git >/dev/null 2>&1; then
+    ORIGIN_URL="$(git config --get remote.origin.url 2>/dev/null || true)"
+    if [[ "$ORIGIN_URL" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
+      REPO="${BASH_REMATCH[1]}"
+    fi
+  fi
+  if [[ -z "$REPO" ]]; then
+    REPO="reedsha/motions"
+  fi
+
+  OS="$(uname -s)"
+  ARCH="$(uname -m)"
+  case "$OS" in
+    Linux)
+      PLATFORM="linux-${ARCH}"
+      ;;
+    Darwin)
+      PLATFORM="macos-universal"
+      ;;
+    *)
+      echo "Unsupported OS: $OS" >&2
+      exit 1
+      ;;
+  esac
+
+  ARCHIVE="motions-cli-${PLATFORM}.tar.gz"
+  if [[ -n "$VERSION" ]]; then
+    URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
+  else
+    URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
+  fi
+
+  TMPDIR_INSTALL="$(mktemp -d)"
+  trap 'rm -rf "$TMPDIR_INSTALL"' EXIT
+
+  echo "Downloading ${URL}..."
+  if ! curl -fsSL "$URL" -o "${TMPDIR_INSTALL}/${ARCHIVE}"; then
+    echo "Could not download ${URL}. Verify a release has been published or use --from-source." >&2
+    exit 1
+  fi
+
+  tar -xzf "${TMPDIR_INSTALL}/${ARCHIVE}" -C "$TMPDIR_INSTALL"
+  if [[ ! -f "${TMPDIR_INSTALL}/motions" ]]; then
+    echo "Release archive did not contain a 'motions' binary." >&2
+    exit 1
+  fi
+  cp "${TMPDIR_INSTALL}/motions" "$INSTALL_DIR/motions"
+  chmod +x "$INSTALL_DIR/motions"
+  if [[ -f "${TMPDIR_INSTALL}/motions-workbench" ]]; then
+    cp "${TMPDIR_INSTALL}/motions-workbench" "$INSTALL_DIR/motions-workbench"
+    chmod +x "$INSTALL_DIR/motions-workbench"
+  fi
+fi
+
+"$INSTALL_DIR/motions" path install --force

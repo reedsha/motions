@@ -25,11 +25,29 @@ struct Args {
     ui_dir: PathBuf,
     #[arg(long, default_value = "bundle")]
     bundle_dir: PathBuf,
+    /// Disable automatic per-user `PATH` registration for the sibling `motions` CLI on startup.
+    #[arg(long, default_value_t = false)]
+    no_auto_path: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if !args.no_auto_path {
+        let motions_bin = motions_cli::path_install::find_motions_binary_near_current_exe();
+        if let Some(res) = motions_cli::path_install::ensure_on_path_auto(motions_bin.as_deref())
+            && res.changed
+        {
+            if res.restart_shell_required {
+                println!(
+                    "motions CLI added to PATH at {} (open a new terminal to use `motions` everywhere)",
+                    res.managed_target
+                );
+            } else {
+                println!("motions CLI linked at {}", res.managed_target);
+            }
+        }
+    }
     let state = AppState::new(args.repo_root, args.data_dir, args.ui_dir, args.bundle_dir)?;
 
     let addr = SocketAddr::new(args.host, args.port);

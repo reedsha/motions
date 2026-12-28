@@ -69,6 +69,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/service/status", get(get_service_status))
         .route("/api/service/install", post(install_background_service))
         .route("/api/service/uninstall", post(uninstall_background_service))
+        .route("/api/path/status", get(get_path_status))
+        .route("/api/path/install", post(install_cli_path))
+        .route("/api/path/uninstall", post(uninstall_cli_path))
         .route("/api/pipeline/status", get(get_pipeline_status))
         .route("/api/index", get(get_index))
         .route("/api/videos", get(list_videos))
@@ -268,6 +271,12 @@ async fn health(
     let python_training_ready = python_path.is_file();
     let training_scripts_ready = state.repo_root.join("training").join("train_and_eval.py").is_file()
         && state.repo_root.join("training").join("export_bundle.py").is_file();
+    let path_env = motions_cli::path_install::PathEnv::current();
+    let path_st = motions_cli::path_install::path_status(&path_env, None);
+    let motions_cli_path = path_st
+        .resolved_on_path
+        .clone()
+        .or_else(|| path_st.managed_installed.then(|| path_st.managed_target.clone()));
     Json(serde_json::json!({
         "ok": true,
         "bridge_version": motions_core::BRIDGE_VERSION,
@@ -294,6 +303,9 @@ async fn health(
             "python_training_ready": python_training_ready,
             "python_path": python_training_ready.then(|| python_path.display().to_string()),
             "training_scripts_ready": training_scripts_ready,
+            "motions_cli_on_path": path_st.on_path,
+            "motions_cli_in_current_path": path_st.in_current_path,
+            "motions_cli_path": motions_cli_path,
             "data_dir": state.data_dir.display().to_string(),
             "bundle_dir": state.bundle_dir.display().to_string(),
             "mcp_http_url": mcp_http_url,
@@ -329,7 +341,7 @@ fn resolve_motions_cli_path() -> String {
             }
         }
     }
-    exe_name.to_string()
+    motions_cli::mcp_install::resolve_motions_binary()
 }
 
 async fn get_mcp_config(headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -743,6 +755,52 @@ async fn uninstall_background_service(
     let env = motions_cli::mcp_install::PlatformEnv::current();
     let opts = workbench_service_options(&state, req.port, req.dry_run);
     match tokio::task::spawn_blocking(move || motions_cli::service::uninstall_service(&env, &opts)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PathActionReq {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn get_path_status() -> impl IntoResponse {
+    let env = motions_cli::path_install::PathEnv::current();
+    let status = motions_cli::path_install::path_status(&env, None);
+    Json(status)
+}
+
+async fn install_cli_path(body: Option<Json<PathActionReq>>) -> Response {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let env = motions_cli::path_install::PathEnv::current();
+    let source_bin = motions_cli::path_install::find_motions_binary_near_current_exe();
+    let opts = motions_cli::path_install::PathOptions {
+        source_bin,
+        auto_mode: false,
+        force: req.force,
+        dry_run: req.dry_run,
+        apply_os_commands: true,
+    };
+    match tokio::task::spawn_blocking(move || motions_cli::path_install::install_to_path(&env, &opts)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn uninstall_cli_path(body: Option<Json<PathActionReq>>) -> Response {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let env = motions_cli::path_install::PathEnv::current();
+    match tokio::task::spawn_blocking(move || {
+        motions_cli::path_install::uninstall_from_path(&env, req.dry_run, true)
+    })
+    .await
+    {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -5736,6 +5794,12 @@ pub fn classify_activity(
         ("POST", ["api", "service", "uninstall"]) => {
             (None, None, "Disabled background server auto-start on login".to_string())
         }
+        ("POST", ["api", "path", "install"]) => {
+            (None, None, "Added motions CLI to PATH".to_string())
+        }
+        ("POST", ["api", "path", "uninstall"]) => {
+            (None, None, "Removed motions CLI from PATH".to_string())
+        }
         _ => (None, None, format!("{method} {path}")),
     };
 
@@ -6270,6 +6334,14 @@ mod tests {
         let (step, _, summary) = classify_activity("POST", "/api/service/install", 200);
         assert!(step.is_none());
         assert_eq!(summary, "Enabled background server auto-start on login");
+
+        let (step, _, summary) = classify_activity("POST", "/api/path/install", 200);
+        assert!(step.is_none());
+        assert_eq!(summary, "Added motions CLI to PATH");
+
+        let (step, _, summary) = classify_activity("POST", "/api/path/uninstall", 200);
+        assert!(step.is_none());
+        assert_eq!(summary, "Removed motions CLI from PATH");
 
         assert_eq!(job_kind_to_step_id("extract_testing_dots"), None);
         let (step, _, summary) = classify_activity("POST", "/api/testing/videos/upload", 201);

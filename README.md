@@ -51,7 +51,8 @@ For full data contracts, API routes, and licensing checks, see [`docs/ARCHITECTU
 | `crates/motions-core` | Rust | Pure-Rust bridge math, skeletons (`halpe_26`, `coco_17`), tracker, `"not sure"` checks, angle-rule baseline, rep finder, and person-level split checks. |
 | `crates/motions-inference` | Rust | ONNX Runtime (`ort`) runner for 1-stage and 2-stage pose models, live judging (`movement_encoder.onnx`), `ffmpeg` frame reader, dot tables, and `motions-infer` CLI. |
 | `crates/motions-workbench` | Rust | Local `axum` HTTP/WebSocket server owning project state, Streamable HTTP `/mcp`, evidence cards, leased labeling queue, consensus, calibration, training runs, and static `ui/`. |
-| `crates/motions-cli` | Rust | Thin `motions` CLI (JSON stdout), 51-tool MCP stdio/HTTP server, 8-agent MCP installer, and per-user login auto-start service helper. |
+| `crates/motions-cli` | Rust | Thin `motions` CLI (JSON stdout), 51-tool MCP stdio/HTTP server, 8-agent MCP installer, automatic per-user `PATH` installer (`path_install.rs`), and per-user login auto-start service helper. |
+| `scripts/` | Shell / PowerShell | Cross-platform install scripts (`install.sh`, `install.ps1`) that build or download `motions` + `motions-workbench` and automatically register `motions` on `PATH`. |
 | `crates/motions-py` | Rust + PyO3 | Exposes compiled `motions-core` bridge, split-check, and rep-finding functions directly to Python training scripts. |
 | `desktop/` | Rust (Tauri v2) | Standalone desktop launcher wrapper (outside the root Cargo workspace) with icons and sidecar build scripts. |
 | `ui/` | HTML/CSS/JS | Offline, zero-CDN dark-mode workstation UI with 3 views: **Testing**, **Training**, and **Settings**. |
@@ -80,16 +81,34 @@ Open `http://127.0.0.1:8765` in your browser to access **Testing**, **Training**
 
 ### 2. Connect AI Agents (CLI or MCP)
 
+When you install `motions` (via `scripts/install.sh`, `scripts/install.ps1`, or the desktop installer) **or** run `motions` / `motions-workbench` for the first time, `motions` is automatically added to your per-user `PATH` (`~/.local/bin` on Linux/macOS, `%LOCALAPPDATA%\motions\bin` on Windows) with no admin rights required. Set `MOTIONS_NO_AUTO_PATH=1` to opt out.
+
 ```bash
+# Check or manage automatic PATH setup
+motions path status
+motions path install --force    # Refresh symlink/copy and shell profile / User PATH
+motions path uninstall          # Remove managed symlink/copy and PATH entry
+
 # Check pipeline status
-cargo run -p motions-cli -- status
+motions status
 
 # Detect installed AI agents and register the motions MCP server
-cargo run -p motions-cli -- mcp status
-cargo run -p motions-cli -- mcp install
+motions mcp status
+motions mcp install
 
 # Optional: enable per-user background auto-start (Linux / macOS / Windows)
-cargo run -p motions-cli -- service install
+motions service install
+```
+
+Install standalone CLI + workbench binaries directly:
+
+```bash
+# From this repo checkout (builds release binaries and adds to PATH)
+bash scripts/install.sh --from-source          # Linux / macOS
+./scripts/install.ps1 -FromSource              # Windows PowerShell
+
+# Or from GitHub Releases (when published)
+bash scripts/install.sh --version v0.0.1-prototype
 ```
 
 When the workbench is running, agents can also connect via Streamable HTTP at `http://127.0.0.1:8765/mcp`.

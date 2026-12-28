@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod client;
 pub mod mcp;
 pub mod mcp_install;
+pub mod path_install;
 pub mod service;
 
 pub use client::Client as MotionsClient;
@@ -182,6 +183,38 @@ pub enum Command {
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
+    },
+    /// Inspect, install, or remove automatic `PATH` setup for the `motions` CLI.
+    Path {
+        #[command(subcommand)]
+        command: PathCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PathCommand {
+    /// Show whether the `motions` CLI is installed on `PATH` and in shell profiles.
+    Status,
+    /// Link/copy `motions` into the per-user bin directory and add it to `PATH`.
+    Install {
+        /// Explicit path to the `motions` CLI executable (defaults to current executable).
+        #[arg(long)]
+        bin: Option<PathBuf>,
+        /// Re-apply shell profile or User `PATH` registration even if already on `PATH`.
+        #[arg(long)]
+        force: bool,
+        /// Preview changes without modifying any files or `PATH`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Silent automatic mode (no-op if already on `PATH` or `MOTIONS_NO_AUTO_PATH=1`).
+        #[arg(long)]
+        auto: bool,
+    },
+    /// Remove the managed `motions` CLI link/copy and its `PATH` entry.
+    Uninstall {
+        /// Preview removals without modifying any files or `PATH`.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -626,8 +659,20 @@ fn set_dotted_inner(
 }
 
 /// Runs the CLI from the process environment and returns the process exit code.
+/// Runs the CLI against `std::env::args_os()` and returns the process exit code.
 pub fn run() -> i32 {
-    run_from(std::env::args_os())
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let skip_auto_path = args.iter().skip(1).any(|arg| {
+        let s = arg.to_string_lossy();
+        matches!(
+            s.as_ref(),
+            "path" | "help" | "--help" | "-h" | "--version" | "-V"
+        )
+    });
+    if !skip_auto_path {
+        let _ = path_install::ensure_on_path_auto(None);
+    }
+    run_from(args)
 }
 
 /// Runs the CLI with an explicit argument iterator (useful for tests).
@@ -1184,6 +1229,65 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         } => execute_mcp_action(action, &server),
         Command::Mcp { action: None, .. } => unreachable!("stdio mcp handled in run_from"),
         Command::Service { command } => execute_service_command(command),
+        Command::Path { command } => execute_path_command(command),
+    }
+}
+
+fn execute_path_command(command: PathCommand) -> (ExitClass, Value) {
+    let env = path_install::PathEnv::current();
+    match command {
+        PathCommand::Status => {
+            let status = path_install::path_status(&env, None);
+            match serde_json::to_value(status) {
+                Ok(v) => ok(v),
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
+        PathCommand::Install {
+            bin,
+            force,
+            dry_run,
+            auto,
+        } => {
+            let opts = path_install::PathOptions {
+                source_bin: bin,
+                auto_mode: auto,
+                force,
+                dry_run,
+                apply_os_commands: true,
+            };
+            match path_install::install_to_path(&env, &opts) {
+                Ok(res) => match serde_json::to_value(res) {
+                    Ok(v) => ok(v),
+                    Err(e) => (
+                        ExitClass::ApiError,
+                        json!({ "error": e.to_string(), "status": Value::Null }),
+                    ),
+                },
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
+        PathCommand::Uninstall { dry_run } => {
+            match path_install::uninstall_from_path(&env, dry_run, true) {
+                Ok(res) => match serde_json::to_value(res) {
+                    Ok(v) => ok(v),
+                    Err(e) => (
+                        ExitClass::ApiError,
+                        json!({ "error": e.to_string(), "status": Value::Null }),
+                    ),
+                },
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
     }
 }
 
@@ -1689,6 +1793,18 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["motions", "service", "install", "--dry-run"]).unwrap().command,
             Command::Service { command: ServiceCommand::Install { dry_run: true, .. } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "path", "status"]).unwrap().command,
+            Command::Path { command: PathCommand::Status }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "path", "install", "--dry-run", "--auto"]).unwrap().command,
+            Command::Path { command: PathCommand::Install { dry_run: true, auto: true, .. } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "path", "uninstall", "--dry-run"]).unwrap().command,
+            Command::Path { command: PathCommand::Uninstall { dry_run: true } }
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "splits", "lock"]).unwrap().command,

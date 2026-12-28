@@ -536,6 +536,12 @@
           ? `Ready (${env.python_path || "training/.venv"})`
           : "Not configured (needed for Step 7 training)";
       }
+      const cliPathEl = $("envCliPathState");
+      if (cliPathEl) {
+        cliPathEl.textContent = env.motions_cli_on_path
+          ? `Ready (${env.motions_cli_path || "on PATH"})`
+          : "Not on PATH yet (auto-added on run)";
+      }
       const mcpHttpEl = $("envMcpHttpUrl");
       if (mcpHttpEl) {
         mcpHttpEl.textContent = env.mcp_http_url || `${location.origin}/mcp`;
@@ -1984,6 +1990,58 @@
     }
   }
 
+  function renderPathStatus(data) {
+    const badge = $("pathStatusBadge");
+    const btn = $("btnToggleCliPath");
+    const note = $("pathStatusNote");
+    const locEl = $("cliPathLocation");
+    const onPath = Boolean(data?.on_path);
+    const managedInstalled = Boolean(data?.managed_installed);
+    const profileConfigured = Boolean(data?.profile_configured);
+    state.cliPathManaged = managedInstalled || profileConfigured;
+    if (badge) {
+      badge.className = `badge ${onPath ? "ok" : profileConfigured ? "warn" : "neutral"}`;
+      badge.textContent = onPath
+        ? "On PATH"
+        : profileConfigured
+          ? "Restart terminal"
+          : "Not on PATH";
+    }
+    if (btn) {
+      btn.textContent = state.cliPathManaged ? "Remove from PATH" : "Add to PATH";
+    }
+    if (note) {
+      if (data?.auto_path_disabled) {
+        note.textContent = "Automatic PATH setup is disabled via MOTIONS_NO_AUTO_PATH.";
+      } else if (onPath) {
+        note.textContent = "The `motions` command is ready in this environment.";
+      } else if (profileConfigured) {
+        note.textContent = "PATH entry is saved in your shell profile. Open a new terminal window to use `motions` everywhere.";
+      } else {
+        note.textContent = "Adds `motions` automatically to your per-user PATH so you can call it from any terminal without admin rights.";
+      }
+    }
+    if (locEl) {
+      const target = data?.resolved_on_path || data?.managed_target || "";
+      locEl.textContent = target ? `Location: ${target}` : "";
+    }
+  }
+
+  async function loadPathStatus() {
+    try {
+      const data = await api("/api/path/status");
+      renderPathStatus(data);
+    } catch (err) {
+      const badge = $("pathStatusBadge");
+      if (badge) {
+        badge.className = "badge neutral";
+        badge.textContent = "Unavailable";
+      }
+      const note = $("pathStatusNote");
+      if (note) note.textContent = `Could not check CLI PATH status: ${err.message}`;
+    }
+  }
+
   function selectedMcpClientIds() {
     return Array.from(document.querySelectorAll("#mcpClientsList .mcp-client-cb:checked")).map(
       (el) => el.value
@@ -2041,6 +2099,7 @@
     loadMcpConfig();
     loadMcpClients();
     loadServiceStatus();
+    loadPathStatus();
   }
 
   $("mcpTransportSelect")?.addEventListener("change", () => {
@@ -2050,6 +2109,7 @@
   $("btnMcpRefresh")?.addEventListener("click", () => {
     loadMcpClients();
     loadServiceStatus();
+    loadPathStatus();
   });
 
   $("btnMcpConnectSelected")?.addEventListener("click", async () => {
@@ -2099,6 +2159,25 @@
       await loadServiceStatus();
     } catch (err) {
       showToast(`Auto-start update failed: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("btnToggleCliPath")?.addEventListener("click", async () => {
+    const btn = $("btnToggleCliPath");
+    if (btn) btn.disabled = true;
+    try {
+      const removing = Boolean(state.cliPathManaged);
+      const endpoint = removing ? "/api/path/uninstall" : "/api/path/install";
+      const body = removing ? {} : { force: true };
+      const res = await api(endpoint, { method: "POST", body: JSON.stringify(body) });
+      const msg = res.note || (removing ? "Removed motions CLI from PATH." : "Added motions CLI to PATH.");
+      showToast(msg, "ok");
+      await loadPathStatus();
+      await refreshHealth();
+    } catch (err) {
+      showToast(`CLI PATH update failed: ${err.message}`, "error");
     } finally {
       if (btn) btn.disabled = false;
     }

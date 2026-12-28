@@ -137,7 +137,8 @@ fn workbench_exe_name() -> &'static str {
 
 /// Locates the `motions-workbench` binary.
 ///
-/// Order: explicit override → sibling of current `motions` executable → `PATH`.
+/// Order: explicit override → sibling of current `motions` executable (and its canonical target)
+/// → `motions-origin.txt` sibling folder (for copied Windows/AppImage installs) → `PATH`.
 /// If `explicit` is supplied, it must exist (no silent fallback).
 pub fn find_workbench_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit {
@@ -145,9 +146,7 @@ pub fn find_workbench_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     }
 
     let exe_name = workbench_exe_name();
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(dir) = current_exe.parent()
-    {
+    let check_dir = |dir: &Path| -> Option<PathBuf> {
         let sibling = dir.join(exe_name);
         if sibling.is_file() {
             return Some(sibling);
@@ -163,6 +162,32 @@ pub fn find_workbench_binary(explicit: Option<&Path>) -> Option<PathBuf> {
                 {
                     return Some(candidate);
                 }
+            }
+        }
+        None
+    };
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = current_exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+            let origin_file = dir.join(crate::path_install::ORIGIN_FILE_NAME);
+            if let Ok(raw) = fs::read_to_string(&origin_file) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    search_dirs.push(PathBuf::from(trimmed));
+                }
+            }
+        }
+        if let Ok(canon) = fs::canonicalize(&current_exe)
+            && let Some(dir) = canon.parent()
+            && !search_dirs.iter().any(|d| d == dir)
+        {
+            search_dirs.push(dir.to_path_buf());
+        }
+        for dir in search_dirs {
+            if let Some(found) = check_dir(&dir) {
+                return Some(found);
             }
         }
     }

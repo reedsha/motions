@@ -245,10 +245,64 @@ fn resolve_shared_data_dir(tauri_data_dir: PathBuf) -> PathBuf {
     tauri_data_dir
 }
 
+fn find_motions_bin() -> Option<PathBuf> {
+    let current_exe = std::env::current_exe().ok()?;
+    let exe_dir = current_exe.parent()?;
+    let plain_name = if cfg!(windows) {
+        "motions.exe"
+    } else {
+        "motions"
+    };
+    let plain = exe_dir.join(plain_name);
+    if plain.is_file() {
+        return Some(plain);
+    }
+    if let Ok(entries) = fs::read_dir(exe_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
+                && name.starts_with("motions-")
+                && !name.starts_with("motions-workbench")
+                && !name.starts_with("motions-infer")
+                && (!cfg!(windows) || name.ends_with(".exe"))
+                && candidate.is_file()
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn auto_register_cli_on_path() {
+    let disabled = std::env::var("MOTIONS_NO_AUTO_PATH")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if disabled {
+        return;
+    }
+    let Some(motions_bin) = find_motions_bin() else {
+        return;
+    };
+    let mut cmd = Command::new(motions_bin);
+    cmd.args(["path", "install", "--auto"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .manage(ServerProcess::default())
         .setup(|app| {
+            auto_register_cli_on_path();
             let default_url = format!("http://127.0.0.1:{DEFAULT_PORT}");
             let server_url = if is_workbench_healthy(&default_url) {
                 default_url

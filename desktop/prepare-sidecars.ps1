@@ -16,4 +16,12 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 Copy-Item (Join-Path $RepoRoot "target\release\motions.exe") (Join-Path $BinDir "motions-$HostTriple.exe") -Force
 Copy-Item (Join-Path $RepoRoot "target\release\motions-workbench.exe") (Join-Path $BinDir "motions-workbench-$HostTriple.exe") -Force
 
+$ReleaseDlls = Get-ChildItem -Path (Join-Path $RepoRoot "target\release") -Filter "*.dll" -File -ErrorAction SilentlyContinue
+if ($ReleaseDlls) {
+  Write-Host "Detected DLLs in target\release:"
+  $ReleaseDlls | ForEach-Object { Write-Host "  - $($_.Name) ($($_.Length) bytes)" }
+} else {
+  Write-Host "No DLLs detected in target\release (static linking)."
+}
+
 Write-Host "Prepared sidecars for $HostTriple in $BinDir"
