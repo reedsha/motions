@@ -34,7 +34,7 @@
     - `Test & Build (linux-x86_64)` (`ubuntu-24.04`, `6m45s`): `.deb`, `.AppImage`, `motions-cli-linux-x86_64.tar.gz`.
     - `Test & Build (macos-arm64)` (`macos-15`, `14m30s`): `aarch64.dmg`, `motions-cli-macos-arm64.tar.gz`.
     - `Test & Build (windows-x86_64)` (`windows-latest`, `17m28s`): `x64_en-US.msi`, `x64-setup.exe`, `motions-cli-windows-x86_64.zip`.
-    - `Publish GitHub Release` (`24s`): generated `SHA256SUMS.txt` and published pre-release at `https://github.com/reedsha/motions/releases/tag/v0.0.1-prototype` (9 assets total).
+    - `Publish GitHub Release` (`24s`): generated `SHA256SUMS.txt` and published `v0.0.1-prototype` at `https://github.com/reedsha/motions/releases/tag/v0.0.1-prototype` (9 assets total; subsequently promoted from pre-release to **Latest** full release so `/releases/latest` resolves directly without `--version`).
   - *Note:* macOS prebuilt binaries currently target Apple Silicon (`arm64`) only because `ort-sys 2.0.0-rc.15` does not ship prebuilt binaries for Intel Macs (`x86_64-apple-darwin`).
   - CI fixes completed during release: native `git clone` for SHA-256 repo checkout compatibility, `ubuntu-24.04` + `libayatana-appindicator3-dev` for `ort-sys` / Tauri v2, Windows pipe-inheritance fix in `mcp_integration.rs`, Tauri v2 `bundle.resources` mapping fixes in `desktop/tauri.conf.json`, static `ffmpeg` + `ffprobe` downloads on macOS (avoiding Homebrew source builds), and filtering 0-byte `DirectML.dll` stubs on Windows.
 - **Cross-platform release prep for `v0.0.1-prototype` (2026-12-28):**
