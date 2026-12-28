@@ -45,20 +45,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libgtk-3-dev libssl-dev file
 
-      - name: Install ffmpeg (macOS)
+      - name: Install ffmpeg & ffprobe (macOS)
         if: runner.os == 'macOS'
         run: |
           ARCH="$(uname -m)"
           if [ "$ARCH" = "arm64" ]; then
             FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64"
+            FFPROBE_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64"
           else
             FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64"
+            FFPROBE_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-x64"
           fi
           mkdir -p "$HOME/.local/bin"
           curl -fsSL "$FFMPEG_URL" -o "$HOME/.local/bin/ffmpeg"
-          chmod +x "$HOME/.local/bin/ffmpeg"
+          curl -fsSL "$FFPROBE_URL" -o "$HOME/.local/bin/ffprobe"
+          chmod +x "$HOME/.local/bin/ffmpeg" "$HOME/.local/bin/ffprobe"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/ffmpeg" -version | head -n 1
+          "$HOME/.local/bin/ffprobe" -version | head -n 1
 
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
