@@ -103,9 +103,8 @@ jobs:
         run: |
           mkdir -p dist/cli-pkg dist/release
           cp target/release/motions dist/cli-pkg/motions
-          cp target/release/motions-workbench dist/cli-pkg/motions-workbench
-          chmod +x dist/cli-pkg/motions dist/cli-pkg/motions-workbench
-          tar -czf "dist/release/motions-cli-${{ matrix.platform }}.tar.gz" -C dist/cli-pkg motions motions-workbench
+          chmod +x dist/cli-pkg/motions
+          tar -czf "dist/release/motions-cli-${{ matrix.platform }}.tar.gz" -C dist/cli-pkg motions
 
       - name: Package standalone CLI archive (Windows)
         if: runner.os == 'Windows'
@@ -113,7 +112,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/cli-pkg, dist/release | Out-Null
           Copy-Item target/release/motions.exe dist/cli-pkg/motions.exe -Force
-          Copy-Item target/release/motions-workbench.exe dist/cli-pkg/motions-workbench.exe -Force
           Get-ChildItem -Path target/release -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
             Copy-Item $_.FullName (Join-Path dist/cli-pkg $_.Name) -Force
           }
@@ -215,17 +213,25 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > release-notes.md <<'EOF'
-          ## motions __TAG__
+          ## motions-lab __TAG__
 
-          Early cross-platform prototype release built by GitHub Actions across **Linux**, **macOS (Apple Silicon / arm64)**, and **Windows**.
+          Early cross-platform prototype release of **motions-lab** — our internal training, labeling, benchmarking, and evaluation workstation — built by GitHub Actions across **Linux**, **macOS (Apple Silicon / arm64)**, and **Windows**.
+
+          > **Brand note (`ADR-021`):** `motions-lab` is the internal training app. The plain **`motions`** name is reserved for the future consumer/B2B product app.
 
           ### Downloads
-          - **Linux (`x86_64`):** `.deb` package, `.AppImage`, and standalone CLI archive (`motions-cli-linux-x86_64.tar.gz`)
-          - **macOS (`arm64` / Apple Silicon):** `.dmg` disk image and standalone CLI archive (`motions-cli-macos-arm64.tar.gz`)
-          - **Windows (`x86_64`):** `.msi` installer, NSIS `-setup.exe`, and standalone CLI archive (`motions-cli-windows-x86_64.zip`)
+          - **Linux (`x86_64`):** `motions-lab` `.deb` package, `.AppImage`, and single-binary CLI archive (`motions-cli-linux-x86_64.tar.gz`)
+          - **macOS (`arm64` / Apple Silicon):** `motions-lab` `.dmg` disk image and single-binary CLI archive (`motions-cli-macos-arm64.tar.gz`)
+          - **Windows (`x86_64`):** `motions-lab` `.msi` installer, NSIS `-setup.exe`, and single-binary CLI archive (`motions-cli-windows-x86_64.zip`)
           - **Checksums:** `SHA256SUMS.txt`
 
-          ### Standalone CLI Install
+          ### Standalone CLI (Single Self-Contained Executable)
+          The standalone CLI archive contains a single self-contained `motions` executable with 100% of the `motions-lab` desktop app's capabilities (embedded browser UI, starter rubrics, training scripts, MCP server, `server.json` discovery, and local ONNX server):
+          - Run `motions ui` to start/reuse the local engine and open `motions-lab` (Desktop App if installed, otherwise browser).
+          - Run `motions server status|start|stop|restart` to manage the shared local engine.
+          - Run `motions mcp install` to connect detected AI agents.
+          - Run `motions status` to drive the pipeline from the terminal.
+
           ```bash
           # Linux / macOS (Apple Silicon)
           MOTIONS_REPO=reedsha/motions bash scripts/install.sh --version __TAG__
@@ -250,11 +256,11 @@ jobs:
 
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
-            gh release edit "$TAG" --notes-file release-notes.md --title "motions ${TAG}" $PRERELEASE_FLAG --repo "${{ github.repository }}"
+            gh release edit "$TAG" --notes-file release-notes.md --title "motions-lab ${TAG}" $PRERELEASE_FLAG --repo "${{ github.repository }}"
           else
             gh release create "$TAG" release-assets/* \
               --repo "${{ github.repository }}" \
-              --title "motions ${TAG}" \
+              --title "motions-lab ${TAG}" \
               --notes-file release-notes.md \
               $PRERELEASE_FLAG
           fi

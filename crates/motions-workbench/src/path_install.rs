@@ -513,6 +513,22 @@ fn install_binary_into_managed_dir(
                 {
                     let origin_path = bin_dir.join(ORIGIN_FILE_NAME);
                     let _ = fs::write(&origin_path, parent.display().to_string());
+                    // Copy non-zero companion runtime DLLs (e.g. ONNX Runtime) so the
+                    // installed Windows CLI remains self-contained.
+                    if let Ok(entries) = fs::read_dir(parent) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_file()
+                                && p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                                && entry.metadata().is_ok_and(|m| m.len() > 0)
+                                && let Some(name) = p.file_name()
+                            {
+                                let _ = fs::copy(&p, bin_dir.join(name));
+                            }
+                        }
+                    }
                 }
             }
             Ok((true, "copy".to_string()))
@@ -1168,6 +1184,8 @@ mod tests {
         fs::create_dir_all(&local_appdata).unwrap();
         fs::create_dir_all(&src_dir).unwrap();
         let src_cli = make_fake_cli(&src_dir, "motions.exe");
+        fs::write(src_dir.join("onnxruntime.dll"), b"real-dll").unwrap();
+        fs::write(src_dir.join("DirectML.dll"), b"").unwrap();
 
         let env = PathEnv {
             platform: PlatformEnv {
@@ -1212,6 +1230,8 @@ mod tests {
         assert!(real.changed);
         assert_eq!(real.method, "copy");
         assert!(managed_bin_path(&env).is_file());
+        assert!(managed_bin_dir(&env).join("onnxruntime.dll").is_file());
+        assert!(!managed_bin_dir(&env).join("DirectML.dll").exists());
         let origin = fs::read_to_string(managed_bin_dir(&env).join(ORIGIN_FILE_NAME)).unwrap();
         assert_eq!(origin, fs::canonicalize(&src_dir).unwrap().display().to_string());
         assert_eq!(real.updated_profiles, vec!["HKCU\\Environment\\Path".to_string()]);

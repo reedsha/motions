@@ -3,10 +3,108 @@
 use std::io::Read as _;
 use std::time::Duration;
 
+use anyhow::bail;
 use serde_json::{Map, Value, json};
 
 use crate::autostart::{AutostartConfig, ensure_workbench_running};
-use crate::ExitClass;
+
+/// Exit-code categories for the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitClass {
+    /// Command succeeded (HTTP 2xx or job succeeded).
+    Success,
+    /// Non-2xx API response, failed/timed-out job, or local input application error.
+    ApiError,
+    /// Invalid command-line usage (clap default exit code 2).
+    Usage,
+    /// Workbench server could not be reached over HTTP.
+    Unreachable,
+}
+
+/// Maps an [`ExitClass`] to the process exit code.
+pub fn exit_code(class: ExitClass) -> i32 {
+    match class {
+        ExitClass::Success => 0,
+        ExitClass::ApiError => 1,
+        ExitClass::Usage => 2,
+        ExitClass::Unreachable => 3,
+    }
+}
+
+/// Sets an existing dotted key (for example `bridge.window.duration_ms`) in a JSON object.
+pub fn set_dotted_key(target: &mut Value, dotted: &str, value: Value) -> anyhow::Result<()> {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if dotted.trim().is_empty() || parts.iter().any(|p| p.trim().is_empty()) {
+        bail!("invalid dotted setting key '{dotted}'");
+    }
+    set_dotted_inner(target, &parts, dotted, value)
+}
+
+fn set_dotted_inner(
+    cur: &mut Value,
+    parts: &[&str],
+    full_key: &str,
+    value: Value,
+) -> anyhow::Result<()> {
+    if parts.len() == 1 {
+        let Some(obj) = cur.as_object_mut() else {
+            bail!("unknown setting key '{full_key}': parent is not an object");
+        };
+        let leaf = parts[0];
+        let Some(existing) = obj.get(leaf) else {
+            bail!("unknown setting key '{full_key}'");
+        };
+        let actual_type = match &value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        match existing {
+            Value::Object(_) => {
+                bail!("setting key '{full_key}' refers to an object; set one of its leaf keys instead")
+            }
+            Value::Array(_) => {
+                if !value.is_array() {
+                    bail!("invalid type for setting '{full_key}': expected array, got {actual_type}");
+                }
+            }
+            Value::Bool(_) => {
+                if !value.is_boolean() {
+                    bail!("invalid type for setting '{full_key}': expected boolean, got {actual_type}");
+                }
+            }
+            Value::String(_) => {
+                if !value.is_string() {
+                    bail!("invalid type for setting '{full_key}': expected string, got {actual_type}");
+                }
+            }
+            Value::Number(n) if n.is_i64() || n.is_u64() => {
+                if !(value.is_i64() || value.is_u64()) {
+                    bail!("invalid type for setting '{full_key}': expected integer, got {actual_type}");
+                }
+            }
+            Value::Number(_) => {
+                if !value.is_number() {
+                    bail!("invalid type for setting '{full_key}': expected number, got {actual_type}");
+                }
+            }
+            Value::Null => {}
+        }
+        obj.insert(leaf.to_string(), value);
+        return Ok(());
+    }
+    let Some(next) = cur.get_mut(parts[0]) else {
+        bail!(
+            "unknown setting key '{full_key}': segment '{}' does not exist",
+            parts[0]
+        );
+    };
+    set_dotted_inner(next, &parts[1..], full_key, value)
+}
 
 /// HTTP methods used by the workbench API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +139,7 @@ impl ClientError {
             Self::Unreachable { message } => json!({
                 "error": message,
                 "status": Value::Null,
-                "hint": "Start the motions Workbench desktop app or run `motions-workbench --port 8765`, set --server / MOTIONS_SERVER, or run `motions mcp` (which auto-starts a local workbench server automatically).",
+                "hint": "Run `motions ui` (opens the full browser UI), `motions serve --port 8765`, or set --server / MOTIONS_SERVER.",
             }),
             Self::Local { message } => json!({
                 "error": message,
@@ -243,14 +341,33 @@ impl Client {
         out: &std::path::Path,
     ) -> Result<Value, ClientError> {
         let url = format!("{}{}", self.server, path);
-        let resp = self
-            .agent
-            .get(&url)
-            .header("X-Motions-Actor", self.actor.as_str())
-            .call()
-            .map_err(|err| ClientError::Unreachable {
-                message: format!("cannot reach workbench server at {}: {err}", self.server),
-            })?;
+        let send_once = || {
+            self.agent
+                .get(&url)
+                .header("X-Motions-Actor", self.actor.as_str())
+                .call()
+        };
+        let resp = match send_once() {
+            Ok(r) => r,
+            Err(err) => match self.try_autostart() {
+                Ok(true) => send_once().map_err(|retry_err| ClientError::Unreachable {
+                    message: format!("cannot reach workbench server at {}: {retry_err}", self.server),
+                })?,
+                Ok(false) => {
+                    return Err(ClientError::Unreachable {
+                        message: format!("cannot reach workbench server at {}: {err}", self.server),
+                    });
+                }
+                Err(start_err) => {
+                    return Err(ClientError::Unreachable {
+                        message: format!(
+                            "cannot reach workbench server at {}: {err}; auto-start failed: {start_err}",
+                            self.server
+                        ),
+                    });
+                }
+            },
+        };
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let text = resp

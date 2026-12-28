@@ -936,6 +936,7 @@ pub struct AppState {
     pub bundle_info: Arc<Mutex<Option<LoadedBundleInfo>>>,
     pub listen_addr: Arc<Mutex<Option<SocketAddr>>>,
     pub mcp_sessions: Arc<Mutex<BTreeSet<String>>>,
+    pub shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -975,6 +976,7 @@ impl AppState {
             bundle_info: Arc::new(Mutex::new(None)),
             listen_addr: Arc::new(Mutex::new(None)),
             mcp_sessions: Arc::new(Mutex::new(BTreeSet::new())),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         // Best-effort preload if a verified bundle already exists.

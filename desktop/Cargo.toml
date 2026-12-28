@@ -2,10 +2,10 @@
 
 [package]
 name = "motions-desktop"
-version = "0.0.1-prototype"
+version = "0.0.2-prototype"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Tauri v2 desktop wrapper that auto-starts motions-workbench and bundles motions MCP."
+description = "Tauri v2 desktop launcher for motions-lab (internal training & evaluation workstation)."
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

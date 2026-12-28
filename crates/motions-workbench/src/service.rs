@@ -92,7 +92,7 @@ pub fn service_file_path(env: &PlatformEnv) -> PathBuf {
                 .unwrap_or_else(|| env.home_dir.join(".config"));
             xdg.join("systemd")
                 .join("user")
-                .join("motions-workbench.service")
+                .join("motions-lab.service")
         }
         TargetOs::MacOs => env
             .home_dir
@@ -110,7 +110,7 @@ pub fn service_file_path(env: &PlatformEnv) -> PathBuf {
                 .join("Start Menu")
                 .join("Programs")
                 .join("Startup")
-                .join("motions-workbench.vbs")
+                .join("motions-lab.vbs")
         }
     }
 }
@@ -134,7 +134,7 @@ fn vbs_string_literal_arg(s: &str) -> String {
     format!("\"\"\"{inner}\"\"\"")
 }
 
-/// Renders the OS-native service definition file for `motions-workbench`.
+/// Renders the OS-native service definition file for `motions serve` (or legacy `motions-workbench`).
 pub fn render_service_file(
     os: TargetOs,
     workbench_bin: &Path,
@@ -147,16 +147,19 @@ pub fn render_service_file(
     let ui_str = paths.ui_dir.display().to_string();
     let bundle_str = paths.bundle_dir.display().to_string();
     let log_str = paths.data_dir.join("workbench.log").display().to_string();
+    let is_cli = crate::autostart::is_motions_cli_executable(workbench_bin);
+    let serve_prefix = if is_cli { "serve " } else { "" };
+    let no_auto_path_flag = if is_cli { " --no-auto-path" } else { "" };
 
     match os {
         TargetOs::Linux => format!(
             "[Unit]\n\
-             Description=motions Local Workbench & MCP Server\n\
+             Description=motions-lab Local Engine & MCP Server\n\
              After=default.target\n\
              \n\
              [Service]\n\
              Type=simple\n\
-             ExecStart={} --host 127.0.0.1 --port {port} --repo-root {} --data-dir {} --ui-dir {} --bundle-dir {}\n\
+             ExecStart={} {serve_prefix}--host 127.0.0.1 --port {port} --repo-root {} --data-dir {} --ui-dir {} --bundle-dir {}{no_auto_path_flag}\n\
              Restart=on-failure\n\
              RestartSec=3\n\
              \n\
@@ -168,51 +171,65 @@ pub fn render_service_file(
             systemd_quote(&ui_str),
             systemd_quote(&bundle_str),
         ),
-        TargetOs::MacOs => format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\">\n\
-             <dict>\n\
-               <key>Label</key>\n\
-               <string>{APP_IDENTIFIER}</string>\n\
-               <key>ProgramArguments</key>\n\
-               <array>\n\
-                 <string>{}</string>\n\
-                 <string>--host</string>\n\
-                 <string>127.0.0.1</string>\n\
-                 <string>--port</string>\n\
-                 <string>{port}</string>\n\
-                 <string>--repo-root</string>\n\
-                 <string>{}</string>\n\
-                 <string>--data-dir</string>\n\
-                 <string>{}</string>\n\
-                 <string>--ui-dir</string>\n\
-                 <string>{}</string>\n\
-                 <string>--bundle-dir</string>\n\
-                 <string>{}</string>\n\
-               </array>\n\
-               <key>RunAtLoad</key>\n\
-               <true/>\n\
-               <key>KeepAlive</key>\n\
-               <true/>\n\
-               <key>StandardOutPath</key>\n\
-               <string>{}</string>\n\
-               <key>StandardErrorPath</key>\n\
-               <string>{}</string>\n\
-             </dict>\n\
-             </plist>\n",
-            xml_escape(&bin_str),
-            xml_escape(&repo_str),
-            xml_escape(&data_str),
-            xml_escape(&ui_str),
-            xml_escape(&bundle_str),
-            xml_escape(&log_str),
-            xml_escape(&log_str),
-        ),
+        TargetOs::MacOs => {
+            let serve_xml = if is_cli {
+                "                 <string>serve</string>\n"
+            } else {
+                ""
+            };
+            let no_auto_path_xml = if is_cli {
+                "                 <string>--no-auto-path</string>\n"
+            } else {
+                ""
+            };
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\">\n\
+                 <dict>\n\
+                   <key>Label</key>\n\
+                   <string>{APP_IDENTIFIER}</string>\n\
+                   <key>ProgramArguments</key>\n\
+                   <array>\n\
+                     <string>{}</string>\n\
+                 {serve_xml}\
+                     <string>--host</string>\n\
+                     <string>127.0.0.1</string>\n\
+                     <string>--port</string>\n\
+                     <string>{port}</string>\n\
+                     <string>--repo-root</string>\n\
+                     <string>{}</string>\n\
+                     <string>--data-dir</string>\n\
+                     <string>{}</string>\n\
+                     <string>--ui-dir</string>\n\
+                     <string>{}</string>\n\
+                     <string>--bundle-dir</string>\n\
+                     <string>{}</string>\n\
+                 {no_auto_path_xml}\
+                   </array>\n\
+                   <key>RunAtLoad</key>\n\
+                   <true/>\n\
+                   <key>KeepAlive</key>\n\
+                   <true/>\n\
+                   <key>StandardOutPath</key>\n\
+                   <string>{}</string>\n\
+                   <key>StandardErrorPath</key>\n\
+                   <string>{}</string>\n\
+                 </dict>\n\
+                 </plist>\n",
+                xml_escape(&bin_str),
+                xml_escape(&repo_str),
+                xml_escape(&data_str),
+                xml_escape(&ui_str),
+                xml_escape(&bundle_str),
+                xml_escape(&log_str),
+                xml_escape(&log_str),
+            )
+        }
         TargetOs::Windows => format!(
-            "' Auto-starts motions-workbench hidden at Windows login (zero console window)\r\n\
+            "' Auto-starts motions local server hidden at Windows login (zero console window)\r\n\
              Set shell = CreateObject(\"WScript.Shell\")\r\n\
-             cmd = {} & \" --host 127.0.0.1 --port {port} --repo-root \" & {} & \" --data-dir \" & {} & \" --ui-dir \" & {} & \" --bundle-dir \" & {}\r\n\
+             cmd = {} & \" {serve_prefix}--host 127.0.0.1 --port {port} --repo-root \" & {} & \" --data-dir \" & {} & \" --ui-dir \" & {} & \" --bundle-dir \" & {} & \"{no_auto_path_flag}\"\r\n\
              shell.Run cmd, 0, False\r\n",
             vbs_string_literal_arg(&bin_str),
             vbs_string_literal_arg(&repo_str),
@@ -263,7 +280,7 @@ pub fn service_status(env: &PlatformEnv, opts: &ServiceOptions) -> ServiceStatus
 pub fn install_service(env: &PlatformEnv, opts: &ServiceOptions) -> Result<ServiceActionResult> {
     let bin = find_workbench_binary(opts.workbench_bin.as_deref()).ok_or_else(|| {
         anyhow::anyhow!(
-            "could not find motions-workbench next to motions or on PATH (pass --workbench-bin)"
+            "could not find `motions` (or legacy `motions-workbench`) on PATH (pass --workbench-bin)"
         )
     })?;
     let cfg = AutostartConfig {
@@ -375,7 +392,7 @@ fn activate_os_service(os: TargetOs, service_file: &Path) -> Option<String> {
             match reload {
                 Ok(out) if out.status.success() => {
                     let enable = Command::new("systemctl")
-                        .args(["--user", "enable", "--now", "motions-workbench.service"])
+                        .args(["--user", "enable", "--now", "motions-lab.service"])
                         .output();
                     match enable {
                         Ok(o) if o.status.success() => {
@@ -429,7 +446,7 @@ fn deactivate_os_service(os: TargetOs, service_file: &Path) -> Option<String> {
     match os {
         TargetOs::Linux => {
             let _ = Command::new("systemctl")
-                .args(["--user", "disable", "--now", "motions-workbench.service"])
+                .args(["--user", "disable", "--now", "motions-lab.service"])
                 .output();
             let _ = Command::new("systemctl")
                 .args(["--user", "daemon-reload"])
@@ -511,6 +528,24 @@ mod tests {
             let un = uninstall_service(&env, &opts).expect("uninstall service");
             assert!(!un.installed);
             assert!(!file.exists());
+
+            // Unified `motions` CLI renders `serve` + `--no-auto-path` across all 3 OSes.
+            let cli_bin = base.join(if os == TargetOs::Windows { "motions.exe" } else { "motions" });
+            fs::write(&cli_bin, "").unwrap();
+            let cli_rendered = render_service_file(
+                os,
+                &cli_bin,
+                &LaunchPaths {
+                    repo_root: repo.clone(),
+                    ui_dir: repo.join("ui"),
+                    data_dir: base.join("data"),
+                    bundle_dir: base.join("data").join("bundle"),
+                },
+                9000,
+            );
+            assert!(cli_rendered.contains("serve"), "expected serve in {os:?}:\n{cli_rendered}");
+            assert!(cli_rendered.contains("--no-auto-path"), "expected --no-auto-path in {os:?}:\n{cli_rendered}");
+            assert!(!body.contains("--no-auto-path"), "legacy motions-workbench should not include --no-auto-path");
 
             let _ = fs::remove_dir_all(base);
         }

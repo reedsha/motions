@@ -1,4 +1,4 @@
-# Installs `motions.exe` (and `motions-workbench.exe` when present) into
+# Installs the self-contained `motions.exe` CLI (and any runtime DLLs) into
 # %LOCALAPPDATA%\motions\bin and adds it to the User PATH automatically.
 #
 # Usage:
@@ -18,9 +18,11 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 if ($FromSource) {
   $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
   $RepoRoot = Split-Path -Parent $ScriptDir
-  cargo build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --release -p motions-cli -p motions-workbench
+  cargo build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --release -p motions-cli
   Copy-Item (Join-Path $RepoRoot "target\release\motions.exe") (Join-Path $InstallDir "motions.exe") -Force
-  Copy-Item (Join-Path $RepoRoot "target\release\motions-workbench.exe") (Join-Path $InstallDir "motions-workbench.exe") -Force
+  Get-ChildItem -Path (Join-Path $RepoRoot "target\release") -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $InstallDir $_.Name) -Force
+  }
 } else {
   $Repo = $env:MOTIONS_REPO
   if ([string]::IsNullOrWhiteSpace($Repo) -and (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -52,6 +54,9 @@ if ($FromSource) {
       throw "Release archive did not contain motions.exe."
     }
     Copy-Item $MotionsExe (Join-Path $InstallDir "motions.exe") -Force
+    Get-ChildItem -Path $TempDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
+      Copy-Item $_.FullName (Join-Path $InstallDir $_.Name) -Force
+    }
     $WorkbenchExe = Join-Path $TempDir "motions-workbench.exe"
     if (Test-Path $WorkbenchExe) {
       Copy-Item $WorkbenchExe (Join-Path $InstallDir "motions-workbench.exe") -Force
@@ -62,3 +67,9 @@ if ($FromSource) {
 }
 
 & (Join-Path $InstallDir "motions.exe") path install --force
+Write-Host ""
+Write-Host "Installed self-contained motions CLI (motions-lab). Next steps:"
+Write-Host "  motions ui            # Start/reuse local engine & open motions-lab"
+Write-Host "  motions server status # Check shared local engine status"
+Write-Host "  motions mcp install   # Connect detected AI agents (MCP)"
+Write-Host "  motions status        # Check pipeline status from the terminal"

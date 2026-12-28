@@ -4,49 +4,21 @@
 //! stable code: 0 success, 1 API error or failed/timed-out job, 2 usage error,
 //! 3 server unreachable.
 
-pub mod autostart;
-pub mod client;
-pub mod mcp;
-pub mod mcp_install;
-pub mod path_install;
-pub mod service;
-
-pub use client::Client as MotionsClient;
+pub use motions_workbench::{
+    ExitClass, MotionsClient, autostart, client, exit_code, mcp, mcp_install, path_install,
+    service, set_dotted_key,
+};
 
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::bail;
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::client::{Client, ClientError, encode_path_segment};
-
-/// Exit-code categories for the CLI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitClass {
-    /// Command succeeded (HTTP 2xx or job succeeded).
-    Success,
-    /// Non-2xx API response, failed/timed-out job, or local input application error.
-    ApiError,
-    /// Invalid command-line usage (clap default exit code 2).
-    Usage,
-    /// Workbench server could not be reached over HTTP.
-    Unreachable,
-}
-
-/// Maps a [`ExitClass`] to the process exit code.
-pub fn exit_code(class: ExitClass) -> i32 {
-    match class {
-        ExitClass::Success => 0,
-        ExitClass::ApiError => 1,
-        ExitClass::Usage => 2,
-        ExitClass::Unreachable => 3,
-    }
-}
 
 #[derive(Debug, Parser)]
 #[command(name = "motions", version, about = "CLI client for the local motions workbench server")]
@@ -57,6 +29,9 @@ pub struct Cli {
     /// Actor name recorded in the server audit log (defaults to MOTIONS_ACTOR or agent:unknown).
     #[arg(long, global = true)]
     pub actor: Option<String>,
+    /// Disable automatic startup of the local motions server (also MOTIONS_NO_AUTOSTART=1).
+    #[arg(long, global = true)]
+    pub no_autostart: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -166,16 +141,58 @@ pub enum Command {
         /// Optional MCP management subcommand (`status`, `install`, `uninstall`). Omit to run stdio MCP server.
         #[command(subcommand)]
         action: Option<McpCommand>,
-        /// Disable automatic startup of `motions-workbench` (also MOTIONS_NO_AUTOSTART=1).
-        #[arg(long)]
-        no_autostart: bool,
-        /// Explicit path to `motions-workbench` binary (also MOTIONS_WORKBENCH_BIN).
+        /// Explicit path to `motions` (or legacy `motions-workbench`) binary (also MOTIONS_WORKBENCH_BIN).
         #[arg(long)]
         workbench_bin: Option<PathBuf>,
         /// Explicit repo/resource directory containing `ui/` and `rubrics/` (also MOTIONS_REPO_ROOT).
         #[arg(long)]
         repo_root: Option<PathBuf>,
-        /// Explicit persistent data directory for auto-started workbench (also MOTIONS_DATA_DIR).
+        /// Explicit persistent data directory for auto-started server (also MOTIONS_DATA_DIR).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Run the local HTTP/WebSocket/MCP server (and embedded offline browser UI) directly in-process.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        ui_dir: Option<PathBuf>,
+        #[arg(long)]
+        bundle_dir: Option<PathBuf>,
+        /// Disable automatic per-user `PATH` registration on server startup.
+        #[arg(long, default_value_t = false)]
+        no_auto_path: bool,
+    },
+    /// Manage the shared local `motions` engine (`status`, `start`, `stop`, `restart`).
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
+    },
+    /// Start the local server (if needed) and open the Desktop App (if installed) or default browser.
+    #[command(alias = "open")]
+    Ui {
+        /// Optional view to open (`testing`, `training`, or `settings`). Forces browser when set.
+        #[arg(long, value_parser = ["testing", "training", "settings"])]
+        view: Option<String>,
+        /// Always open in the default web browser even if the Desktop App is installed.
+        #[arg(long, default_value_t = false)]
+        browser: bool,
+        /// Only ensure the server is running and print its URL without opening a window/browser.
+        #[arg(long, default_value_t = false)]
+        no_browser: bool,
+        /// Explicit path to `motions` (or legacy `motions-workbench`) binary (also MOTIONS_WORKBENCH_BIN).
+        #[arg(long)]
+        workbench_bin: Option<PathBuf>,
+        /// Explicit repo/resource directory containing `ui/` and `rubrics/` (also MOTIONS_REPO_ROOT).
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        /// Explicit persistent data directory for auto-started server (also MOTIONS_DATA_DIR).
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -188,6 +205,51 @@ pub enum Command {
     Path {
         #[command(subcommand)]
         command: PathCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCommand {
+    /// Inspect the running local `motions` engine without auto-starting it.
+    Status {
+        /// Explicit persistent data directory to check for `server.json`.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Start the shared local `motions` engine in the background (or reuse if already running).
+    Start {
+        /// Preferred loopback port (defaults to 8765, falling back to a free port if busy).
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        workbench_bin: Option<PathBuf>,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Gracefully stop the running local `motions` engine.
+    Stop {
+        /// Stop even if background jobs are currently running.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Restart the shared local `motions` engine (useful after updating `motions`).
+    Restart {
+        /// Stop the running engine even if background jobs are active.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Preferred loopback port for the new server (defaults to 8765).
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        workbench_bin: Option<PathBuf>,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -583,82 +645,6 @@ struct ImportVideoPayload<'a> {
     is_reference: bool,
 }
 
-/// Sets an existing dotted key (for example `bridge.window.duration_ms`) in a JSON object.
-pub fn set_dotted_key(target: &mut Value, dotted: &str, value: Value) -> anyhow::Result<()> {
-    let parts: Vec<&str> = dotted.split('.').collect();
-    if dotted.trim().is_empty() || parts.iter().any(|p| p.trim().is_empty()) {
-        bail!("invalid dotted setting key '{dotted}'");
-    }
-    set_dotted_inner(target, &parts, dotted, value)
-}
-
-fn set_dotted_inner(
-    cur: &mut Value,
-    parts: &[&str],
-    full_key: &str,
-    value: Value,
-) -> anyhow::Result<()> {
-    if parts.len() == 1 {
-        let Some(obj) = cur.as_object_mut() else {
-            bail!("unknown setting key '{full_key}': parent is not an object");
-        };
-        let leaf = parts[0];
-        let Some(existing) = obj.get(leaf) else {
-            bail!("unknown setting key '{full_key}'");
-        };
-        let actual_type = match &value {
-            Value::Null => "null",
-            Value::Bool(_) => "boolean",
-            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
-            Value::Number(_) => "number",
-            Value::String(_) => "string",
-            Value::Array(_) => "array",
-            Value::Object(_) => "object",
-        };
-        match existing {
-            Value::Object(_) => {
-                bail!("setting key '{full_key}' refers to an object; set one of its leaf keys instead")
-            }
-            Value::Array(_) => {
-                if !value.is_array() {
-                    bail!("invalid type for setting '{full_key}': expected array, got {actual_type}");
-                }
-            }
-            Value::Bool(_) => {
-                if !value.is_boolean() {
-                    bail!("invalid type for setting '{full_key}': expected boolean, got {actual_type}");
-                }
-            }
-            Value::String(_) => {
-                if !value.is_string() {
-                    bail!("invalid type for setting '{full_key}': expected string, got {actual_type}");
-                }
-            }
-            Value::Number(n) if n.is_i64() || n.is_u64() => {
-                if !(value.is_i64() || value.is_u64()) {
-                    bail!("invalid type for setting '{full_key}': expected integer, got {actual_type}");
-                }
-            }
-            Value::Number(_) => {
-                if !value.is_number() {
-                    bail!("invalid type for setting '{full_key}': expected number, got {actual_type}");
-                }
-            }
-            Value::Null => {}
-        }
-        obj.insert(leaf.to_string(), value);
-        return Ok(());
-    }
-    let Some(next) = cur.get_mut(parts[0]) else {
-        bail!(
-            "unknown setting key '{full_key}': segment '{}' does not exist",
-            parts[0]
-        );
-    };
-    set_dotted_inner(next, &parts[1..], full_key, value)
-}
-
-/// Runs the CLI from the process environment and returns the process exit code.
 /// Runs the CLI against `std::env::args_os()` and returns the process exit code.
 pub fn run() -> i32 {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -666,7 +652,7 @@ pub fn run() -> i32 {
         let s = arg.to_string_lossy();
         matches!(
             s.as_ref(),
-            "path" | "help" | "--help" | "-h" | "--version" | "-V"
+            "path" | "help" | "--help" | "-h" | "--version" | "-V" | "--no-auto-path"
         )
     });
     if !skip_auto_path {
@@ -685,6 +671,9 @@ where
         Ok(cli) => {
             if matches!(cli.command, Command::Mcp { action: None, .. }) {
                 return run_mcp_command(cli);
+            }
+            if matches!(cli.command, Command::Serve { .. }) {
+                return run_serve_command(cli);
             }
             let (class, out) = execute(cli);
             print_json(&out);
@@ -720,47 +709,200 @@ fn from_client(res: Result<Value, ClientError>) -> (ExitClass, Value) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedServer {
+    url: String,
+    source: &'static str,
+    explicit: bool,
+    discovered: Option<autostart::ServerRecord>,
+}
+
+fn resolve_server_target(
+    server_opt: Option<&str>,
+    data_dir_opt: Option<&std::path::Path>,
+) -> ResolvedServer {
+    if let Some(s) = server_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ResolvedServer {
+            url: s.to_string(),
+            source: "explicit",
+            explicit: true,
+            discovered: None,
+        };
+    }
+    if let Ok(env_s) = std::env::var("MOTIONS_SERVER") {
+        let trimmed = env_s.trim();
+        if !trimmed.is_empty() {
+            return ResolvedServer {
+                url: trimmed.to_string(),
+                source: "env",
+                explicit: true,
+                discovered: None,
+            };
+        }
+    }
+    if let Some((rec, _)) = autostart::discover_running_server(data_dir_opt) {
+        return ResolvedServer {
+            url: rec.url.clone(),
+            source: "server.json",
+            explicit: false,
+            discovered: Some(rec),
+        };
+    }
+    ResolvedServer {
+        url: "http://127.0.0.1:8765".to_string(),
+        source: "default",
+        explicit: false,
+        discovered: None,
+    }
+}
+
+fn warn_if_version_mismatch(resolved: &ResolvedServer) {
+    let cli_version = env!("CARGO_PKG_VERSION");
+    if let Some(rec) = &resolved.discovered
+        && rec.version != cli_version
+    {
+        eprintln!(
+            "motions: notice: running server is v{} while CLI is v{} (run `motions server restart` to sync)",
+            rec.version, cli_version
+        );
+    }
+}
+
+fn resolve_actor(actor_opt: Option<String>, default_actor: &str) -> String {
+    actor_opt
+        .or_else(|| std::env::var("MOTIONS_ACTOR").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_actor.to_string())
+}
+
 fn resolve_server_actor(
     server_opt: Option<String>,
     actor_opt: Option<String>,
     default_actor: &str,
 ) -> (String, String) {
-    let server = server_opt
-        .or_else(|| std::env::var("MOTIONS_SERVER").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8765".to_string());
-    let actor = actor_opt
-        .or_else(|| std::env::var("MOTIONS_ACTOR").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_actor.to_string());
-    (server, actor)
+    let resolved = resolve_server_target(server_opt.as_deref(), None);
+    warn_if_version_mismatch(&resolved);
+    let actor = resolve_actor(actor_opt, default_actor);
+    (resolved.url, actor)
 }
 
-fn run_mcp_command(cli: Cli) -> i32 {
-    let (no_autostart, workbench_bin, repo_root, data_dir) = match cli.command {
-        Command::Mcp {
-            action: None,
-            no_autostart,
-            workbench_bin,
-            repo_root,
-            data_dir,
-        } => (no_autostart, workbench_bin, repo_root, data_dir),
-        _ => unreachable!("run_mcp_command only called for Command::Mcp with no subcommand"),
-    };
-    let (server, actor) = resolve_server_actor(cli.server, cli.actor, "agent:mcp");
+fn build_autostart_config(
+    no_autostart: bool,
+    workbench_bin: Option<PathBuf>,
+    repo_root: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> autostart::AutostartConfig {
     let env_no_autostart = std::env::var("MOTIONS_NO_AUTOSTART")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let autostart_cfg = autostart::AutostartConfig {
+    autostart::AutostartConfig {
         enabled: !no_autostart && !env_no_autostart,
         workbench_bin: workbench_bin
             .or_else(|| std::env::var_os("MOTIONS_WORKBENCH_BIN").map(PathBuf::from)),
         repo_root: repo_root.or_else(|| std::env::var_os("MOTIONS_REPO_ROOT").map(PathBuf::from)),
         data_dir: data_dir.or_else(|| std::env::var_os("MOTIONS_DATA_DIR").map(PathBuf::from)),
         ..autostart::AutostartConfig::default()
+    }
+}
+
+fn run_serve_command(cli: Cli) -> i32 {
+    let opts = match cli.command {
+        Command::Serve {
+            host,
+            port,
+            repo_root,
+            data_dir,
+            ui_dir,
+            bundle_dir,
+            no_auto_path,
+        } => motions_workbench::ServeOptions {
+            host,
+            port,
+            repo_root,
+            data_dir,
+            ui_dir,
+            bundle_dir,
+            no_auto_path,
+        },
+        _ => unreachable!("run_serve_command only called for Command::Serve"),
     };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("motions serve error: failed to start runtime: {err}");
+            return exit_code(ExitClass::ApiError);
+        }
+    };
+    match rt.block_on(motions_workbench::run_server(opts)) {
+        Ok(()) => exit_code(ExitClass::Success),
+        Err(err) => {
+            eprintln!("motions serve error: {err:#}");
+            exit_code(ExitClass::ApiError)
+        }
+    }
+}
+
+fn open_url_in_browser(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return false;
+        }
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+fn run_mcp_command(cli: Cli) -> i32 {
+    let no_autostart = cli.no_autostart;
+    let (workbench_bin, repo_root, data_dir) = match cli.command {
+        Command::Mcp {
+            action: None,
+            workbench_bin,
+            repo_root,
+            data_dir,
+        } => (workbench_bin, repo_root, data_dir),
+        _ => unreachable!("run_mcp_command only called for Command::Mcp with no subcommand"),
+    };
+    let (server, actor) = resolve_server_actor(cli.server, cli.actor, "agent:mcp");
+    let autostart_cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
     let client = Client::with_autostart(&server, &actor, autostart_cfg);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -773,14 +915,242 @@ fn run_mcp_command(cli: Cli) -> i32 {
     }
 }
 
+fn stop_running_server(url: &str, actor: &str, force: bool) -> (ExitClass, Value) {
+    let client = Client::new(url, actor);
+    match client.post("/api/shutdown", &json!({ "force": force })) {
+        Ok(resp) => {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if !autostart::is_workbench_healthy(url) {
+                    return ok(json!({
+                        "ok": true,
+                        "stopped": true,
+                        "url": url,
+                        "response": resp,
+                    }));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (
+                ExitClass::ApiError,
+                json!({
+                    "ok": false,
+                    "error": format!("server at {url} did not exit within 5 seconds"),
+                    "url": url,
+                    "status": Value::Null,
+                }),
+            )
+        }
+        Err(err) => (err.exit_class(), err.to_json()),
+    }
+}
+
+fn execute_server_command(
+    server_opt: Option<&str>,
+    actor: &str,
+    no_autostart: bool,
+    command: ServerCommand,
+) -> (ExitClass, Value) {
+    let cli_version = env!("CARGO_PKG_VERSION");
+    match command {
+        ServerCommand::Status { data_dir } => {
+            let resolved = resolve_server_target(server_opt, data_dir.as_deref());
+            let health = autostart::fetch_health(&resolved.url);
+            if let Some(h) = health {
+                let server_version = h.get("version").and_then(Value::as_str);
+                let version_mismatch = server_version.is_some_and(|v| v != cli_version);
+                ok(json!({
+                    "running": true,
+                    "url": resolved.url,
+                    "source": resolved.source,
+                    "pid": h.get("pid").cloned().unwrap_or(Value::Null),
+                    "version": h.get("version").cloned().unwrap_or(Value::Null),
+                    "cli_version": cli_version,
+                    "version_mismatch": version_mismatch,
+                    "bin_path": h.get("bin_path").cloned().unwrap_or(Value::Null),
+                    "data_dir": h.pointer("/environment/data_dir").cloned().unwrap_or(Value::Null),
+                    "ui_source": h.pointer("/environment/ui_source").cloned().unwrap_or(Value::Null),
+                    "active_jobs": h.pointer("/counts/active_jobs").cloned().unwrap_or(json!(0)),
+                    "active_mcp_sessions": h.pointer("/counts/active_mcp_sessions").cloned().unwrap_or(json!(0)),
+                }))
+            } else {
+                ok(json!({
+                    "running": false,
+                    "url": resolved.url,
+                    "source": resolved.source,
+                    "cli_version": cli_version,
+                    "version_mismatch": false,
+                }))
+            }
+        }
+        ServerCommand::Start {
+            port,
+            workbench_bin,
+            repo_root,
+            data_dir,
+        } => {
+            let resolved = resolve_server_target(server_opt, data_dir.as_deref());
+            let cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
+            let started_res = if resolved.explicit {
+                autostart::ensure_workbench_running(&resolved.url, &cfg)
+                    .map(|started| (resolved.url.clone(), started))
+            } else {
+                autostart::ensure_default_server_running(port.unwrap_or(8765), &cfg)
+            };
+            let (url, started) = match started_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return (
+                        ExitClass::Unreachable,
+                        json!({ "ok": false, "error": err, "status": Value::Null }),
+                    );
+                }
+            };
+            let h = autostart::fetch_health(&url).unwrap_or(Value::Null);
+            ok(json!({
+                "ok": true,
+                "started": started,
+                "url": url,
+                "pid": h.get("pid").cloned().unwrap_or(Value::Null),
+                "version": h.get("version").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        ServerCommand::Stop { force, data_dir } => {
+            let resolved = resolve_server_target(server_opt, data_dir.as_deref());
+            if !autostart::is_workbench_healthy(&resolved.url) {
+                return ok(json!({
+                    "ok": true,
+                    "running": false,
+                    "stopped": false,
+                    "note": "No running motions server found.",
+                }));
+            }
+            stop_running_server(&resolved.url, actor, force)
+        }
+        ServerCommand::Restart {
+            force,
+            port,
+            workbench_bin,
+            repo_root,
+            data_dir,
+        } => {
+            let resolved = resolve_server_target(server_opt, data_dir.as_deref());
+            if autostart::is_workbench_healthy(&resolved.url) {
+                let (stop_class, stop_val) = stop_running_server(&resolved.url, actor, force);
+                if stop_class != ExitClass::Success {
+                    return (stop_class, stop_val);
+                }
+            }
+            let cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
+            let started_res = if resolved.explicit {
+                autostart::ensure_workbench_running(&resolved.url, &cfg)
+                    .map(|_| resolved.url.clone())
+            } else {
+                autostart::ensure_default_server_running(port.unwrap_or(8765), &cfg)
+                    .map(|(url, _)| url)
+            };
+            let url = match started_res {
+                Ok(u) => u,
+                Err(err) => {
+                    return (
+                        ExitClass::Unreachable,
+                        json!({ "ok": false, "error": err, "status": Value::Null }),
+                    );
+                }
+            };
+            let h = autostart::fetch_health(&url).unwrap_or(Value::Null);
+            ok(json!({
+                "ok": true,
+                "restarted": true,
+                "url": url,
+                "pid": h.get("pid").cloned().unwrap_or(Value::Null),
+                "version": h.get("version").cloned().unwrap_or(Value::Null),
+            }))
+        }
+    }
+}
+
 fn execute(cli: Cli) -> (ExitClass, Value) {
-    let (server, actor) = resolve_server_actor(cli.server, cli.actor, "agent:unknown");
-    let client = Client::new(&server, &actor);
+    let raw_server_opt = cli.server.clone();
+    let actor = resolve_actor(cli.actor, "agent:unknown");
+    let no_autostart = cli.no_autostart;
+
+    if let Command::Server { command } = cli.command {
+        return execute_server_command(raw_server_opt.as_deref(), &actor, no_autostart, command);
+    }
+
+    if let Command::Ui {
+        view,
+        browser,
+        no_browser,
+        workbench_bin,
+        repo_root,
+        data_dir,
+    } = cli.command
+    {
+        let resolved = resolve_server_target(raw_server_opt.as_deref(), data_dir.as_deref());
+        warn_if_version_mismatch(&resolved);
+        let cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
+        let started_res = if resolved.explicit {
+            autostart::ensure_workbench_running(&resolved.url, &cfg)
+                .map(|started| (resolved.url.clone(), started))
+        } else {
+            autostart::ensure_default_server_running(8765, &cfg)
+        };
+        let (server_url, started_server) = match started_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                return (
+                    ExitClass::Unreachable,
+                    json!({
+                        "ok": false,
+                        "error": format!("could not start local motions server: {err}"),
+                        "status": Value::Null,
+                    }),
+                );
+            }
+        };
+        let base = server_url.trim().trim_end_matches('/');
+        let url = match view.as_deref() {
+            Some(v) => format!("{base}/#{v}"),
+            None => base.to_string(),
+        };
+        let desktop_app = autostart::find_desktop_app();
+        let (opened_in, desktop_opened, browser_opened) = if no_browser {
+            ("none", false, false)
+        } else if !browser
+            && view.is_none()
+            && let Some(app_path) = desktop_app.as_deref()
+            && autostart::launch_desktop_app(app_path)
+        {
+            ("desktop", true, false)
+        } else {
+            let opened = open_url_in_browser(&url);
+            (if opened { "browser" } else { "none" }, false, opened)
+        };
+        return ok(json!({
+            "ok": true,
+            "url": url,
+            "started_server": started_server,
+            "opened_in": opened_in,
+            "browser_opened": browser_opened,
+            "desktop_opened": desktop_opened,
+            "desktop_app_path": desktop_app.map(|p| p.display().to_string()),
+        }));
+    }
+
+    let resolved = resolve_server_target(raw_server_opt.as_deref(), None);
+    warn_if_version_mismatch(&resolved);
+    let autostart_cfg = build_autostart_config(no_autostart, None, None, None);
+    let client = Client::with_autostart(&resolved.url, &actor, autostart_cfg);
 
     match cli.command {
         Command::Status => from_client(client.get("/api/pipeline/status")),
         Command::Health => from_client(client.get("/api/health")),
         Command::Index => from_client(client.get("/api/index")),
+        Command::Serve { .. } => unreachable!("Command::Serve handled before execute"),
+        Command::Server { .. } => unreachable!("Command::Server handled above"),
+        Command::Ui { .. } => unreachable!("Command::Ui handled above"),
         Command::Videos { command } => match command {
             VideosCommand::List => match client.get("/api/index") {
                 Ok(index) => ok(index.get("videos").cloned().unwrap_or(Value::Null)),
@@ -1226,7 +1596,7 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         Command::Mcp {
             action: Some(action),
             ..
-        } => execute_mcp_action(action, &server),
+        } => execute_mcp_action(action, &resolved.url),
         Command::Mcp { action: None, .. } => unreachable!("stdio mcp handled in run_from"),
         Command::Service { command } => execute_service_command(command),
         Command::Path { command } => execute_path_command(command),
@@ -1770,13 +2140,49 @@ mod tests {
 
     #[test]
     fn step5_and_step6_cli_arguments_parse() {
+        let mcp_default = Cli::try_parse_from(["motions", "mcp", "--server", "http://127.0.0.1:9000", "--actor", "agent:custom"]).unwrap();
+        assert!(!mcp_default.no_autostart);
         assert!(matches!(
-            Cli::try_parse_from(["motions", "mcp", "--server", "http://127.0.0.1:9000", "--actor", "agent:custom"]).unwrap().command,
-            Command::Mcp { action: None, no_autostart: false, .. }
+            mcp_default.command,
+            Command::Mcp { action: None, .. }
+        ));
+        let mcp_no_auto = Cli::try_parse_from(["motions", "mcp", "--no-autostart", "--data-dir", "/tmp/md"]).unwrap();
+        assert!(mcp_no_auto.no_autostart);
+        assert!(matches!(
+            mcp_no_auto.command,
+            Command::Mcp { action: None, data_dir: Some(_), .. }
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "mcp", "--no-autostart", "--data-dir", "/tmp/md"]).unwrap().command,
-            Command::Mcp { action: None, no_autostart: true, data_dir: Some(_), .. }
+            Cli::try_parse_from(["motions", "serve", "--port", "9090", "--no-auto-path"]).unwrap().command,
+            Command::Serve { port: 9090, no_auto_path: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "ui", "--view", "training", "--no-browser"]).unwrap().command,
+            Command::Ui { view: Some(ref v), no_browser: true, .. } if v == "training"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "open"]).unwrap().command,
+            Command::Ui { view: None, browser: false, no_browser: false, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "ui", "--browser"]).unwrap().command,
+            Command::Ui { browser: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "server", "status"]).unwrap().command,
+            Command::Server { command: ServerCommand::Status { .. } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "server", "start", "--port", "9001"]).unwrap().command,
+            Command::Server { command: ServerCommand::Start { port: Some(9001), .. } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "server", "stop", "--force"]).unwrap().command,
+            Command::Server { command: ServerCommand::Stop { force: true, .. } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "server", "restart", "--port", "9002"]).unwrap().command,
+            Command::Server { command: ServerCommand::Restart { port: Some(9002), .. } }
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "mcp", "status"]).unwrap().command,

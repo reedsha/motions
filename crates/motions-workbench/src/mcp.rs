@@ -25,9 +25,9 @@ pub const DEFAULT_JOBS_WAIT_TIMEOUT_SECS: u64 = 30;
 
 fn build_server_instructions(client: &MotionsClient) -> String {
     let autostart_note = if client.autostart_enabled() {
-        "\nNote: auto-start is enabled — if the local workbench server is not running yet, your first tool call will start it automatically."
+        "\nNote: `motions` is self-contained with auto-start enabled — if the local server is not running yet, your first tool call will start it automatically. Humans can open the full UI anytime with `motions ui`, or manage the shared engine with `motions server status|start|stop|restart`."
     } else {
-        ""
+        "\nNote: Humans can open the full UI anytime with `motions ui`, or manage the shared engine with `motions server status|start|stop|restart`."
     };
     format!(
         "motions MCP server drives a private, on-device physiotherapy/Pilates movement-evaluation workbench (videos never leave this computer).\n\

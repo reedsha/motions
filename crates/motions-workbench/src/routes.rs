@@ -59,9 +59,10 @@ const KNOWN_API_KEY_ENVS: [&str; 8] = [
 /// Builds the complete `axum` router (API + WebSocket + offline `ui/` static files).
 pub fn build_router(state: AppState) -> Router {
     let ui_dir = state.ui_dir.clone();
-    Router::new()
+    let base = Router::new()
         .route("/mcp", post(mcp_http_post).get(mcp_http_get).delete(mcp_http_delete))
         .route("/api/health", get(health))
+        .route("/api/shutdown", post(shutdown_server))
         .route("/api/mcp/config", get(get_mcp_config))
         .route("/api/mcp/clients", get(get_mcp_clients))
         .route("/api/mcp/install", post(install_mcp_clients))
@@ -140,11 +141,39 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/settings/reset", post(reset_settings))
         .route("/api/agent-log", get(get_agent_log))
         .route("/api/evaluate/frame", post(evaluate_frame))
-        .route("/ws/live", get(ws_live))
-        .fallback_service(ServeDir::new(ui_dir))
+        .route("/ws/live", get(ws_live));
+
+    let with_ui = if ui_dir.join("index.html").is_file() {
+        base.fallback_service(ServeDir::new(ui_dir))
+    } else {
+        base.fallback(serve_embedded_ui)
+    };
+
+    with_ui
         .layer(from_fn_with_state(state.clone(), audit_log_middleware))
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+async fn serve_embedded_ui(method: Method, uri: axum::http::Uri) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let Some((bytes, content_type)) = crate::embedded::lookup_ui_asset(uri.path()) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type);
+    if method == Method::HEAD {
+        builder
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        builder
+            .body(axum::body::Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
 }
 
 fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -271,14 +300,22 @@ async fn health(
     let python_training_ready = python_path.is_file();
     let training_scripts_ready = state.repo_root.join("training").join("train_and_eval.py").is_file()
         && state.repo_root.join("training").join("export_bundle.py").is_file();
-    let path_env = motions_cli::path_install::PathEnv::current();
-    let path_st = motions_cli::path_install::path_status(&path_env, None);
+    let path_env = crate::path_install::PathEnv::current();
+    let path_st = crate::path_install::path_status(&path_env, None);
     let motions_cli_path = path_st
         .resolved_on_path
         .clone()
         .or_else(|| path_st.managed_installed.then(|| path_st.managed_target.clone()));
+    let active_mcp_sessions = state.mcp_sessions.lock().map(|s| s.len()).unwrap_or(0);
+    let bin_path = std::env::current_exe()
+        .ok()
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .map(|p| p.display().to_string());
     Json(serde_json::json!({
         "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "bin_path": bin_path,
         "bridge_version": motions_core::BRIDGE_VERSION,
         "bundle_loaded": bundle_loaded,
         "bundle_info": bundle_info,
@@ -293,6 +330,7 @@ async fn health(
             "models": models,
             "runs": runs,
             "active_jobs": active_jobs,
+            "active_mcp_sessions": active_mcp_sessions,
         },
         "configured_api_key_envs": configured_api_key_envs(),
         "environment": {
@@ -309,11 +347,73 @@ async fn health(
             "data_dir": state.data_dir.display().to_string(),
             "bundle_dir": state.bundle_dir.display().to_string(),
             "mcp_http_url": mcp_http_url,
+            "ui_source": if state.ui_dir.join("index.html").is_file() { "disk" } else { "embedded" },
         },
     }))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ShutdownReq {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn shutdown_server(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Option<Json<ShutdownReq>>,
+) -> Response {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok())
+        && !is_allowed_mcp_origin(origin)
+    {
+        return json_err(StatusCode::FORBIDDEN, "rejected non-loopback Origin header on /api/shutdown");
+    }
+    if let Some(host) = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok())
+        && !host.trim().is_empty()
+        && crate::autostart::parse_loopback_host_port(&format!("http://{host}")).is_none()
+    {
+        return json_err(StatusCode::FORBIDDEN, "rejected non-loopback Host header on /api/shutdown");
+    }
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let active_jobs = state.active_job_count();
+    let active_mcp_sessions = state.mcp_sessions.lock().map(|s| s.len()).unwrap_or(0);
+    if !req.force && active_jobs > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("{active_jobs} background job(s) still running; pass force=true to stop anyway"),
+                "active_jobs": active_jobs,
+                "active_mcp_sessions": active_mcp_sessions,
+            })),
+        )
+            .into_response();
+    }
+    let notify = state.shutdown_notify.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        notify.notify_waiters();
+    });
+    Json(serde_json::json!({
+        "ok": true,
+        "stopping": true,
+        "pid": std::process::id(),
+        "active_jobs": active_jobs,
+        "active_mcp_sessions": active_mcp_sessions,
+    }))
+    .into_response()
+}
+
 fn resolve_motions_cli_path() -> String {
+    if let Ok(current_exe) = std::env::current_exe() {
+        let canonical = fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
+        if crate::path_install::is_valid_motions_cli_binary(&canonical) {
+            return canonical.display().to_string();
+        }
+        if crate::path_install::is_valid_motions_cli_binary(&current_exe) {
+            return current_exe.display().to_string();
+        }
+    }
     let exe_name = if cfg!(windows) {
         "motions.exe"
     } else {
@@ -341,7 +441,7 @@ fn resolve_motions_cli_path() -> String {
             }
         }
     }
-    motions_cli::mcp_install::resolve_motions_binary()
+    crate::mcp_install::resolve_motions_binary()
 }
 
 async fn get_mcp_config(headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -478,7 +578,7 @@ async fn mcp_http_post(
             .filter(|h| !h.is_empty())
             .unwrap_or("127.0.0.1:8765");
         let candidate = format!("http://{host}");
-        if motions_cli::autostart::parse_loopback_host_port(&candidate).is_some() {
+        if crate::autostart::parse_loopback_host_port(&candidate).is_some() {
             candidate
         } else {
             "http://127.0.0.1:8765".to_string()
@@ -517,10 +617,10 @@ async fn mcp_http_post(
         .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("initialize"));
 
     let responses = tokio::task::spawn_blocking(move || {
-        let client = motions_cli::MotionsClient::new(&base_url, &actor);
+        let client = crate::MotionsClient::new(&base_url, &actor);
         let mut out = Vec::new();
         for msg in &messages {
-            if let Some(resp) = motions_cli::mcp::handle_jsonrpc_message(&client, msg) {
+            if let Some(resp) = crate::mcp::handle_jsonrpc_message(&client, msg) {
                 out.push(resp);
             }
         }
@@ -566,7 +666,7 @@ async fn mcp_http_post(
     }
     resp.headers_mut().insert(
         "mcp-protocol-version",
-        axum::http::HeaderValue::from_static(motions_cli::mcp::MCP_PROTOCOL_VERSION),
+        axum::http::HeaderValue::from_static(crate::mcp::MCP_PROTOCOL_VERSION),
     );
     resp
 }
@@ -601,8 +701,8 @@ async fn get_mcp_clients(headers: axum::http::HeaderMap) -> impl IntoResponse {
         .filter(|h| !h.is_empty())
         .unwrap_or("127.0.0.1:8765");
     let server_url = format!("http://{host}");
-    let env = motions_cli::mcp_install::PlatformEnv::current();
-    let clients = motions_cli::mcp_install::list_client_statuses(&env);
+    let env = crate::mcp_install::PlatformEnv::current();
+    let clients = crate::mcp_install::list_client_statuses(&env);
     let detected_count = clients.iter().filter(|c| c.detected).count();
     let installed_count = clients.iter().filter(|c| c.installed).count();
     Json(serde_json::json!({
@@ -628,14 +728,14 @@ async fn install_mcp_clients(
         .unwrap_or("127.0.0.1:8765");
     let server_url = format!("http://{host}");
     let transport_raw = req.transport.as_deref().unwrap_or("stdio");
-    let Some(transport) = motions_cli::mcp_install::McpTransport::parse(transport_raw) else {
+    let Some(transport) = crate::mcp_install::McpTransport::parse(transport_raw) else {
         return json_err(
             StatusCode::BAD_REQUEST,
             format!("invalid transport '{transport_raw}' (expected 'stdio' or 'http')"),
         );
     };
-    let env = motions_cli::mcp_install::PlatformEnv::current();
-    let selected = match motions_cli::mcp_install::select_target_clients(
+    let env = crate::mcp_install::PlatformEnv::current();
+    let selected = match crate::mcp_install::select_target_clients(
         &env,
         &req.clients,
         req.all,
@@ -644,17 +744,17 @@ async fn install_mcp_clients(
         Ok(list) => list,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let target = motions_cli::mcp_install::InstallTarget {
+    let target = crate::mcp_install::InstallTarget {
         motions_bin: resolve_motions_cli_path(),
         server_url: server_url.clone(),
         transport,
     };
     let results: Vec<_> = selected
         .iter()
-        .map(|&c| motions_cli::mcp_install::install_for_client(&env, c, &target, req.dry_run))
+        .map(|&c| crate::mcp_install::install_for_client(&env, c, &target, req.dry_run))
         .collect();
     let any_err = results.iter().any(|r| r.error.is_some());
-    let updated_clients = motions_cli::mcp_install::list_client_statuses(&env);
+    let updated_clients = crate::mcp_install::list_client_statuses(&env);
     Json(serde_json::json!({
         "ok": !any_err,
         "dry_run": req.dry_run,
@@ -667,8 +767,8 @@ async fn install_mcp_clients(
 }
 
 async fn uninstall_mcp_clients(Json(req): Json<McpUninstallReq>) -> Response {
-    let env = motions_cli::mcp_install::PlatformEnv::current();
-    let selected = match motions_cli::mcp_install::select_target_clients(
+    let env = crate::mcp_install::PlatformEnv::current();
+    let selected = match crate::mcp_install::select_target_clients(
         &env,
         &req.clients,
         req.all,
@@ -679,10 +779,10 @@ async fn uninstall_mcp_clients(Json(req): Json<McpUninstallReq>) -> Response {
     };
     let results: Vec<_> = selected
         .iter()
-        .map(|&c| motions_cli::mcp_install::uninstall_for_client(&env, c, req.dry_run))
+        .map(|&c| crate::mcp_install::uninstall_for_client(&env, c, req.dry_run))
         .collect();
     let any_err = results.iter().any(|r| r.error.is_some());
-    let updated_clients = motions_cli::mcp_install::list_client_statuses(&env);
+    let updated_clients = crate::mcp_install::list_client_statuses(&env);
     Json(serde_json::json!({
         "ok": !any_err,
         "dry_run": req.dry_run,
@@ -701,12 +801,12 @@ struct ServiceActionReq {
     dry_run: bool,
 }
 
-fn workbench_service_options(state: &AppState, port_override: Option<u16>, dry_run: bool) -> motions_cli::service::ServiceOptions {
+fn workbench_service_options(state: &AppState, port_override: Option<u16>, dry_run: bool) -> crate::service::ServiceOptions {
     let port = port_override
         .or_else(|| state.listen_addr.lock().ok().and_then(|g| g.map(|a| a.port())))
         .unwrap_or(8765);
     let current_bin = std::env::current_exe().ok();
-    motions_cli::service::ServiceOptions {
+    crate::service::ServiceOptions {
         port,
         workbench_bin: current_bin,
         repo_root: Some(state.repo_root.clone()),
@@ -717,11 +817,11 @@ fn workbench_service_options(state: &AppState, port_override: Option<u16>, dry_r
 }
 
 async fn get_service_status(State(state): State<AppState>) -> impl IntoResponse {
-    let env = motions_cli::mcp_install::PlatformEnv::current();
+    let env = crate::mcp_install::PlatformEnv::current();
     let opts = workbench_service_options(&state, None, false);
-    let status = tokio::task::spawn_blocking(move || motions_cli::service::service_status(&env, &opts))
+    let status = tokio::task::spawn_blocking(move || crate::service::service_status(&env, &opts))
         .await
-        .unwrap_or_else(|_| motions_cli::service::ServiceStatus {
+        .unwrap_or_else(|_| crate::service::ServiceStatus {
             os: std::env::consts::OS.to_string(),
             mechanism: "unknown".to_string(),
             service_file: String::new(),
@@ -739,9 +839,9 @@ async fn install_background_service(
     State(state): State<AppState>,
     Json(req): Json<ServiceActionReq>,
 ) -> Response {
-    let env = motions_cli::mcp_install::PlatformEnv::current();
+    let env = crate::mcp_install::PlatformEnv::current();
     let opts = workbench_service_options(&state, req.port, req.dry_run);
-    match tokio::task::spawn_blocking(move || motions_cli::service::install_service(&env, &opts)).await {
+    match tokio::task::spawn_blocking(move || crate::service::install_service(&env, &opts)).await {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -752,9 +852,9 @@ async fn uninstall_background_service(
     State(state): State<AppState>,
     Json(req): Json<ServiceActionReq>,
 ) -> Response {
-    let env = motions_cli::mcp_install::PlatformEnv::current();
+    let env = crate::mcp_install::PlatformEnv::current();
     let opts = workbench_service_options(&state, req.port, req.dry_run);
-    match tokio::task::spawn_blocking(move || motions_cli::service::uninstall_service(&env, &opts)).await {
+    match tokio::task::spawn_blocking(move || crate::service::uninstall_service(&env, &opts)).await {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -770,23 +870,23 @@ struct PathActionReq {
 }
 
 async fn get_path_status() -> impl IntoResponse {
-    let env = motions_cli::path_install::PathEnv::current();
-    let status = motions_cli::path_install::path_status(&env, None);
+    let env = crate::path_install::PathEnv::current();
+    let status = crate::path_install::path_status(&env, None);
     Json(status)
 }
 
 async fn install_cli_path(body: Option<Json<PathActionReq>>) -> Response {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let env = motions_cli::path_install::PathEnv::current();
-    let source_bin = motions_cli::path_install::find_motions_binary_near_current_exe();
-    let opts = motions_cli::path_install::PathOptions {
+    let env = crate::path_install::PathEnv::current();
+    let source_bin = crate::path_install::find_motions_binary_near_current_exe();
+    let opts = crate::path_install::PathOptions {
         source_bin,
         auto_mode: false,
         force: req.force,
         dry_run: req.dry_run,
         apply_os_commands: true,
     };
-    match tokio::task::spawn_blocking(move || motions_cli::path_install::install_to_path(&env, &opts)).await {
+    match tokio::task::spawn_blocking(move || crate::path_install::install_to_path(&env, &opts)).await {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -795,9 +895,9 @@ async fn install_cli_path(body: Option<Json<PathActionReq>>) -> Response {
 
 async fn uninstall_cli_path(body: Option<Json<PathActionReq>>) -> Response {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let env = motions_cli::path_install::PathEnv::current();
+    let env = crate::path_install::PathEnv::current();
     match tokio::task::spawn_blocking(move || {
-        motions_cli::path_install::uninstall_from_path(&env, req.dry_run, true)
+        crate::path_install::uninstall_from_path(&env, req.dry_run, true)
     })
     .await
     {
@@ -5685,6 +5785,9 @@ pub fn classify_activity(
     };
 
     let (step, rep_id, summary) = match (method, segs.as_slice()) {
+        ("POST", ["api", "shutdown"]) => {
+            (None, None, "Stopped local motions server".to_string())
+        }
         ("POST", ["api", "models", "download"]) => {
             (Some("seeing_model"), None, "Started seeing model download".to_string())
         }

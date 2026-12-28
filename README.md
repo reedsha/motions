@@ -2,14 +2,14 @@
   <img src="ui/assets/logo.png" alt="motions logo" width="96" />
 </p>
 
-<h1 align="center">motions</h1>
+<h1 align="center">motions-lab</h1>
 
 <p align="center">
-  Local, on-device movement evaluation for physiotherapy and Pilates exercises &mdash; video never leaves the device.
+  Internal, local-first training &amp; evaluation workstation for <strong>motions</strong> — video never leaves the device.
 </p>
 
 <p align="center">
-  <em><code>motions</code> is a working project name.</em>
+  <em><code>motions-lab</code> is the internal training app (<code>ADR-021</code>); plain <strong><code>motions</code></strong> is reserved for the future consumer/B2B product app.</em>
 </p>
 
 ---
@@ -50,9 +50,9 @@ For full data contracts, API routes, and licensing checks, see [`docs/ARCHITECTU
 |---|---|---|
 | `crates/motions-core` | Rust | Pure-Rust bridge math, skeletons (`halpe_26`, `coco_17`), tracker, `"not sure"` checks, angle-rule baseline, rep finder, and person-level split checks. |
 | `crates/motions-inference` | Rust | ONNX Runtime (`ort`) runner for 1-stage and 2-stage pose models, live judging (`movement_encoder.onnx`), `ffmpeg` frame reader, dot tables, and `motions-infer` CLI. |
-| `crates/motions-workbench` | Rust | Local `axum` HTTP/WebSocket server owning project state, Streamable HTTP `/mcp`, evidence cards, leased labeling queue, consensus, calibration, training runs, and static `ui/`. |
-| `crates/motions-cli` | Rust | Thin `motions` CLI (JSON stdout), 51-tool MCP stdio/HTTP server, 8-agent MCP installer, automatic per-user `PATH` installer (`path_install.rs`), and per-user login auto-start service helper. |
-| `scripts/` | Shell / PowerShell | Cross-platform install scripts (`install.sh`, `install.ps1`) that build or download `motions` + `motions-workbench` and automatically register `motions` on `PATH`. |
+| `crates/motions-workbench` | Rust | `axum` HTTP/WebSocket/MCP server library with compile-time embedded `ui/`, `rubrics/`, and `training/*.py` (`build.rs` + `embedded.rs`), shared `autostart`/`client`/`mcp`/`mcp_install`/`path_install`/`service` modules, evidence cards, leased labeling queue, consensus, calibration, and training runs. |
+| `crates/motions-cli` | Rust | **Single self-contained `motions` executable** with full app capabilities: `motions serve`, `motions ui` (alias `open`), JSON-stdout CLI, universal loopback auto-start, 51-tool MCP server, 8-agent MCP installer, `PATH` installer, and login auto-start service helper. |
+| `scripts/` | Shell / PowerShell | Cross-platform install scripts (`install.sh`, `install.ps1`) that build or download the single self-contained `motions` binary (+ any Windows `.dll`s) and automatically register it on `PATH`. |
 | `crates/motions-py` | Rust + PyO3 | Exposes compiled `motions-core` bridge, split-check, and rep-finding functions directly to Python training scripts. |
 | `desktop/` | Rust (Tauri v2) | Standalone desktop launcher wrapper (outside the root Cargo workspace) with icons and sidecar build scripts. |
 | `ui/` | HTML/CSS/JS | Offline, zero-CDN dark-mode workstation UI with 3 views: **Testing**, **Training**, and **Settings**. |
@@ -72,12 +72,16 @@ For full data contracts, API routes, and licensing checks, see [`docs/ARCHITECTU
 ### 1. Run the Local Workbench
 
 ```bash
-cargo run -p motions-workbench -- --port 8765
+# Single command: auto-starts the local server and opens the full browser UI
+cargo run -p motions-cli -- ui
+
+# Or run the server directly
+cargo run -p motions-cli -- serve --port 8765
 ```
 
 Open `http://127.0.0.1:8765` in your browser to access **Testing**, **Training**, and **Settings**.
 
-*(Pass `--host 0.0.0.0` only on a trusted LAN.)*
+*(Pass `--host 0.0.0.0` to `motions serve` only on a trusted LAN. Legacy `cargo run -p motions-workbench -- --port 8765` also works in checkouts.)*
 
 ### 2. Connect AI Agents (CLI or MCP)
 
@@ -88,6 +92,11 @@ When you install `motions` (via `scripts/install.sh`, `scripts/install.ps1`, or 
 motions path status
 motions path install --force    # Refresh symlink/copy and shell profile / User PATH
 motions path uninstall          # Remove managed symlink/copy and PATH entry
+
+# Check or manage the shared local engine (CLI, GUI & MCP all attach via server.json)
+motions server status
+motions server restart          # Sync running engine after updating `motions`
+motions server stop             # Gracefully stop (blocks while jobs run unless --force)
 
 # Check pipeline status
 motions status
@@ -100,15 +109,15 @@ motions mcp install
 motions service install
 ```
 
-Install standalone CLI + workbench binaries directly:
+Install the single self-contained `motions` executable directly (includes the full browser UI, starter rubrics, training scripts, MCP server, and local server):
 
 ```bash
-# From this repo checkout (builds release binaries and adds to PATH)
+# From this repo checkout (builds release binary and adds to PATH)
 bash scripts/install.sh --from-source          # Linux / macOS
 ./scripts/install.ps1 -FromSource              # Windows PowerShell
 
 # Or from GitHub Releases (when published)
-bash scripts/install.sh --version v0.0.1-prototype
+bash scripts/install.sh --version v0.0.2-prototype
 ```
 
 When the workbench is running, agents can also connect via Streamable HTTP at `http://127.0.0.1:8765/mcp`.

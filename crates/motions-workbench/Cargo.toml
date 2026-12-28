@@ -8,7 +8,6 @@ description = "Local-only Rust axum HTTP/WebSocket workbench server for training
 [dependencies]
 motions-core = { path = "../motions-core" }
 motions-inference = { path = "../motions-inference" }
-motions-cli = { path = "../motions-cli" }
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true

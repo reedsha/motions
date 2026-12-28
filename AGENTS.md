@@ -1,6 +1,6 @@
 # AGENTS.md — Operating Manual & Project Memory Rules
 
-Working name: **`motions`** (final brand name will be chosen later).
+Internal training app: **`motions-lab`** (`org.motions.lab`, `ADR-021`). The plain **`motions`** product name is reserved for the future consumer/B2B app (Rust crates `motions-*` and the CLI binary `motions` keep their short names).
 
 `motions` is a local, on-device system that watches a patient doing physiotherapy or Pilates exercises on camera and evaluates their movement: which exercise, current phase, rep count, form quality score, and which body part is off. Video never leaves the device. The goal is a fast, reliable product built with **Rust** for almost everything and minimal **Python** strictly for model training.
 

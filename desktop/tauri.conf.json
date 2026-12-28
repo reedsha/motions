@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "motions Workbench",
-  "version": "0.0.1",
-  "identifier": "org.motions.workbench",
+  "productName": "motions-lab",
+  "version": "0.0.2",
+  "identifier": "org.motions.lab",
   "build": {
     "frontendDist": "../ui"
   },
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "motions Workbench",
+        "title": "motions-lab",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
@@ -33,15 +33,8 @@
       "icons/icon.ico"
     ],
     "externalBin": [
-      "binaries/motions-workbench",
       "binaries/motions"
     ],
-    "resources": {
-      "../ui/": "ui/",
-      "../rubrics/": "rubrics/",
-      "../training/*.py": "training/",
-      "../training/requirements.txt": "training/requirements.txt"
-    },
     "windows": {
       "nsis": {
         "installerHooks": "./nsis-hooks.nsh"

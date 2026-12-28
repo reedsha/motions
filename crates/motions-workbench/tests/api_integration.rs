@@ -297,6 +297,7 @@ async fn workbench_api_and_static_ui_smoke() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+
 async fn raw_http(
     addr: SocketAddr,
     method: &str,
@@ -566,6 +567,7 @@ async fn agent_control_layer_endpoints_smoke() {
 }
 
 
+
 #[tokio::test]
 async fn streamable_http_mcp_and_client_service_endpoints_work() {
     let root = repo_root();
@@ -737,6 +739,7 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+
 #[tokio::test]
 async fn testing_videos_stay_isolated_from_training_pipeline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -901,4 +904,156 @@ async fn testing_videos_stay_isolated_from_training_pipeline() {
 
     server.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn serves_embedded_ui_when_ui_dir_does_not_exist() {
+    let work = std::env::temp_dir().join(format!(
+        "motions_embedded_ui_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    let data_dir = work.join("data");
+    let missing_ui = work.join("no_such_ui");
+    let bundle_dir = work.join("bundle");
+    motions_workbench::embedded::materialize_runtime_files(&work).expect("materialize");
+
+    let state = AppState::new(work.clone(), data_dir, missing_ui, bundle_dir).expect("state");
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let get_url = |path: &str| {
+        let url = format!("http://{addr}{path}");
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .build(),
+            );
+            let mut resp = agent.get(&url).call().expect("HTTP GET");
+            let code = resp.status().as_u16();
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            (code, ct, body)
+        })
+    };
+
+    let (code, ct, body) = get_url("/").await.unwrap();
+    assert_eq!(code, 200);
+    assert!(ct.starts_with("text/html"), "ct={ct}");
+    assert!(body.contains("motions"));
+
+    let (code, ct, _) = get_url("/app.js").await.unwrap();
+    assert_eq!(code, 200);
+    assert!(ct.contains("javascript"), "ct={ct}");
+
+    let (code, ct, _) = get_url("/assets/logo.png").await.unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(ct, "image/png");
+
+    let (code, _, _) = get_url("/does-not-exist.xyz").await.unwrap();
+    assert_eq!(code, 404);
+
+    let (code, _, body) = get_url("/api/health").await.unwrap();
+    assert_eq!(code, 200);
+    let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["environment"]["ui_source"], "embedded");
+    assert_eq!(health["environment"]["training_scripts_ready"], true);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn shutdown_endpoint_blocks_active_jobs_unless_forced_and_triggers_notify() {
+    let work = std::env::temp_dir().join(format!(
+        "motions_shutdown_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    let state = AppState::new(
+        work.clone(),
+        work.join("data"),
+        work.join("missing_ui"),
+        work.join("bundle"),
+    )
+    .expect("state");
+    let shutdown_notify = state.shutdown_notify.clone();
+    let (_job_id, guard) = state
+        .try_create_exclusive_job("extract_dots", "extract_dots")
+        .await
+        .expect("acquire active scope");
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let post_shutdown = |origin: Option<&'static str>, force: bool| {
+        let url = format!("http://{addr}/api/shutdown");
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .build(),
+            );
+            let mut req = agent.post(&url).header("Content-Type", "application/json");
+            if let Some(o) = origin {
+                req = req.header("Origin", o);
+            }
+            let mut resp = req
+                .send(serde_json::json!({ "force": force }).to_string().as_bytes())
+                .expect("POST /api/shutdown");
+            let code = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            (code, body)
+        })
+    };
+
+    // 1. Health exposes version, pid, bin_path, and active_mcp_sessions.
+    let health_url = format!("http://{addr}/api/health");
+    let health_json: serde_json::Value = tokio::task::spawn_blocking(move || {
+        let mut r = ureq::get(&health_url).call().unwrap();
+        serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(health_json["version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(health_json["pid"].as_u64().is_some_and(|p| p > 0));
+    assert_eq!(health_json["counts"]["active_jobs"], 1);
+    assert_eq!(health_json["counts"]["active_mcp_sessions"], 0);
+
+    // 2. Rejects non-loopback Origin.
+    let (code, _) = post_shutdown(Some("https://evil.example"), false).await.unwrap();
+    assert_eq!(code, 403);
+
+    // 3. Refuses shutdown while a background job is active (force: false).
+    let (code, body) = post_shutdown(None, false).await.unwrap();
+    assert_eq!(code, 409, "body={body}");
+
+    // 4. Releasing the job allows graceful shutdown and wakes shutdown_notify.
+    drop(guard);
+    let (code, body) = post_shutdown(None, false).await.unwrap();
+    assert_eq!(code, 200, "body={body}");
+    tokio::time::timeout(std::time::Duration::from_secs(2), shutdown_notify.notified())
+        .await
+        .expect("shutdown_notify should fire");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
 }

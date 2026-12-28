@@ -1,4 +1,4 @@
-// Offline, zero-dependency UI controller for the local `motions` workbench.
+// Offline, zero-dependency UI controller for motions-lab (internal training & evaluation).
 (() => {
   const state = {
     activeTab: "testing",
@@ -538,8 +538,9 @@
       }
       const cliPathEl = $("envCliPathState");
       if (cliPathEl) {
+        const verTag = h.version ? ` · v${h.version}` : "";
         cliPathEl.textContent = env.motions_cli_on_path
-          ? `Ready (${env.motions_cli_path || "on PATH"})`
+          ? `Ready${verTag} (${env.motions_cli_path || "on PATH"})`
           : "Not on PATH yet (auto-added on run)";
       }
       const mcpHttpEl = $("envMcpHttpUrl");
@@ -3520,7 +3521,7 @@
       cli: "motions models list",
       mcpTools: "models_catalog, models_list, models_download, models_use",
       prompt:
-        "Help me with Step 1 (Seeing Model) in the `motions` workbench over MCP.\n" +
+        "Help me with Step 1 (Seeing Model) in motions-lab over MCP.\n" +
         "1. Call `server_health` and `pipeline_status`, then `models_catalog` and `models_list`.\n" +
         "2. Recommend a commercially clean Apache-2.0 seeing model for physiotherapy and Pilates (MoveNet Lightning for speed, Thunder for slower stretches and lying-down poses).\n" +
         "3. Ask me before downloading or switching. Use `models_download` (`catalog_id`, `wait: true`) and `models_use` (`model_id`), then confirm the active model's skeleton (`coco17`) and licence.",
@@ -3531,7 +3532,7 @@
       cli: "motions videos import --path ./clip.mp4 --person-id person_01 --exercise-id squat",
       mcpTools: "dataset_import, videos_import, videos_list",
       prompt:
-        "Help me with Step 2 (Videos) in the `motions` workbench over MCP.\n" +
+        "Help me with Step 2 (Videos) in motions-lab over MCP.\n" +
         "1. Call `pipeline_status` and `videos_list` to see what is already imported.\n" +
         "2. Ask me where the videos or dataset manifest live, which exercise(s) they cover, and their dataset licence before importing.\n" +
         "3. Prefer `dataset_import` for manifests (keeps licence, dataset, and camera_view metadata), or `videos_import` for single files (`path`, `person_id`, `exercise_id`, optional `camera_view` side/front/other and `licence`).\n" +
@@ -3543,7 +3544,7 @@
       cli: "motions extract --wait",
       mcpTools: "extract_dots, jobs_wait, videos_dots_summary",
       prompt:
-        "Help me run Step 3 (Body Dots) in the `motions` workbench over MCP.\n" +
+        "Help me run Step 3 (Body Dots) in motions-lab over MCP.\n" +
         "1. Call `pipeline_status` to confirm an active seeing model and imported videos.\n" +
         "2. Run `extract_dots` with `skip_existing: true` and `wait: false`, then track it with `jobs_wait` (or `jobs_get`).\n" +
         "3. If any videos fail, inspect the job logs and tell me why in plain English (missing model, unreadable video, or low-confidence detections).\n" +
@@ -3555,7 +3556,7 @@
       cli: "motions splits auto",
       mcpTools: "splits_auto, splits_lock, videos_update",
       prompt:
-        "Help me with Step 4 (Person Splits) in the `motions` workbench over MCP.\n" +
+        "Help me with Step 4 (Person Splits) in motions-lab over MCP.\n" +
         "1. Call `pipeline_status` and `videos_list` and verify `split_health.ok` (no person in more than one split).\n" +
         "2. If there are fewer than 2 unique people, warn me that unseen-person testing is not reliable yet and suggest importing more people.\n" +
         "3. Run `splits_auto` (train_ratio 0.7, val_ratio 0.15 unless I say otherwise) and show me the resulting people counts per split.\n" +
@@ -3567,7 +3568,7 @@
       cli: "motions reps propose --wait",
       mcpTools: "reps_propose, jobs_wait, reps_list",
       prompt:
-        "Help me with Step 5 (Rep Cards) in the `motions` workbench over MCP.\n" +
+        "Help me with Step 5 (Rep Cards) in motions-lab over MCP.\n" +
         "1. Call `pipeline_status` and `reps_list` to see how many clips have dot tables and existing cards.\n" +
         "2. Run `reps_propose` (`wait: false`, `keyframes: 9`) and track it with `jobs_wait`.\n" +
         "3. When it finishes, call `reps_list` and summarize card counts by exercise, plus any clips where 0 reps were found and why (wrong exercise label, camera angle, or too few cycles).",
@@ -3590,7 +3591,7 @@
       cli: "motions train --wait",
       mcpTools: "train_start, jobs_wait, runs_list, benchmark_get",
       prompt:
-        "Help me run Step 7 (Train & Benchmark) in the `motions` workbench over MCP.\n" +
+        "Help me run Step 7 (Train & Benchmark) in motions-lab over MCP.\n" +
         "1. Call `server_health` and `pipeline_status` to confirm Python training readiness and accepted/gold labels in BOTH train and test splits.\n" +
         "2. Ask me to confirm before launching `train_start` (defaults are fine unless I specify `epochs`). Run with `wait: false` and track with `jobs_wait`.\n" +
         "3. When it completes, call `benchmark_get` and `runs_list` and explain in plain English: which model won (Angle Rules vs Supervised TCN vs JEPA/MAE), whether it beat the baselines, its locked-test score, and whether champion/challenger promotion updated the live bundle.",
@@ -3601,7 +3602,7 @@
       cli: "motions bundle verify",
       mcpTools: "bundle_verify, bundle_load, runs_promote",
       prompt:
-        "Help me with Step 8 (Bundle) in the `motions` workbench over MCP.\n" +
+        "Help me with Step 8 (Bundle) in motions-lab over MCP.\n" +
         "1. Call `runs_list` and `pipeline_status` to identify the live champion run and bundle folder.\n" +
         "2. Run `bundle_verify` to check `manifest.json`, bridge version, SHA-256 checksums of pose and judging models, and ONNX smoke inference. Report any failure plainly.\n" +
         "3. If verification passes and this is not the currently loaded bundle, call `bundle_load` (ask me first if switching from another folder). Never call `runs_promote` without my explicit confirmation.\n" +
@@ -8605,7 +8606,7 @@
       const cmd = $("pipelineNextCommand");
       if (cmd) cmd.textContent = "Server offline";
       const exp = $("pipelineNextExplanation");
-      if (exp) exp.textContent = "Start the local motions-workbench server to see live pipeline readiness.";
+      if (exp) exp.textContent = "Start the local motions server (`motions serve` or `motions ui`) to see live pipeline readiness.";
       updateWorkflowState();
     } finally {
       if (btn) btn.disabled = false;

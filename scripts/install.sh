@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs `motions` (and `motions-workbench` when present) into ~/.local/bin
+# Installs the self-contained `motions` CLI into ~/.local/bin
 # and registers ~/.local/bin on PATH automatically.
 #
 # Usage:
@@ -39,10 +39,9 @@ mkdir -p "$INSTALL_DIR"
 if [[ "$FROM_SOURCE" -eq 1 ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p motions-cli -p motions-workbench
+  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p motions-cli
   cp "$REPO_ROOT/target/release/motions" "$INSTALL_DIR/motions"
-  cp "$REPO_ROOT/target/release/motions-workbench" "$INSTALL_DIR/motions-workbench"
-  chmod +x "$INSTALL_DIR/motions" "$INSTALL_DIR/motions-workbench"
+  chmod +x "$INSTALL_DIR/motions"
 else
   REPO="${MOTIONS_REPO:-}"
   if [[ -z "$REPO" ]] && command -v git >/dev/null 2>&1; then
@@ -105,3 +104,9 @@ else
 fi
 
 "$INSTALL_DIR/motions" path install --force
+echo ""
+echo "Installed self-contained motions CLI (motions-lab). Next steps:"
+echo "  motions ui           # Start/reuse local engine & open motions-lab"
+echo "  motions server status # Check shared local engine status"
+echo "  motions mcp install  # Connect detected AI agents (MCP)"
+echo "  motions status       # Check pipeline status from the terminal"

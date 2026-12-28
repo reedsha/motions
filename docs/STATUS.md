@@ -5,8 +5,8 @@
 ---
 
 ## Snapshot
-- **Last updated:** 2026-12-28
-- **Current phase:** **Software Build Complete (Phases 0–7 + Training Supervisor Hub Redesign `ADR-017`, Cross-Platform MCP Auto-Setup, Streamable HTTP `/mcp`, Guided Onboarding Prompts & Release CI Verified)**
+- **Last updated:** 2026-12-29
+- **Current phase:** **Software Build Complete — preparing `motions-lab` `v0.0.2-prototype` release (`ADR-019` single binary, `ADR-020` unified CLI ↔ GUI engine, `ADR-021` `motions-lab` internal brand split)**
 - **Summary:** All 5 Rust crates (`motions-core`, `motions-inference`, `motions-workbench`, `motions-cli`, `motions-py`), versioned starter `rubrics/` (`squat`, `glute_bridge`, `bird_dog`), the 3-view offline browser `ui/` (**Testing** streamlined human evaluation with playback transport bar [Play/Pause, scrubber, 0.5×/1×, Loop, Skeleton], direct video drag-and-drop/upload + auto-extract, auto-matched exercise, one-click **Try Angle Rules Now**, and collapsible **Model & Bundle**; **Training Step Workspace** (`ADR-016`) — AI agent leads with grouped 8-step left spine (`Inputs` / `Dataset & Labels` / `Model & Export`) separating `Next` pipeline position from selected step, pinned full-width step header with plain-English purpose/status, direct primary run controls without a global lock, `Ask AI agent` ready-to-paste MCP prompts + CLI copy, and per-step `Do this step myself` takeover (replacing global Manual Mode) [unlocking inline clip/split record edits, non-disputed label overrides, manual clip scoring, custom ONNX/bundle dir overrides, archived run deletion]; disputed labels always human-resolvable without lock; Step 6 filter counts derived from displayed items; self-contained **Activity**, **Agent Tools** (was Tech, with copy command), and **Calibration** drawers with working `Run Calibration`; integrated Step 6 Labeling & Calibration + Step 7/8 Run History; and **Settings** with single-category tabbed navigation ordered human-first starting on always-editable **AI Agents & System**, contextual lock/save controls, and collapsible **Advanced Person Tracker**), the standalone `desktop/` Tauri v2 launcher shell + cross-platform GitHub Actions installer workflow (`.github/workflows/release.yml`), the minimal Python `training/` pipeline (with Label v2 filtering & `label_summary`), and the 9 golden JSON `fixtures/` are in place. **All mockup, demo, placeholder, and synthetic data remains absent** from production code, `bundle/`, `training/artifacts/`, and `workbench_data/project_index.json` (while preserving contract fixtures in `fixtures/`). Agents can now connect over **both** stdio (`motions mcp`, with automatic local workbench startup on first tool call using the shared `org.motions.workbench` data folder) and **Streamable HTTP** (`POST /mcp` inside `motions-workbench`) with all **51 tools**, user-onboarding `initialize` instructions, **3 guided MCP Prompts** (`motions_get_started`, `motions_run_training_pipeline`, `motions_label_reps`), environment readiness checks (`ffmpeg`, cross-platform Python venv), one-click registration across 8 AI agents (`motions mcp status|install|uninstall`), and optional per-user login auto-start (`motions service status|install|uninstall`).
 
 ## What Exists Right Now
@@ -27,6 +27,29 @@
 - `training/` — Minimal CPU PyTorch venv (`.venv`), `pytest` Bridge & Rep Parity + Label Filtering suite, real-data 3-way + MAE trainer (`train_and_eval.py` filtering to `accepted`/`gold` labels, preferring `gold` on test, mapping rubric fault IDs, writing `label_summary`), and ONNX exporter (`export_bundle.py` copying `label_summary` into `manifest.json`).
 - `fixtures/` — 9 golden JSON files shared by Rust and Python (`7` bridge + `splits_golden.json` + `reps_golden.json`).
 - `bundle/` & `training/artifacts/` — **Empty/clean** (ready for real public-dataset runs).
+
+## Verification Results (2026-12-29)
+- **Unified CLI ↔ GUI engine connection (`ADR-020`, 2026-12-29):**
+  - Added `<data_dir>/server.json` atomic discovery (`ServerRecord`, PID-guarded removal, stale cleanup, `ensure_default_server_running`, desktop app detection) in `crates/motions-workbench/src/autostart.rs`.
+  - Added loopback-only `POST /api/shutdown` (`403` non-loopback `Origin`/`Host`, `409` when background jobs active unless `force: true`), enriched `GET /api/health` (`version`, `pid`, `bin_path`, `counts.active_mcp_sessions`), and added graceful shutdown + `ServerRecordGuard` in `run_server`.
+  - Added `motions server status|start|stop|restart`, smart Desktop-first `motions ui` (`--browser` override), `server.json` auto-discovery + `stderr` version-mismatch notice in `crates/motions-cli/src/lib.rs`, unified default `data_dir` (`org.motions.workbench`), safe Desktop App exit (never kills active jobs/MCP sessions) in `desktop/src/main.rs`, and version readout in `ui/app.js`.
+  - `cargo build --workspace --bins` → **OK**.
+  - `cargo clippy --workspace --all-targets -- -D warnings` → **0 warnings, 0 errors**.
+  - `MOTIONS_NO_AUTO_PATH=1 cargo test -p motions-cli` → **all passed** (including `server_discovery_status_stop_and_restart_work_end_to_end`).
+  - `MOTIONS_NO_AUTO_PATH=1 cargo test -p motions-workbench --lib` → **64 passed, 0 failed** (adds `server_record_write_read_and_pid_guarded_remove` and `find_desktop_app_detects_platform_paths`).
+  - `MOTIONS_NO_AUTO_PATH=1 cargo test -p motions-workbench --test api_integration serves_embedded_ui_when_ui_dir_does_not_exist` & `shutdown_endpoint_blocks_active_jobs_unless_forced_and_triggers_notify` → **passed**.
+  - `node --check ui/app.js && bash -n scripts/install.sh && bash -n desktop/prepare-sidecars.sh` → **OK**.
+- **Single self-contained `motions` executable (`ADR-019`, 2026-12-29):**
+  - Inverted `motions-workbench` ↔ `motions-cli` dependencies (`autostart`, `client`, `mcp`, `mcp_install`, `path_install`, `service`, `ExitClass`, `exit_code`, and `set_dotted_key` moved to `motions-workbench` and re-exported by `motions-cli`).
+  - Added `crates/motions-workbench/build.rs` and `src/embedded.rs` (zero new crate deps) embedding `ui/`, `rubrics/*.json`, and `training/*.py` + `requirements.txt` with forward-slash keys, live disk UI override in dev checkouts, embedded UI fallback standalone (`environment.ui_source`), non-destructive rubric seeding, and synced training scripts.
+  - Added `motions_workbench::run_server(ServeOptions)`, `motions serve`, `motions ui` (alias `open`), global `--no-autostart`, universal loopback auto-start on HTTP CLI commands, companion non-zero Windows `.dll` copying in `path_install.rs`, `serve` + `--no-auto-path` service generation in `service.rs`, and updated `desktop/`, `scripts/install.{sh,ps1}`, `.github/workflows/release.yml`, and `ui/app.js`.
+  - `cargo build --workspace --bins` → **OK**.
+  - `cargo clippy --workspace --all-targets -- -D warnings` → **0 warnings, 0 errors**.
+  - `MOTIONS_NO_AUTO_PATH=1 cargo test -p motions-cli` → **all passed** (lib `9/9`, `cli_integration` `1/1`, `drivers_cli_integration` `1/1`, `mcp_integration` `11/11`, including live isolated `single_binary_motions_runs_standalone_with_embedded_ui_and_rubrics` running a copied `motions` binary from an empty dir with no `ui/`, `rubrics/`, `training/`, or `motions-workbench`).
+  - `MOTIONS_NO_AUTO_PATH=1 cargo test -p motions-workbench --lib` → **62 passed, 0 failed** (including embedded asset + materialization, standalone `autostart`, `service`, and Windows `.dll` copy tests).
+  - `MOTIONS_NO_AUTO_PATH=1 cargo test -p motions-workbench --test api_integration serves_embedded_ui_when_ui_dir_does_not_exist` → **1 passed, 0 failed**.
+  - `bash -n scripts/install.sh && bash -n desktop/prepare-sidecars.sh && node --check ui/app.js && python3 -m json.tool desktop/tauri.conf.json` → **OK**.
+  - *Note:* Pre-existing trained model files remain in `bundle/` (untouched), so clean-state `bundle_loaded: false` assertions in full `api_integration` were not re-run.
 
 ## Verification Results (2026-12-28)
 - **Published `v0.0.1-prototype` cross-OS release via GitHub Actions (2026-12-28):**
@@ -87,8 +110,10 @@
 ## How to Run Locally
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-# 1. Start the local workbench (defaults to 127.0.0.1:8765; pass --host 0.0.0.0 for trusted LAN viewing)
-cargo run -p motions-workbench -- --port 8765
+# 1. Open the full browser UI (auto-starts the local server in-process) or run the server directly
+cargo run -p motions-cli -- ui
+cargo run -p motions-cli -- serve --port 8765
+# (Legacy alias still supported in dev checkouts: cargo run -p motions-workbench -- --port 8765)
 
 # 2. Drive the pipeline as an agent via CLI or MCP (stdio or HTTP /mcp)
 cargo run -p motions-cli -- status

@@ -1231,12 +1231,228 @@ fn mcp_binary_autostarts_local_workbench_on_first_tool_call() {
     assert!(
         lines[0]["result"]["instructions"]
             .as_str()
-            .is_some_and(|s| s.contains("auto-start is enabled"))
+            .is_some_and(|s| s.contains("auto-start enabled"))
     );
     assert_eq!(lines[1]["result"]["isError"], json!(false), "{:?}", lines[1]);
     let health = parse_tool_text(&lines[1]);
     assert_eq!(health["ok"], json!(true));
     assert!(data_dir.join("workbench.log").is_file());
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+fn copy_motions_with_dlls(src_bin: &Path, dst_dir: &Path) -> PathBuf {
+    fs::create_dir_all(dst_dir).unwrap();
+    let exe_name = if cfg!(windows) { "motions.exe" } else { "motions" };
+    let dst_bin = dst_dir.join(exe_name);
+    fs::copy(src_bin, &dst_bin).expect("copy motions binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&dst_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&dst_bin, perms).unwrap();
+    }
+    if let Some(src_dir) = src_bin.parent()
+        && let Ok(entries) = fs::read_dir(src_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                && entry.metadata().is_ok_and(|m| m.len() > 0)
+                && let Some(name) = p.file_name()
+            {
+                let _ = fs::copy(&p, dst_dir.join(name));
+            }
+        }
+    }
+    dst_bin
+}
+
+#[test]
+fn single_binary_motions_runs_standalone_with_embedded_ui_and_rubrics() {
+    let src_bin = Path::new(env!("CARGO_BIN_EXE_motions"));
+    let work = temp_workdir("single_binary_solo");
+    let solo_bin_dir = work.join("bin");
+    let solo_bin = copy_motions_with_dlls(src_bin, &solo_bin_dir);
+
+    let data_dir = work.join("data");
+    let empty_cwd = work.join("empty_cwd");
+    fs::create_dir_all(&empty_cwd).unwrap();
+
+    // Reserve a free loopback port, then drop the listener so `motions` auto-starts on it.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let server_url = format!("http://127.0.0.1:{port}");
+
+    // 1. Running `motions status` from an empty directory auto-starts `motions serve`.
+    let status_out = Command::new(&solo_bin)
+        .current_dir(&empty_cwd)
+        .env("MOTIONS_DATA_DIR", &data_dir)
+        .env("MOTIONS_NO_AUTO_PATH", "1")
+        .args(["--server", &server_url, "status"])
+        .output()
+        .expect("run solo motions status");
+
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+    assert!(
+        status_out.status.success(),
+        "solo motions status failed ({}): stdout={status_stdout}\nstderr={status_stderr}",
+        status_out.status
+    );
+    let status_json: Value = serde_json::from_str(&status_stdout).expect("status JSON");
+    assert!(status_json.get("steps").is_some(), "status={status_json}");
+
+    // 2. Verify embedded UI, rubrics, and health endpoint.
+    let http = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build(),
+    );
+    let mut index_resp = http.get(&format!("{server_url}/")).call().expect("GET /");
+    assert_eq!(index_resp.status().as_u16(), 200);
+    let index_html = index_resp.body_mut().read_to_string().unwrap();
+    assert!(index_html.contains("motions"));
+
+    let app_js_resp = http.get(&format!("{server_url}/app.js")).call().expect("GET /app.js");
+    assert_eq!(app_js_resp.status().as_u16(), 200);
+
+    let mut rubrics_resp = http.get(&format!("{server_url}/api/rubrics")).call().expect("GET /api/rubrics");
+    assert_eq!(rubrics_resp.status().as_u16(), 200);
+    let rubrics_json: Value = serde_json::from_str(&rubrics_resp.body_mut().read_to_string().unwrap()).unwrap();
+    let rubrics_count = rubrics_json
+        .as_array()
+        .map(Vec::len)
+        .or_else(|| rubrics_json.get("rubrics").and_then(Value::as_array).map(Vec::len))
+        .unwrap_or(0);
+    assert_eq!(rubrics_count, 3, "rubrics={rubrics_json}");
+
+    let mut health_resp = http.get(&format!("{server_url}/api/health")).call().expect("GET /api/health");
+    assert_eq!(health_resp.status().as_u16(), 200);
+    let health_json: Value = serde_json::from_str(&health_resp.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(health_json["environment"]["ui_source"], "embedded");
+    assert_eq!(health_json["environment"]["training_scripts_ready"], true);
+
+    // 3. `motions ui --no-browser` returns ok + URL cleanly.
+    let ui_out = Command::new(&solo_bin)
+        .current_dir(&empty_cwd)
+        .env("MOTIONS_DATA_DIR", &data_dir)
+        .env("MOTIONS_NO_AUTO_PATH", "1")
+        .args(["--server", &server_url, "ui", "--no-browser"])
+        .output()
+        .expect("run solo motions ui");
+    assert!(ui_out.status.success(), "motions ui failed: {}", String::from_utf8_lossy(&ui_out.stderr));
+    let ui_json: Value = serde_json::from_slice(&ui_out.stdout).expect("ui JSON");
+    assert_eq!(ui_json["ok"], true);
+    assert_eq!(ui_json["browser_opened"], false);
+    assert_eq!(ui_json["url"], server_url);
+
+    // Gracefully stop the spawned `motions serve` process (fallback kill if needed).
+    let stopped_cleanly = Command::new(&solo_bin)
+        .current_dir(&empty_cwd)
+        .env("MOTIONS_DATA_DIR", &data_dir)
+        .env("MOTIONS_NO_AUTO_PATH", "1")
+        .args(["--server", &server_url, "server", "stop"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !stopped_cleanly
+        && let Some(pid_str) = status_stderr
+            .split("pid=")
+            .nth(1)
+            .and_then(|s| s.split([',', ')']).next())
+        && let Ok(pid) = pid_str.trim().parse::<u32>()
+    {
+        #[cfg(unix)]
+        let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+    }
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn server_discovery_status_stop_and_restart_work_end_to_end() {
+    let src_bin = Path::new(env!("CARGO_BIN_EXE_motions"));
+    let work = temp_workdir("server_discovery_e2e");
+    let solo_bin_dir = work.join("bin");
+    let solo_bin = copy_motions_with_dlls(src_bin, &solo_bin_dir);
+
+    let data_dir = work.join("data");
+    let empty_cwd = work.join("empty_cwd");
+    fs::create_dir_all(&empty_cwd).unwrap();
+
+    let port1 = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let port2 = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let run = |args: &[&str]| -> Value {
+        let out = Command::new(&solo_bin)
+            .current_dir(&empty_cwd)
+            .env("MOTIONS_DATA_DIR", &data_dir)
+            .env("MOTIONS_NO_AUTO_PATH", "1")
+            .args(args)
+            .output()
+            .expect("run motions");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "motions {:?} failed ({}): stdout={stdout}\nstderr={stderr}",
+            args,
+            out.status
+        );
+        serde_json::from_str(&stdout).expect("JSON stdout")
+    };
+
+    // 1. Start on a non-default port; server.json is written.
+    let port1_s = port1.to_string();
+    let start = run(&["server", "start", "--port", &port1_s]);
+    assert_eq!(start["ok"], true);
+    assert_eq!(start["started"], true);
+    let pid1 = start["pid"].as_u64().expect("pid1");
+    assert!(data_dir.join("server.json").is_file());
+
+    // 2. `motions server status` (no --server!) discovers the running engine via server.json.
+    let st = run(&["server", "status"]);
+    assert_eq!(st["running"], true);
+    assert_eq!(st["source"], "server.json");
+    assert_eq!(st["url"], format!("http://127.0.0.1:{port1}"));
+    assert_eq!(st["version_mismatch"], false);
+
+    // 3. Plain `motions status` (no --server!) also auto-discovers the non-default port.
+    let pipe = run(&["status"]);
+    assert!(pipe.get("steps").is_some(), "pipe={pipe}");
+
+    // 4. Restart onto a second port -> new PID, updated server.json.
+    let port2_s = port2.to_string();
+    let restarted = run(&["server", "restart", "--port", &port2_s]);
+    assert_eq!(restarted["ok"], true);
+    assert_eq!(restarted["restarted"], true);
+    assert_eq!(restarted["url"], format!("http://127.0.0.1:{port2}"));
+    let pid2 = restarted["pid"].as_u64().expect("pid2");
+    assert_ne!(pid1, pid2);
+
+    // 5. Stop gracefully -> removes server.json and status reports running: false.
+    let stopped = run(&["server", "stop"]);
+    assert_eq!(stopped["ok"], true);
+    assert_eq!(stopped["stopped"], true);
+    assert!(!data_dir.join("server.json").exists());
+
+    let port2_url = format!("http://127.0.0.1:{port2}");
+    let st_after = run(&["--server", &port2_url, "server", "status"]);
+    assert_eq!(st_after["running"], false);
 
     let _ = fs::remove_dir_all(&work);
 }
