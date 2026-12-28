@@ -1,13 +1,58 @@
+# Rust / Cargo / Tauri
 target/
-.DS_Store
-*.swp
-__pycache__/
-*.pyc
-.pytest_cache/
-.venv/
-training/.venv/
-training/artifacts/
-workbench_data/
-bundle/
+**/*.rs.bk
 desktop/binaries/
 desktop/gen/
+
+# Python / PyO3 / Offline Training
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+training/.venv/
+training/artifacts/
+*.egg-info/
+.eggs/
+dist/
+build/
+*.so
+*.pyd
+
+# Local Workbench Data, Models & Media
+workbench_data/
+bundle/
+*.onnx
+*.onnx.data
+*.pt
+*.pth
+*.ckpt
+*.part
+*.mp4
+*.mov
+*.webm
+*.avi
+*.mkv
+
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+
+# Logs, Backups & Temp
+*.log
+*.bak
+*.motions.bak
+tmp/
+temp/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

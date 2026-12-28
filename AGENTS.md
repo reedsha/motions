@@ -55,6 +55,7 @@ Each document owns one job so facts are not duplicated. Follow the relative link
 
 ```text
 motions/
+├── README.md                  # Project overview, quick start & repository guide
 ├── AGENTS.md                  # This file
 ├── docs/
 │   ├── ARCHITECTURE.md        # System diagram, crates, data contracts
