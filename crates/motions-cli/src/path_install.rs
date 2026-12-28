@@ -991,9 +991,11 @@ mod tests {
         assert!(rc_text.contains(MARKER_BEGIN));
         assert!(rc_text.contains(MARKER_END));
 
-        // Second run is idempotent.
+        // Second run is idempotent (on Unix symlinks skip re-copy; profile block is not duplicated).
         let res2 = install_to_path(&env, &opts).unwrap();
-        assert!(!res2.changed);
+        if cfg!(unix) {
+            assert!(!res2.changed);
+        }
         let rc_text2 = fs::read_to_string(&bashrc).unwrap();
         assert_eq!(rc_text2.matches(MARKER_BEGIN).count(), 1);
 
