@@ -29,6 +29,14 @@
 - `bundle/` & `training/artifacts/` — **Empty/clean** (ready for real public-dataset runs).
 
 ## Verification Results (2026-12-28)
+- **Published `v0.0.1-prototype` cross-OS release via GitHub Actions (2026-12-28):**
+  - Run `52304784345` on commit `c505220` / tag `v0.0.1-prototype` — **all 4 jobs passed**:
+    - `Test & Build (linux-x86_64)` (`ubuntu-24.04`, `6m45s`): `.deb`, `.AppImage`, `motions-cli-linux-x86_64.tar.gz`.
+    - `Test & Build (macos-arm64)` (`macos-15`, `14m30s`): `aarch64.dmg`, `motions-cli-macos-arm64.tar.gz`.
+    - `Test & Build (windows-x86_64)` (`windows-latest`, `17m28s`): `x64_en-US.msi`, `x64-setup.exe`, `motions-cli-windows-x86_64.zip`.
+    - `Publish GitHub Release` (`24s`): generated `SHA256SUMS.txt` and published pre-release at `https://github.com/reedsha/motions/releases/tag/v0.0.1-prototype` (9 assets total).
+  - *Note:* macOS prebuilt binaries currently target Apple Silicon (`arm64`) only because `ort-sys 2.0.0-rc.15` does not ship prebuilt binaries for Intel Macs (`x86_64-apple-darwin`).
+  - CI fixes completed during release: native `git clone` for SHA-256 repo checkout compatibility, `ubuntu-24.04` + `libayatana-appindicator3-dev` for `ort-sys` / Tauri v2, Windows pipe-inheritance fix in `mcp_integration.rs`, Tauri v2 `bundle.resources` mapping fixes in `desktop/tauri.conf.json`, static `ffmpeg` + `ffprobe` downloads on macOS (avoiding Homebrew source builds), and filtering 0-byte `DirectML.dll` stubs on Windows.
 - **Cross-platform release prep for `v0.0.1-prototype` (2026-12-28):**
   - Fixed cross-OS Rust lint/test issues in `crates/motions-cli/src/path_install.rs` (removed needless `return` on Windows, OS-aware method/path/sidecar assertions) and `crates/motions-workbench/tests/agentic_e2e.rs` (Windows `motions.exe` lookup + graceful skip of Python training sub-step when `training/.venv` is absent).
   - Set workspace and desktop crate versions to `0.0.1-prototype`; kept `desktop/tauri.conf.json` numeric `0.0.1` so Windows WiX/MSI bundling succeeds.
