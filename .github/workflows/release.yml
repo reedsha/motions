@@ -15,7 +15,16 @@ jobs:
         os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          rm -rf .git
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git clone --depth 1 --branch "$REF_NAME" "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" .
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,7 +76,16 @@ jobs:
             targets: ""
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          rm -rf .git
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git clone --depth 1 --branch "$REF_NAME" "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" .
 
       - uses: dtolnay/rust-toolchain@stable
         with:
