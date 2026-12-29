@@ -15,6 +15,7 @@ pub mod routes;
 pub mod rubrics;
 pub mod service;
 pub mod state;
+pub mod updater;
 
 pub use autolabel::{
     AutolabelRequest, LlmProvider, PROMPT_VERSION, build_label_prompt, extract_submit_request,

@@ -684,7 +684,7 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
     .await;
     assert!(notif.starts_with("HTTP/1.1 202"), "notif={notif}");
 
-    // 7. POST /mcp tools/list returns all 51 tools & prompts/list returns 3 prompts
+    // 7. POST /mcp tools/list returns all 58 tools & prompts/list returns 3 prompts
     let tools = json_body(
         &raw_http(
             addr,
@@ -695,7 +695,7 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
         )
         .await,
     );
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 51);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 58);
 
     let prompts = json_body(
         &raw_http(
@@ -904,6 +904,289 @@ async fn testing_videos_stay_isolated_from_training_pipeline() {
 
     server.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn updates_status_check_prefs_and_dry_run_apply_work_against_mock_release_server() {
+    use axum::routing::get;
+
+    let work = std::env::temp_dir().join(format!(
+        "motions_updates_api_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    let data_dir = work.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Local mock GitHub Releases endpoint returning a newer version + SHA256SUMS.txt.
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+    let archive_name = if cfg!(target_os = "macos") {
+        "motions-cli-macos-arm64.tar.gz"
+    } else if cfg!(windows) {
+        "motions-cli-windows-x86_64.zip"
+    } else {
+        "motions-cli-linux-x86_64.tar.gz"
+    };
+    let good_sha = "f".repeat(64);
+    let sums_body = format!("{good_sha}  {archive_name}\n");
+    let rel_json = json!({
+        "tag_name": "v9.9.9",
+        "name": "motions-lab v9.9.9",
+        "html_url": format!("{mock_base}/tag/v9.9.9"),
+        "body": "Mock release notes",
+        "published_at": "2026-12-29T00:00:00Z",
+        "prerelease": false,
+        "assets": [
+            { "name": archive_name, "browser_download_url": format!("{mock_base}/dl/{archive_name}"), "size": 1234 },
+            { "name": "SHA256SUMS.txt", "browser_download_url": format!("{mock_base}/dl/SHA256SUMS.txt"), "size": 80 }
+        ]
+    });
+    let mock_app = axum::Router::new()
+        .route("/releases/latest", get({ let r = rel_json.clone(); move || async move { axum::Json(r) } }))
+        .route("/dl/SHA256SUMS.txt", get({ let s = sums_body.clone(); move || async move { s } }));
+    let mock_server = tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
+
+    // Seed cache via race-free helper so test never needs process-global env mutation.
+    let seeded = tokio::task::spawn_blocking({
+        let d = data_dir.clone();
+        let u = mock_base.clone();
+        move || motions_workbench::updater::check_for_updates_with_url(&d, true, Some(&u))
+    })
+    .await
+    .unwrap();
+    assert!(seeded.update_available);
+
+    let root = repo_root();
+    let state = AppState::new(root.clone(), data_dir.clone(), root.join("ui"), work.join("bundle")).unwrap();
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (code, st_text) = tokio::task::spawn_blocking(move || {
+        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
+        let mut r = agent.get(&format!("http://{addr}/api/updates/status")).call().unwrap();
+        let c = r.status().as_u16();
+        let t = r.body_mut().read_to_string().unwrap();
+        (c, t)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    let st: serde_json::Value = serde_json::from_str(&st_text).unwrap();
+    assert_eq!(st["latest_tag"], json!("v9.9.9"));
+    assert_eq!(st["update_available"], json!(true));
+    assert_eq!(st["checksums_available"], json!(true));
+
+    // Toggle prefs (disable auto_check + dismiss v9.9.9).
+    let (code, prefs_text) = tokio::task::spawn_blocking(move || {
+        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
+        let mut r = agent
+            .put(&format!("http://{addr}/api/updates/prefs"))
+            .header("Content-Type", "application/json")
+            .send(r#"{"auto_check":false,"dismissed_version":"v9.9.9"}"#.as_bytes())
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    let prefs: serde_json::Value = serde_json::from_str(&prefs_text).unwrap();
+    assert_eq!(prefs["auto_check"], json!(false));
+    assert_eq!(prefs["dismissed_version"], json!("v9.9.9"));
+
+    // Dry-run apply via race-free helper verifies SHA256SUMS.txt parsing without writing files.
+    let dry = tokio::task::spawn_blocking({
+        let d = data_dir.clone();
+        let u = mock_base.clone();
+        move || {
+            motions_workbench::updater::apply_update_with_url(
+                &d,
+                &motions_workbench::updater::ApplyUpdateOptions {
+                    target: "cli".into(),
+                    dry_run: true,
+                    ..motions_workbench::updater::ApplyUpdateOptions::default()
+                },
+                Some(&u),
+                |_, _| {},
+                || false,
+            )
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(dry.dry_run && dry.action_taken == "dry_run" && dry.sha256 == good_sha);
+
+    server.abort();
+    mock_server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn testing_videos_import_and_evaluate_enforce_isolation_and_no_fallback() {
+    use motions_core::{CoordinateSpace, DotTable, DotTableFrame, DotTableHeader, Keypoint, SkeletonId};
+    use motions_inference::write_dot_table;
+
+    let work = std::env::temp_dir().join(format!(
+        "motions_testing_import_eval_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let sample_mp4 = work.join("local_test.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:r=10:d=0.4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            sample_mp4.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("ffmpeg must be installed");
+    assert!(status.success());
+
+    let root = repo_root();
+    let data_dir = work.join("data");
+    let bundle_dir = work.join("empty_bundle");
+    let state = AppState::new(root.clone(), data_dir.clone(), root.join("ui"), bundle_dir).unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let post_json = |path: String, body: serde_json::Value| {
+        let url = format!("http://{addr}{path}");
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .build(),
+            );
+            let mut resp = agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .send(body.to_string().as_bytes())
+                .unwrap();
+            let code = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            (code, serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text)))
+        })
+    };
+
+    // Missing file -> 400.
+    let (code, _) = post_json(
+        "/api/testing/videos/import".to_string(),
+        json!({ "path": work.join("missing.mp4").display().to_string() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 400);
+
+    // Valid import copies into testing_videos/ without touching Training videos.
+    let (code, created) = post_json(
+        "/api/testing/videos/import".to_string(),
+        json!({ "path": sample_mp4.display().to_string(), "exercise_id": "squat" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "{created}");
+    let vid = created["video_id"].as_str().unwrap().to_string();
+    let copied = PathBuf::from(created["local_path"].as_str().unwrap());
+    assert!(copied.is_file() && copied != sample_mp4);
+    assert!(state.index.read().await.videos.is_empty());
+
+    // Evaluating before dot extraction -> 400.
+    let (code, _) = post_json(
+        format!("/api/testing/videos/{vid}/evaluate"),
+        json!({ "engine": "baseline" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 400);
+
+    // Attach a minimal dot table to exercise ONNX no-fallback & baseline evaluation.
+    let dot_path = data_dir.join("testing_dots").join(format!("{vid}.json"));
+    std::fs::create_dir_all(dot_path.parent().unwrap()).unwrap();
+    let kp = Keypoint { x: 80.0, y: 60.0, score: 0.9 };
+    let frames: Vec<DotTableFrame> = (0..10)
+        .map(|i| DotTableFrame {
+            frame_index: i as u64,
+            timestamp_ms: i as u64 * 100,
+            person_bbox: None,
+            keypoints: vec![kp; 17],
+        })
+        .collect();
+    let table = DotTable {
+        header: DotTableHeader {
+            video_id: vid.clone(),
+            person_id: "testing_sandbox".to_string(),
+            source_fps: 10.0,
+            width: 160,
+            height: 120,
+            duration_ms: 1000,
+            skeleton_id: SkeletonId::Coco17,
+            joint_names: SkeletonId::Coco17.joint_names().iter().map(|s| (*s).to_string()).collect(),
+            coordinate_space: CoordinateSpace::Pixels,
+            pose_model_id: "test_pose".to_string(),
+            pose_model_version: "1.0.0".to_string(),
+            pose_model_sha256: "0".repeat(64),
+            detector_model_id: None,
+            detector_model_sha256: None,
+        },
+        frames,
+    };
+    write_dot_table(&dot_path, &table).unwrap();
+    {
+        let mut idx = state.index.write().await;
+        idx.testing_videos[0].dot_table_path = Some(dot_path.display().to_string());
+    }
+
+    // engine="onnx" with no bundle loaded MUST return 400 (no silent fallback!).
+    let (code, err_val) = post_json(
+        format!("/api/testing/videos/{vid}/evaluate"),
+        json!({ "engine": "onnx" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 400, "{err_val}");
+
+    // engine="baseline" succeeds with structured evaluation summary.
+    let (code, eval_val) = post_json(
+        format!("/api/testing/videos/{vid}/evaluate"),
+        json!({ "engine": "baseline" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "{eval_val}");
+    assert_eq!(eval_val["video_id"], json!(vid));
+    assert_eq!(eval_val["engine"], json!("baseline"));
+    assert_eq!(eval_val["total_frames"], json!(10));
+    assert!(eval_val["evaluated_windows"].as_u64().unwrap() >= 1);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[tokio::test]

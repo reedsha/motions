@@ -15,8 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use motions_core::{
-    AngleRuleEvaluator, CoordinateSpace, DotTableFrame, ExerciseId, SkeletonId, Split,
-    assign_person_splits, build_window,
+    AngleRuleEvaluator, BridgeBuffer, CoordinateSpace, DotTableFrame, ExerciseId, SkeletonId,
+    Split, assign_person_splits, build_window,
 };
 use motions_inference::{
     OneStageFormat, OneStageOnnxPoseBackend, extract_dot_table, inspect_onnx_input_size,
@@ -73,6 +73,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/path/status", get(get_path_status))
         .route("/api/path/install", post(install_cli_path))
         .route("/api/path/uninstall", post(uninstall_cli_path))
+        .route("/api/updates/status", get(get_update_status))
+        .route("/api/updates/check", post(check_updates_now))
+        .route("/api/updates/apply", post(start_update_apply_job))
+        .route("/api/updates/prefs", put(put_update_prefs))
         .route("/api/pipeline/status", get(get_pipeline_status))
         .route("/api/index", get(get_index))
         .route("/api/videos", get(list_videos))
@@ -87,6 +91,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/videos/{id}/dots", get(get_video_dots))
         .route("/api/videos/{id}/dots/summary", get(get_video_dots_summary))
         .route("/api/testing/videos", get(list_testing_videos))
+        .route("/api/testing/videos/import", post(import_testing_video))
         .route(
             "/api/testing/videos/upload",
             post(upload_testing_video)
@@ -96,6 +101,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/testing/videos/{id}/stream", get(stream_testing_video))
         .route("/api/testing/videos/{id}/dots", get(get_testing_video_dots))
         .route("/api/testing/videos/{id}/extract", post(start_testing_extract_job))
+        .route("/api/testing/videos/{id}/evaluate", post(evaluate_testing_video))
         .route("/api/splits/auto", post(auto_assign_splits))
         .route("/api/splits/lock", post(lock_splits))
         .route("/api/jobs/reps", post(start_reps_job))
@@ -301,11 +307,14 @@ async fn health(
     let training_scripts_ready = state.repo_root.join("training").join("train_and_eval.py").is_file()
         && state.repo_root.join("training").join("export_bundle.py").is_file();
     let path_env = crate::path_install::PathEnv::current();
-    let path_st = crate::path_install::path_status(&path_env, None);
+    let near_cli = crate::path_install::find_motions_binary_near_current_exe();
+    let path_st = crate::path_install::path_status(&path_env, near_cli.as_deref());
+    let cli_available = path_st.cli_available;
     let motions_cli_path = path_st
         .resolved_on_path
         .clone()
-        .or_else(|| path_st.managed_installed.then(|| path_st.managed_target.clone()));
+        .or_else(|| path_st.managed_installed.then(|| path_st.managed_target.clone()))
+        .or_else(|| near_cli.as_ref().map(|p| p.display().to_string()));
     let active_mcp_sessions = state.mcp_sessions.lock().map(|s| s.len()).unwrap_or(0);
     let bin_path = std::env::current_exe()
         .ok()
@@ -342,8 +351,11 @@ async fn health(
             "python_path": python_training_ready.then(|| python_path.display().to_string()),
             "training_scripts_ready": training_scripts_ready,
             "motions_cli_on_path": path_st.on_path,
+            "motions_cli_available": cli_available,
             "motions_cli_in_current_path": path_st.in_current_path,
             "motions_cli_path": motions_cli_path,
+            "default_mcp_transport": default_mcp_transport(cli_available),
+            "server_kind": if is_running_from_cli_binary() { "cli" } else { "desktop" },
             "data_dir": state.data_dir.display().to_string(),
             "bundle_dir": state.bundle_dir.display().to_string(),
             "mcp_http_url": mcp_http_url,
@@ -404,44 +416,28 @@ async fn shutdown_server(
     .into_response()
 }
 
-fn resolve_motions_cli_path() -> String {
-    if let Ok(current_exe) = std::env::current_exe() {
-        let canonical = fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
-        if crate::path_install::is_valid_motions_cli_binary(&canonical) {
-            return canonical.display().to_string();
-        }
-        if crate::path_install::is_valid_motions_cli_binary(&current_exe) {
-            return current_exe.display().to_string();
-        }
-    }
-    let exe_name = if cfg!(windows) {
-        "motions.exe"
+fn is_running_from_cli_binary() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|p| crate::autostart::is_motions_cli_executable(&p))
+}
+
+fn installed_motions_cli_path() -> Option<String> {
+    let env = crate::path_install::PathEnv::current();
+    crate::path_install::find_installed_motions_cli_binary(&env)
+        .map(|p| p.display().to_string())
+}
+
+fn default_mcp_transport(cli_available: bool) -> &'static str {
+    if is_running_from_cli_binary() && cli_available {
+        "stdio"
     } else {
-        "motions"
-    };
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(dir) = current_exe.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.is_file() {
-            return sibling.display().to_string();
-        }
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let candidate = entry.path();
-                if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
-                    && name.starts_with("motions-")
-                    && !name.starts_with("motions-workbench")
-                    && !name.starts_with("motions-infer")
-                    && (!cfg!(windows) || name.ends_with(".exe"))
-                    && candidate.is_file()
-                {
-                    return candidate.display().to_string();
-                }
-            }
-        }
+        "http"
     }
-    crate::mcp_install::resolve_motions_binary()
+}
+
+fn resolve_motions_cli_path() -> String {
+    installed_motions_cli_path().unwrap_or_else(crate::mcp_install::resolve_motions_binary)
 }
 
 async fn get_mcp_config(headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -453,6 +449,8 @@ async fn get_mcp_config(headers: axum::http::HeaderMap) -> impl IntoResponse {
         .unwrap_or("127.0.0.1:8765");
     let server_url = format!("http://{host}");
     let mcp_http_url = format!("{server_url}/mcp");
+    let cli_available = installed_motions_cli_path().is_some();
+    let default_transport = default_mcp_transport(cli_available);
     let motions_bin = resolve_motions_cli_path();
     let args = vec![
         "mcp".to_string(),
@@ -482,6 +480,8 @@ async fn get_mcp_config(headers: axum::http::HeaderMap) -> impl IntoResponse {
         "server_url": server_url,
         "mcp_http_url": mcp_http_url,
         "motions_bin": motions_bin,
+        "cli_available": cli_available,
+        "default_transport": default_transport,
         "autostart": true,
         "args": args,
         "command_line": command_line,
@@ -705,9 +705,13 @@ async fn get_mcp_clients(headers: axum::http::HeaderMap) -> impl IntoResponse {
     let clients = crate::mcp_install::list_client_statuses(&env);
     let detected_count = clients.iter().filter(|c| c.detected).count();
     let installed_count = clients.iter().filter(|c| c.installed).count();
+    let cli_available = installed_motions_cli_path().is_some();
+    let default_transport = default_mcp_transport(cli_available);
     Json(serde_json::json!({
         "os": env.os,
         "motions_bin": resolve_motions_cli_path(),
+        "cli_available": cli_available,
+        "default_transport": default_transport,
         "server_url": server_url,
         "mcp_http_url": format!("{server_url}/mcp"),
         "detected_count": detected_count,
@@ -727,13 +731,21 @@ async fn install_mcp_clients(
         .filter(|h| !h.is_empty())
         .unwrap_or("127.0.0.1:8765");
     let server_url = format!("http://{host}");
-    let transport_raw = req.transport.as_deref().unwrap_or("stdio");
+    let cli_available = installed_motions_cli_path().is_some();
+    let default_tr = default_mcp_transport(cli_available);
+    let transport_raw = req.transport.as_deref().unwrap_or(default_tr);
     let Some(transport) = crate::mcp_install::McpTransport::parse(transport_raw) else {
         return json_err(
             StatusCode::BAD_REQUEST,
             format!("invalid transport '{transport_raw}' (expected 'stdio' or 'http')"),
         );
     };
+    if transport == crate::mcp_install::McpTransport::Stdio && !cli_available {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Stdio MCP requires the standalone `motions` CLI. Download the CLI from GitHub Releases or use Streamable HTTP (/mcp).",
+        );
+    }
     let env = crate::mcp_install::PlatformEnv::current();
     let selected = match crate::mcp_install::select_target_clients(
         &env,
@@ -748,6 +760,7 @@ async fn install_mcp_clients(
         motions_bin: resolve_motions_cli_path(),
         server_url: server_url.clone(),
         transport,
+        cli_available,
     };
     let results: Vec<_> = selected
         .iter()
@@ -871,14 +884,22 @@ struct PathActionReq {
 
 async fn get_path_status() -> impl IntoResponse {
     let env = crate::path_install::PathEnv::current();
-    let status = crate::path_install::path_status(&env, None);
+    let near = crate::path_install::find_motions_binary_near_current_exe();
+    let status = crate::path_install::path_status(&env, near.as_deref());
     Json(status)
 }
 
 async fn install_cli_path(body: Option<Json<PathActionReq>>) -> Response {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let env = crate::path_install::PathEnv::current();
-    let source_bin = crate::path_install::find_motions_binary_near_current_exe();
+    let source_bin = crate::path_install::find_motions_binary_near_current_exe()
+        .or_else(|| crate::path_install::find_installed_motions_cli_binary(&env));
+    if source_bin.is_none() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "The standalone motions CLI is not installed on this machine. Download motions-cli from GitHub Releases to enable terminal commands.",
+        );
+    }
     let opts = crate::path_install::PathOptions {
         source_bin,
         auto_mode: false,
@@ -905,6 +926,226 @@ async fn uninstall_cli_path(body: Option<Json<PathActionReq>>) -> Response {
         Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+static UPDATE_BG_CHECK_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn get_update_status(State(state): State<AppState>) -> impl IntoResponse {
+    let data_dir = state.data_dir.clone();
+    let (status, is_stale) = crate::updater::get_cached_status(&data_dir);
+    if is_stale
+        && status.auto_check
+        && !crate::updater::auto_check_disabled_by_env()
+        && UPDATE_BG_CHECK_RUNNING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        let bg_dir = data_dir;
+        tokio::task::spawn_blocking(move || {
+            let _ = crate::updater::check_for_updates(&bg_dir, false);
+            UPDATE_BG_CHECK_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+    Json(status)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CheckUpdatesReq {
+    #[serde(default = "default_true_bool")]
+    force: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+async fn check_updates_now(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: CheckUpdatesReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CheckUpdatesReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+        }
+    };
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::updater::check_for_updates(&data_dir, req.force)).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdatePrefsReq {
+    #[serde(default)]
+    auto_check: Option<bool>,
+    #[serde(default)]
+    dismissed_version: Option<String>,
+    #[serde(default)]
+    clear_dismissed: Option<bool>,
+}
+
+async fn put_update_prefs(
+    State(state): State<AppState>,
+    payload: Result<Json<UpdatePrefsReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    };
+    let dismissed_opt = if req.clear_dismissed == Some(true) {
+        Some(None)
+    } else {
+        req.dismissed_version.map(Some)
+    };
+    match crate::updater::update_prefs(&state.data_dir, req.auto_check, dismissed_opt) {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApplyUpdateReq {
+    #[serde(default = "default_update_target")]
+    target: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    launch_installer: Option<bool>,
+    #[serde(default)]
+    target_cli_path: Option<String>,
+}
+
+fn default_update_target() -> String {
+    "auto".to_string()
+}
+
+async fn start_update_apply_job(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: ApplyUpdateReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ApplyUpdateReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+        }
+    };
+    let opts = crate::updater::ApplyUpdateOptions {
+        target: req.target.clone(),
+        version: req.version,
+        dry_run: req.dry_run,
+        launch_installer: req.launch_installer.unwrap_or(true),
+        target_cli_path: req.target_cli_path.map(PathBuf::from),
+    };
+    if opts.dry_run {
+        let data_dir = state.data_dir.clone();
+        return match tokio::task::spawn_blocking(move || {
+            crate::updater::apply_update(&data_dir, &opts, |_, _| {}, || false)
+        })
+        .await
+        {
+            Ok(Ok(res)) => Json(res).into_response(),
+            Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+            Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+
+    let (job_id, scope_guard) = match state
+        .try_create_exclusive_job("update_install", "update:install".to_string())
+        .await
+    {
+        Ok(pair) => pair,
+        Err(active_job_id) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("An update is already running (job_id: {active_job_id})"),
+                    "active_job_id": active_job_id,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let state_bg = state.clone();
+    let job_id_bg = job_id.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::spawn(async move {
+        let cancel = scope_guard.cancel_handle();
+        let _guard = scope_guard;
+        state_bg
+            .push_job_log(
+                &job_id_bg,
+                JobStatus::Running,
+                0.05,
+                "Preparing software update".to_string(),
+            )
+            .await;
+        let rt = tokio::runtime::Handle::current();
+        let s_prog = state_bg.clone();
+        let j_prog = job_id_bg.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut last_bucket: i32 = -1;
+            crate::updater::apply_update(
+                &data_dir,
+                &opts,
+                |frac, msg| {
+                    let bucket = (frac * 20.0) as i32;
+                    if bucket != last_bucket || frac >= 1.0 {
+                        last_bucket = bucket;
+                        let s = s_prog.clone();
+                        let j = j_prog.clone();
+                        let m = msg.to_string();
+                        rt.block_on(async move {
+                            s.push_job_log(&j, JobStatus::Running, frac, m).await;
+                        });
+                    }
+                },
+                || cancel.is_cancelled(),
+            )
+        })
+        .await;
+
+        match res {
+            Ok(Ok(outcome)) => {
+                let msg = outcome.next_step.clone();
+                if let Ok(stats) = serde_json::to_value(&outcome) {
+                    state_bg.set_job_stats(&job_id_bg, stats).await;
+                }
+                state_bg
+                    .push_job_log(&job_id_bg, JobStatus::Succeeded, 1.0, msg)
+                    .await;
+            }
+            Ok(Err(e)) => {
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+            }
+            Err(e) => {
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+            }
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "job_id": job_id,
+            "target": req.target,
+        })),
+    )
+        .into_response()
 }
 
 async fn get_index(State(state): State<AppState>) -> impl IntoResponse {
@@ -1995,6 +2236,281 @@ async fn list_testing_videos(State(state): State<AppState>) -> impl IntoResponse
         "total": idx.testing_videos.len(),
         "videos": idx.testing_videos,
     }))
+}
+
+fn default_testing_exercise() -> String {
+    "squat".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportTestingVideoRequest {
+    path: String,
+    #[serde(default = "default_testing_exercise")]
+    exercise_id: String,
+}
+
+fn next_testing_video_id(existing: &[TestingVideoEntry]) -> String {
+    let base = now_ms();
+    let mut candidate = format!("testvid_{base}");
+    let mut suffix: u64 = 1;
+    while existing.iter().any(|v| v.video_id == candidate) {
+        candidate = format!("testvid_{base}_{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+async fn import_testing_video(
+    State(state): State<AppState>,
+    payload: Result<Json<ImportTestingVideoRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    };
+    let path_trimmed = req.path.trim();
+    if path_trimmed.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let src_path = PathBuf::from(path_trimmed);
+    if !src_path.is_file() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("video file not found: {}", src_path.display()),
+        );
+    }
+    let exercise_id = if req.exercise_id.trim().is_empty() {
+        default_testing_exercise()
+    } else {
+        req.exercise_id.trim().to_string()
+    };
+    let meta = match probe_video(&src_path) {
+        Ok(m) => m,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid video file: {e}")),
+    };
+    let filename = src_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip.mp4")
+        .replace(['/', '\\'], "_");
+    let testing_dir = state.data_dir.join("testing_videos");
+    if let Err(e) = fs::create_dir_all(&testing_dir) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let dst = testing_dir.join(format!("{}_{}", now_ms(), filename));
+    if let Err(e) = fs::copy(&src_path, &dst) {
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to copy testing video into sandbox: {e}"),
+        );
+    }
+
+    let mut idx = state.index.write().await;
+    let entry = TestingVideoEntry {
+        video_id: next_testing_video_id(&idx.testing_videos),
+        filename,
+        local_path: dst.display().to_string(),
+        exercise_id,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        duration_ms: meta.duration_ms,
+        dot_table_path: None,
+        uploaded_at_ms: now_ms(),
+    };
+    idx.testing_videos.push(entry.clone());
+    if let Err(e) = idx.save_atomic(&state.index_path) {
+        let _ = fs::remove_file(&dst);
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    (StatusCode::CREATED, Json(entry)).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct EvaluateTestingVideoRequest {
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    exercise_id: Option<String>,
+}
+
+async fn evaluate_testing_video(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: EvaluateTestingVideoRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        EvaluateTestingVideoRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+        }
+    };
+
+    let (entry, default_engine, bridge_cfg) = {
+        let idx = state.index.read().await;
+        let found = idx.testing_videos.iter().find(|v| v.video_id == id).cloned();
+        (
+            found,
+            idx.settings.default_judging_engine.clone(),
+            idx.settings.bridge.clone(),
+        )
+    };
+    let Some(entry) = entry else {
+        return json_err(StatusCode::NOT_FOUND, format!("testing video not found: {id}"));
+    };
+
+    let engine = req
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_engine.as_str())
+        .to_ascii_lowercase();
+    if engine != "onnx" && engine != "baseline" {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid engine '{engine}' (expected 'onnx' or 'baseline')"),
+        );
+    }
+
+    let exercise_id_str = req
+        .exercise_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(entry.exercise_id.as_str())
+        .to_string();
+    let exercise = parse_exercise(&exercise_id_str);
+
+    let Some(dot_path_str) = entry.dot_table_path.clone() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Dot table not extracted yet for this testing video. Run testing extract first.",
+        );
+    };
+    let dot_path = PathBuf::from(&dot_path_str);
+    if !dot_path.is_file() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Dot table file is missing on disk for this testing video. Re-run testing extract.",
+        );
+    }
+
+    let judging = std::sync::Arc::clone(&state.judging);
+    let video_id = entry.video_id.clone();
+    let eval_res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, (StatusCode, String)> {
+        let table = read_dot_table(&dot_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed reading dot table: {e}")))?;
+        let total_frames = table.frames.len();
+        let mut buffer = BridgeBuffer::new(
+            table.header.width,
+            table.header.height,
+            table.header.skeleton_id,
+            table.header.coordinate_space,
+            bridge_cfg,
+        );
+
+        let mut evaluated_windows: usize = 0;
+        let mut not_sure_windows: usize = 0;
+        let mut not_sure_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut max_rep_count: u32 = 0;
+        let mut quality_scores: Vec<f32> = Vec::new();
+        let mut joint_feedback_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut last_phase: Option<String> = None;
+        let mut last_evaluation: Option<serde_json::Value> = None;
+
+        if engine == "onnx" {
+            let mut guard = judging.lock().expect("judging mutex");
+            let Some(backend) = guard.as_mut() else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "No trained ONNX judging bundle is loaded. Complete Training or switch engine to 'baseline' first.".to_string(),
+                ));
+            };
+            backend.reset_counters();
+            for frame in table.frames {
+                buffer.push(frame);
+                if let Some(window) = buffer.build_latest(None) {
+                    let out = backend
+                        .evaluate_window(exercise, &window)
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    evaluated_windows += 1;
+                    max_rep_count = max_rep_count.max(out.rep_count);
+                    if !out.not_sure_reasons.is_empty() {
+                        not_sure_windows += 1;
+                        for r in &out.not_sure_reasons {
+                            *not_sure_reason_counts.entry(format!("{r:?}")).or_insert(0) += 1;
+                        }
+                    } else if let Some(q) = out.quality_score {
+                        quality_scores.push(q);
+                    }
+                    for fb in &out.joint_feedback {
+                        *joint_feedback_counts.entry(fb.joint_name.clone()).or_insert(0) += 1;
+                    }
+                    last_phase = Some(out.phase_label.clone());
+                    last_evaluation = serde_json::to_value(&out).ok();
+                }
+            }
+        } else {
+            let mut eval = AngleRuleEvaluator::new(exercise);
+            for frame in table.frames {
+                buffer.push(frame);
+                if let Some(window) = buffer.build_latest(None) {
+                    let out = eval.evaluate_window(&window);
+                    evaluated_windows += 1;
+                    max_rep_count = max_rep_count.max(out.rep_count);
+                    if !out.not_sure_reasons.is_empty() {
+                        not_sure_windows += 1;
+                        for r in &out.not_sure_reasons {
+                            *not_sure_reason_counts.entry(format!("{r:?}")).or_insert(0) += 1;
+                        }
+                    } else if let Some(q) = out.quality_score {
+                        quality_scores.push(q);
+                    }
+                    for fb in &out.joint_feedback {
+                        *joint_feedback_counts.entry(fb.joint_name.clone()).or_insert(0) += 1;
+                    }
+                    last_phase = Some(out.phase_label.clone());
+                    last_evaluation = serde_json::to_value(&out).ok();
+                }
+            }
+        }
+
+        let (avg_quality_score, min_quality_score, max_quality_score) = if quality_scores.is_empty() {
+            (None, None, None)
+        } else {
+            let sum: f32 = quality_scores.iter().copied().sum();
+            let min = quality_scores.iter().copied().fold(f32::INFINITY, f32::min);
+            let max = quality_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            (Some(sum / quality_scores.len() as f32), Some(min), Some(max))
+        };
+
+        Ok(serde_json::json!({
+            "video_id": video_id,
+            "exercise_id": exercise_id_str,
+            "engine": engine,
+            "total_frames": total_frames,
+            "evaluated_windows": evaluated_windows,
+            "rep_count": max_rep_count,
+            "avg_quality_score": avg_quality_score,
+            "min_quality_score": min_quality_score,
+            "max_quality_score": max_quality_score,
+            "not_sure_windows": not_sure_windows,
+            "not_sure_reason_counts": not_sure_reason_counts,
+            "last_phase": last_phase,
+            "joint_feedback_counts": joint_feedback_counts,
+            "last_evaluation": last_evaluation,
+        }))
+    })
+    .await;
+
+    match eval_res {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        Ok(Err((status, msg))) => json_err(status, msg),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn upload_testing_video(
@@ -5809,6 +6325,9 @@ pub fn classify_activity(
         ("DELETE", ["api", "videos", id]) => {
             (Some("videos"), None, format!("Deleted video {id}"))
         }
+        ("POST", ["api", "testing", "videos", "import"]) => {
+            (None, None, "Imported testing clip (Testing only)".to_string())
+        }
         ("POST", ["api", "testing", "videos", "upload"]) => {
             (None, None, "Uploaded testing clip (Testing only)".to_string())
         }
@@ -5817,6 +6336,9 @@ pub fn classify_activity(
         }
         ("POST", ["api", "testing", "videos", id, "extract"]) => {
             (None, None, format!("Extracted body dots for testing clip {id}"))
+        }
+        ("POST", ["api", "testing", "videos", id, "evaluate"]) => {
+            (None, None, format!("Evaluated testing clip {id}"))
         }
         ("POST", ["api", "jobs", "extract"]) => {
             (Some("dots"), None, "Started body-dot extraction job".to_string())
@@ -5902,6 +6424,15 @@ pub fn classify_activity(
         }
         ("POST", ["api", "path", "uninstall"]) => {
             (None, None, "Removed motions CLI from PATH".to_string())
+        }
+        ("POST", ["api", "updates", "check"]) => {
+            (None, None, "Checked for software updates".to_string())
+        }
+        ("POST", ["api", "updates", "apply"]) => {
+            (None, None, "Started software update install".to_string())
+        }
+        ("PUT", ["api", "updates", "prefs"]) => {
+            (None, None, "Updated software update preferences".to_string())
         }
         _ => (None, None, format!("{method} {path}")),
     };
@@ -6459,5 +6990,26 @@ mod tests {
             classify_activity("POST", "/api/testing/videos/testvid_1/extract", 202);
         assert!(step.is_none());
         assert_eq!(summary, "Extracted body dots for testing clip testvid_1");
+
+        let (step, _, summary) = classify_activity("POST", "/api/testing/videos/import", 201);
+        assert!(step.is_none());
+        assert_eq!(summary, "Imported testing clip (Testing only)");
+
+        let (step, _, summary) =
+            classify_activity("POST", "/api/testing/videos/testvid_1/evaluate", 200);
+        assert!(step.is_none());
+        assert_eq!(summary, "Evaluated testing clip testvid_1");
+
+        let (step, _, summary) = classify_activity("POST", "/api/updates/check", 200);
+        assert!(step.is_none());
+        assert_eq!(summary, "Checked for software updates");
+
+        let (step, _, summary) = classify_activity("POST", "/api/updates/apply", 202);
+        assert!(step.is_none());
+        assert_eq!(summary, "Started software update install");
+
+        let (step, _, summary) = classify_activity("PUT", "/api/updates/prefs", 200);
+        assert!(step.is_none());
+        assert_eq!(summary, "Updated software update preferences");
     }
 }

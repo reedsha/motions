@@ -283,6 +283,8 @@ pub struct InstallTarget {
     pub motions_bin: String,
     pub server_url: String,
     pub transport: McpTransport,
+    /// Whether a real standalone `motions` CLI binary is installed on this machine.
+    pub cli_available: bool,
 }
 
 impl InstallTarget {
@@ -313,7 +315,9 @@ pub fn resolve_motions_binary() -> String {
             && (name == exe_name
                 || (name.starts_with("motions-")
                     && !name.starts_with("motions-workbench")
-                    && !name.starts_with("motions-infer")))
+                    && !name.starts_with("motions-infer")
+                    && !name.starts_with("motions-desktop")
+                    && !name.starts_with("motions-lab")))
         {
             return current_exe.display().to_string();
         }
@@ -329,6 +333,8 @@ pub fn resolve_motions_binary() -> String {
                         && name.starts_with("motions-")
                         && !name.starts_with("motions-workbench")
                         && !name.starts_with("motions-infer")
+                        && !name.starts_with("motions-desktop")
+                        && !name.starts_with("motions-lab")
                         && (!cfg!(windows) || name.ends_with(".exe"))
                         && candidate.is_file()
                     {
@@ -691,6 +697,42 @@ pub fn install_for_client(
 ) -> AgentActionResult {
     let path = client.config_path(env);
     let path_str = path.display().to_string();
+
+    if target.transport == McpTransport::Stdio && !target.cli_available {
+        return AgentActionResult {
+            id: client.as_str().to_string(),
+            name: client.display_name().to_string(),
+            config_path: path_str,
+            action: "install".to_string(),
+            changed: false,
+            dry_run,
+            effective_transport: None,
+            backup_path: None,
+            note: None,
+            error: Some(
+                "Stdio MCP requires the standalone `motions` CLI. Download the CLI from GitHub Releases or use Streamable HTTP (/mcp)."
+                    .to_string(),
+            ),
+        };
+    }
+
+    if target.transport == McpTransport::Http && !client.supports_http() && !target.cli_available {
+        return AgentActionResult {
+            id: client.as_str().to_string(),
+            name: client.display_name().to_string(),
+            config_path: path_str,
+            action: "install".to_string(),
+            changed: false,
+            dry_run,
+            effective_transport: None,
+            backup_path: None,
+            note: None,
+            error: Some(format!(
+                "{} only supports stdio MCP locally, which requires downloading the standalone `motions` CLI.",
+                client.display_name()
+            )),
+        };
+    }
 
     if client == AgentClientId::Codex {
         let existing = if path.is_file() {
@@ -1218,6 +1260,7 @@ mod tests {
             motions_bin: "/opt/motions/motions".to_string(),
             server_url: "http://127.0.0.1:8765".to_string(),
             transport: McpTransport::Stdio,
+            cli_available: true,
         };
 
         for client in AgentClientId::ALL {
@@ -1282,6 +1325,45 @@ mod tests {
         let oc_after: Value = serde_json::from_str(&fs::read_to_string(&oc_path).unwrap()).unwrap();
         assert_eq!(oc_after["providers"]["keep"], json!(true));
         assert!(oc_after["mcp"]["servers"].get("motions").is_none());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn http_only_mode_without_cli_installs_http_clients_and_blocks_stdio_only_clients() {
+        let (base, env) = temp_env("http_only_no_cli", TargetOs::Linux);
+        let http_target = InstallTarget {
+            motions_bin: "motions".to_string(),
+            server_url: "http://127.0.0.1:8765".to_string(),
+            transport: McpTransport::Http,
+            cli_available: false,
+        };
+
+        for client in AgentClientId::ALL {
+            let res = install_for_client(&env, client, &http_target, false);
+            if client == AgentClientId::ClaudeDesktop {
+                assert!(!res.changed);
+                assert!(res.effective_transport.is_none());
+                assert!(
+                    res.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("standalone `motions` CLI")),
+                    "unexpected Claude Desktop error: {res:?}"
+                );
+                assert!(!client.config_path(&env).exists());
+            } else {
+                assert!(res.error.is_none(), "expected HTTP install for {client:?}: {res:?}");
+                assert_eq!(res.effective_transport.as_deref(), Some("http"));
+            }
+        }
+
+        let stdio_target = InstallTarget {
+            transport: McpTransport::Stdio,
+            ..http_target
+        };
+        let agy_stdio = install_for_client(&env, AgentClientId::Antigravity, &stdio_target, false);
+        assert!(!agy_stdio.changed);
+        assert!(agy_stdio.error.is_some());
 
         let _ = fs::remove_dir_all(base);
     }

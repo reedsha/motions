@@ -375,6 +375,8 @@ pub fn is_motions_cli_executable(path: &Path) -> bool {
     lower.starts_with("motions-")
         && !lower.starts_with("motions-workbench")
         && !lower.starts_with("motions-infer")
+        && !lower.starts_with("motions-desktop")
+        && !lower.starts_with("motions-lab")
         && (!cfg!(windows) || lower.ends_with(".exe"))
 }
 
@@ -445,7 +447,7 @@ pub fn find_workbench_binary(explicit: Option<&Path>) -> Option<PathBuf> {
             dir,
             cli_exe_name(),
             "motions-",
-            &["motions-workbench", "motions-infer"],
+            &["motions-workbench", "motions-infer", "motions-desktop", "motions-lab"],
         ) {
             return Some(found);
         }

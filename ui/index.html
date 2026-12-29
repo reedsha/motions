@@ -935,15 +935,15 @@
                     <h3>Connect AI Agents (MCP)</h3>
                     <div class="mcp-manage-actions">
                       <select id="mcpTransportSelect" class="mcp-transport-select" aria-label="MCP transport mode">
-                        <option value="stdio">Stdio (auto-starts server)</option>
-                        <option value="http">Streamable HTTP (/mcp)</option>
+                        <option value="http">Streamable HTTP (/mcp) — Desktop default</option>
+                        <option value="stdio">Stdio (requires motions CLI)</option>
                       </select>
                       <button type="button" id="btnMcpRefresh" class="btn btn-secondary btn-sm">Refresh</button>
                       <button type="button" id="btnMcpDisconnectSelected" class="btn btn-secondary btn-sm">Disconnect</button>
                       <button type="button" id="btnMcpConnectSelected" class="btn btn-primary btn-sm">Connect Selected</button>
                     </div>
                   </div>
-                  <p class="panel-note">Detected AI agents are pre-checked below. Connecting adds <code>motions</code> safely to each agent's config (with a <code>.motions.bak</code> backup first) so asking any agent to use motions MCP gives it all 51 tools and guided onboarding prompts.</p>
+                  <p class="panel-note">Detected AI agents are pre-checked below. Connecting adds <code>motions</code> safely to each agent's config (with a <code>.motions.bak</code> backup first) so asking any agent to use motions MCP gives it all 58 tools and guided onboarding prompts.</p>
                   <div id="mcpInstallResult" class="inline-banner info hidden" role="status" aria-live="polite"></div>
                   <div id="mcpClientsList" class="mcp-clients-list" aria-live="polite">
                     <p class="panel-note">Checking installed AI agents…</p>
@@ -966,8 +966,48 @@
                       <button type="button" id="btnToggleCliPath" class="btn btn-secondary btn-sm">Add to PATH</button>
                     </div>
                   </div>
-                  <p class="panel-note" id="pathStatusNote">Adds <code>motions</code> automatically to your per-user PATH when installed or run so you can call it from any terminal without admin rights.</p>
+                  <p class="panel-note" id="pathStatusNote">Checking whether the optional standalone <code>motions</code> CLI is installed…</p>
                   <div class="mcp-service-path mono" id="cliPathLocation"></div>
+
+                  <div class="panel-head mcp-subhead" id="softwareUpdatesSection">
+                    <h3>Software Updates</h3>
+                    <div class="mcp-manage-actions">
+                      <span class="badge neutral" id="updateStatusBadge">Checking…</span>
+                      <button type="button" id="btnUpdateCheck" class="btn btn-secondary btn-sm">Check Now</button>
+                      <button type="button" id="btnUpdateApplyDesktop" class="btn btn-primary btn-sm hidden">Update Desktop App</button>
+                      <button type="button" id="btnUpdateApplyCli" class="btn btn-secondary btn-sm hidden">Update CLI</button>
+                      <button type="button" id="btnUpdateDismiss" class="btn btn-secondary btn-sm hidden">Dismiss</button>
+                    </div>
+                  </div>
+                  <p class="panel-note" id="updateStatusNote">Checks GitHub Releases for newer SHA-256-verified builds of <code>motions-lab</code> and the standalone <code>motions</code> CLI.</p>
+                  <div class="update-meta-row">
+                    <label class="update-check-toggle">
+                      <input type="checkbox" id="chkUpdateAutoCheck" checked />
+                      <span>Check for new versions automatically on startup</span>
+                    </label>
+                    <a id="updateReleaseLink" class="update-release-link hidden" href="#" target="_blank" rel="noopener">View release notes on GitHub</a>
+                  </div>
+                  <div id="updateActionBanner" class="inline-banner info hidden" role="status" aria-live="polite"></div>
+                  <div id="updateProgressWrap" class="download-progress-wrap hidden" aria-live="polite">
+                    <div class="download-progress-head">
+                      <span id="updateProgressLabel">Preparing update…</span>
+                      <span id="updateProgressPct" class="mono">0%</span>
+                    </div>
+                    <div class="progress-track">
+                      <div id="updateProgressFill" class="progress-fill"></div>
+                    </div>
+                  </div>
+                  <details id="updateNotesDetails" class="pref-advanced mcp-manual-details hidden">
+                    <summary class="pref-advanced-summary">
+                      <span>Release Notes</span>
+                      <svg class="icon details-chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                        <path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </summary>
+                    <div class="pref-advanced-body">
+                      <pre id="updateNotesPre" class="bundle-pre"></pre>
+                    </div>
+                  </details>
 
                   <details class="pref-advanced mcp-manual-details">
                     <summary class="pref-advanced-summary">
@@ -978,7 +1018,7 @@
                     </summary>
                     <div class="pref-advanced-body">
                       <div class="panel-head">
-                        <p class="panel-note panel-note-tight">Fallback JSON snippet if you prefer pasting manually into another MCP client. Stdio starts the local server automatically on first tool call.</p>
+                        <p class="panel-note panel-note-tight">Fallback JSON snippet if you prefer pasting manually into another MCP client. HTTP <code>/mcp</code> works while <code>motions-lab</code> is open (or always-on via Background Server Auto-Start). Stdio requires the standalone <code>motions</code> CLI.</p>
                         <button type="button" id="btnCopyMcpConfig" class="btn btn-secondary btn-sm">Copy MCP Config</button>
                       </div>
                       <pre id="mcpConfigPre" class="bundle-pre" aria-live="polite">Loading MCP config…</pre>
@@ -991,7 +1031,7 @@
                   <dl class="env-list">
                     <div class="env-row"><dt>Video tool (ffmpeg)</dt><dd id="envFfmpegState">--</dd></div>
                     <div class="env-row"><dt>Python training env</dt><dd id="envPythonState">--</dd></div>
-                    <div class="env-row"><dt>motions CLI (PATH)</dt><dd id="envCliPathState">--</dd></div>
+                    <div class="env-row"><dt>Standalone CLI (optional)</dt><dd id="envCliPathState">--</dd></div>
                     <div class="env-row"><dt>ONNX bundle</dt><dd id="envBundleState">--</dd></div>
                     <div class="env-row"><dt>HTTP MCP endpoint</dt><dd class="mono" id="envMcpHttpUrl">--</dd></div>
                     <div class="env-row"><dt>Bridge version</dt><dd class="mono" id="envBridgeVer">--</dd></div>
@@ -1360,6 +1400,7 @@
         </div>
         <span class="statusbar-divider" aria-hidden="true"></span>
         <span class="statusbar-privacy">Local only · On-device processing</span>
+        <button type="button" id="statusbarUpdateBtn" class="statusbar-update-btn hidden" title="View software update details">Update available</button>
       </div>
       <div class="statusbar-right">
         <span>Alt+1–3 Views · Ctrl+B Sidebar · Space Play/Stop · [ ] Mark Rep</span>

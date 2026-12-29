@@ -65,6 +65,7 @@ pub struct PathStatus {
     pub managed_points_to: Option<String>,
     pub in_current_path: bool,
     pub on_path: bool,
+    pub cli_available: bool,
     pub resolved_on_path: Option<String>,
     pub profile_configured: bool,
     pub profile_paths: Vec<String>,
@@ -171,6 +172,8 @@ pub fn is_valid_motions_cli_binary(path: &Path) -> bool {
     lower.starts_with("motions-")
         && !lower.starts_with("motions-workbench")
         && !lower.starts_with("motions-infer")
+        && !lower.starts_with("motions-desktop")
+        && !lower.starts_with("motions-lab")
         && (!is_windows_exe || lower.ends_with(".exe"))
 }
 
@@ -213,6 +216,24 @@ pub fn find_motions_binary_near_current_exe() -> Option<PathBuf> {
                 }
             }
         }
+    }
+    None
+}
+
+/// Locates an installed standalone `motions` CLI binary anywhere on the machine
+/// (beside the current executable, on `PATH`, or in the managed per-user bin dir).
+pub fn find_installed_motions_cli_binary(env: &PathEnv) -> Option<PathBuf> {
+    if let Some(near) = find_motions_binary_near_current_exe() {
+        return Some(near);
+    }
+    if let Some(on_path) = find_motions_on_path(env)
+        && is_valid_motions_cli_binary(&on_path)
+    {
+        return Some(on_path);
+    }
+    let managed = managed_bin_path(env);
+    if is_valid_motions_cli_binary(&managed) {
+        return Some(managed);
     }
     None
 }
@@ -654,7 +675,7 @@ fn update_windows_user_path(bin_dir: &Path, add: bool, apply_os_commands: bool) 
 }
 
 /// Inspects whether `motions` CLI is installed and available on `PATH`.
-pub fn path_status(env: &PathEnv, _explicit_source: Option<&Path>) -> PathStatus {
+pub fn path_status(env: &PathEnv, explicit_source: Option<&Path>) -> PathStatus {
     let bin_dir = managed_bin_dir(env);
     let target = managed_bin_path(env);
     let meta = fs::symlink_metadata(&target).ok();
@@ -668,6 +689,8 @@ pub fn path_status(env: &PathEnv, _explicit_source: Option<&Path>) -> PathStatus
     let in_current_path = is_dir_in_path(env, &bin_dir);
     let resolved_on_path = find_motions_on_path(env).map(|p| p.display().to_string());
     let on_path = resolved_on_path.is_some();
+    let cli_available =
+        on_path || managed_installed || explicit_source.is_some_and(is_valid_motions_cli_binary);
 
     let mut profile_paths = Vec::new();
     let mut profile_configured = false;
@@ -692,6 +715,7 @@ pub fn path_status(env: &PathEnv, _explicit_source: Option<&Path>) -> PathStatus
         managed_points_to,
         in_current_path,
         on_path,
+        cli_available,
         resolved_on_path,
         profile_configured,
         profile_paths,
@@ -1235,6 +1259,32 @@ mod tests {
         let origin = fs::read_to_string(managed_bin_dir(&env).join(ORIGIN_FILE_NAME)).unwrap();
         assert_eq!(origin, fs::canonicalize(&src_dir).unwrap().display().to_string());
         assert_eq!(real.updated_profiles, vec!["HKCU\\Environment\\Path".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_desktop_binaries_as_motions_cli() {
+        let root = std::env::temp_dir().join(format!("motions_cli_filter_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        for name in [
+            "motions-desktop",
+            "motions-lab",
+            "motions-desktop.exe",
+            "motions-lab.exe",
+            "motions-workbench",
+            "motions-infer",
+        ] {
+            let p = root.join(name);
+            fs::write(&p, b"bin").unwrap();
+            assert!(!is_valid_motions_cli_binary(&p), "{name} must not match CLI");
+        }
+
+        let valid = root.join("motions");
+        fs::write(&valid, b"bin").unwrap();
+        assert!(is_valid_motions_cli_binary(&valid));
 
         let _ = fs::remove_dir_all(&root);
     }

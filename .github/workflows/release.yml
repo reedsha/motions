@@ -75,6 +75,7 @@ jobs:
       - name: Run Rust tests
         env:
           MOTIONS_NO_AUTO_PATH: "1"
+          MOTIONS_NO_UPDATE_CHECK: "1"
         run: cargo test --workspace
 
       - name: Run Rust clippy
@@ -101,6 +102,7 @@ jobs:
       - name: Package standalone CLI archive (Unix)
         if: runner.os != 'Windows'
         run: |
+          cargo build --release -p motions-cli
           mkdir -p dist/cli-pkg dist/release
           cp target/release/motions dist/cli-pkg/motions
           chmod +x dist/cli-pkg/motions
@@ -110,6 +112,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          cargo build --release -p motions-cli
           New-Item -ItemType Directory -Force -Path dist/cli-pkg, dist/release | Out-Null
           Copy-Item target/release/motions.exe dist/cli-pkg/motions.exe -Force
           Get-ChildItem -Path target/release -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
@@ -219,14 +222,24 @@ jobs:
 
           > **Brand note (`ADR-021`):** `motions-lab` is the internal training app. The plain **`motions`** name is reserved for the future consumer/B2B product app.
 
+          ### What's New in __TAG__
+          - **Interactive `motions` Terminal UI (`ADR-023`):** Run bare `motions` in any interactive terminal to open the 7-tab dark burnt-amber workstation with the embedded half-block brand logo, `/` Command Palette, live bottom `CLI:` command previews, 100% one-command CLI parity (including folded `shootout`, `bundle bench`, and `stress-test`), and global `--human` readable tables (JSON stays the default for AI agents and scripts).
+          - **Built-in SHA-256-Verified Notifier & Updater (`ADR-024`):** Desktop App (`Settings › AI Agents & System › Software Updates` + statusbar pill), TUI (`↑ vX.Y.Z (U)` pill + `U` install / `C` check), CLI (`motions update [check|install|prefs]`), and MCP (`58` tools) check GitHub Releases and verify `SHA256SUMS.txt` before replacing or launching installers.
+          - **Clean Desktop vs. CLI Split (`ADR-022`):** The `motions-lab` Desktop App serves the visual UI and Streamable HTTP MCP (`/mcp`) only and never bundles or modifies your terminal `PATH`.
+
           ### Downloads
           - **Linux (`x86_64`):** `motions-lab` `.deb` package, `.AppImage`, and single-binary CLI archive (`motions-cli-linux-x86_64.tar.gz`)
           - **macOS (`arm64` / Apple Silicon):** `motions-lab` `.dmg` disk image and single-binary CLI archive (`motions-cli-macos-arm64.tar.gz`)
           - **Windows (`x86_64`):** `motions-lab` `.msi` installer, NSIS `-setup.exe`, and single-binary CLI archive (`motions-cli-windows-x86_64.zip`)
           - **Checksums:** `SHA256SUMS.txt`
 
-          ### Standalone CLI (Single Self-Contained Executable)
-          The standalone CLI archive contains a single self-contained `motions` executable with 100% of the `motions-lab` desktop app's capabilities (embedded browser UI, starter rubrics, training scripts, MCP server, `server.json` discovery, and local ONNX server):
+          ### Desktop App vs. Standalone CLI
+          - **Desktop App (`motions-lab`):** Visual workstation + local Streamable HTTP MCP server (`/mcp`). Does **not** bundle or modify your terminal `PATH`. Keep the app open (or enable Background Server Auto-Start in Settings) while AI agents connect over HTTP MCP.
+          - **Standalone CLI (`motions`):** Optional separate download for terminal commands, shell scripts, and stdio MCP (including Claude Desktop). Both share the exact same `org.motions.lab` data folder and `server.json` engine discovery.
+
+          ### Standalone CLI Quick Start
+          - Run `motions` in an interactive terminal to open the full-screen TUI with the logo & `/` Command Palette.
+          - Run `motions update check --force --human` / `motions update install` to check and install SHA-256-verified updates.
           - Run `motions ui` to start/reuse the local engine and open `motions-lab` (Desktop App if installed, otherwise browser).
           - Run `motions server status|start|stop|restart` to manage the shared local engine.
           - Run `motions mcp install` to connect detected AI agents.

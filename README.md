@@ -26,7 +26,7 @@ All software components (Phases 0&ndash;7) are built and ready for real video da
 - **Rust-first, Python-minimal:** Rust owns frame decoding (`ffmpeg`), ONNX Runtime inference, the shared body-dot bridge math, rep detection, and the local workbench server. Python lives strictly inside `training/` for offline PyTorch training and ONNX export, calling the exact same compiled Rust math via PyO3 (`motions-py`).
 - **Deterministic `"not sure"` safety checks:** Before any score or rep count is emitted, plain code checks suppress output when too many dots are low-confidence, limbs are clipped by the frame edge, the person is too small, the camera is tilted, or there is insufficient history.
 - **Strict person-level splits:** People in the test set can never appear in the training set. This is enforced in code so models cannot cheat by memorizing a person's body shape.
-- **AI-agent-ready:** Drive the entire training and labeling pipeline via the `motions` CLI or the 51-tool MCP server (stdio `motions mcp` or Streamable HTTP `http://127.0.0.1:8765/mcp`), with 3 guided prompts and one-click registration across 8 AI apps.
+- **AI-agent-ready:** Drive the entire training, labeling, update, and Testing sandbox pipeline via the interactive **`motions` terminal UI** (bare `motions` in a terminal, with brand logo, `/` command palette, and update notifier), one-command CLI (JSON default, `--human` for tables, `motions update`), or the **58-tool** MCP server (stdio `motions mcp` or Streamable HTTP `http://127.0.0.1:8765/mcp`), with 3 guided prompts and one-click registration across 8 AI apps.
 
 ## Architecture
 
@@ -51,7 +51,7 @@ For full data contracts, API routes, and licensing checks, see [`docs/ARCHITECTU
 | `crates/motions-core` | Rust | Pure-Rust bridge math, skeletons (`halpe_26`, `coco_17`), tracker, `"not sure"` checks, angle-rule baseline, rep finder, and person-level split checks. |
 | `crates/motions-inference` | Rust | ONNX Runtime (`ort`) runner for 1-stage and 2-stage pose models, live judging (`movement_encoder.onnx`), `ffmpeg` frame reader, dot tables, and `motions-infer` CLI. |
 | `crates/motions-workbench` | Rust | `axum` HTTP/WebSocket/MCP server library with compile-time embedded `ui/`, `rubrics/`, and `training/*.py` (`build.rs` + `embedded.rs`), shared `autostart`/`client`/`mcp`/`mcp_install`/`path_install`/`service` modules, evidence cards, leased labeling queue, consensus, calibration, and training runs. |
-| `crates/motions-cli` | Rust | **Single self-contained `motions` executable** with full app capabilities: `motions serve`, `motions ui` (alias `open`), JSON-stdout CLI, universal loopback auto-start, 51-tool MCP server, 8-agent MCP installer, `PATH` installer, and login auto-start service helper. |
+| `crates/motions-cli` | Rust | **Single self-contained `motions` executable** with full app capabilities: interactive TUI (`motions` bare in a TTY or `motions tui`, half-block brand logo, `/` command palette, update pill, live `CLI:` preview), 100% parity CLI (JSON default, `--human` readable tables, `motions update`, folded `motions-infer` tools), `motions serve`, `motions ui` (alias `open`), universal loopback auto-start, **58-tool** MCP server, 8-agent MCP installer, `PATH` installer, and login auto-start service helper. |
 | `scripts/` | Shell / PowerShell | Cross-platform install scripts (`install.sh`, `install.ps1`) that build or download the single self-contained `motions` binary (+ any Windows `.dll`s) and automatically register it on `PATH`. |
 | `crates/motions-py` | Rust + PyO3 | Exposes compiled `motions-core` bridge, split-check, and rep-finding functions directly to Python training scripts. |
 | `desktop/` | Rust (Tauri v2) | Standalone desktop launcher wrapper (outside the root Cargo workspace) with icons and sidecar build scripts. |
@@ -85,7 +85,9 @@ Open `http://127.0.0.1:8765` in your browser to access **Testing**, **Training**
 
 ### 2. Connect AI Agents (CLI or MCP)
 
-When you install `motions` (via `scripts/install.sh`, `scripts/install.ps1`, or the desktop installer) **or** run `motions` / `motions-workbench` for the first time, `motions` is automatically added to your per-user `PATH` (`~/.local/bin` on Linux/macOS, `%LOCALAPPDATA%\motions\bin` on Windows) with no admin rights required. Set `MOTIONS_NO_AUTO_PATH=1` to opt out.
+The **`motions-lab` Desktop App** serves the visual workstation and Streamable HTTP MCP (`/mcp`) only — it does **not** bundle the CLI or modify your terminal `PATH` (`ADR-022`).
+
+If you also want terminal commands, shell scripts, or stdio MCP (including Claude Desktop), download the **standalone `motions` CLI** separately via `scripts/install.sh`, `scripts/install.ps1`, or the GitHub Release CLI archive. Installing the standalone CLI automatically adds it to your per-user `PATH` (`~/.local/bin` on Linux/macOS, `%LOCALAPPDATA%\motions\bin` on Windows) with no admin rights required. Set `MOTIONS_NO_AUTO_PATH=1` to opt out. Both the desktop app and CLI share the exact same `org.motions.lab` data directory and `server.json` engine discovery.
 
 ```bash
 # Check or manage automatic PATH setup

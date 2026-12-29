@@ -539,9 +539,13 @@
       const cliPathEl = $("envCliPathState");
       if (cliPathEl) {
         const verTag = h.version ? ` · v${h.version}` : "";
-        cliPathEl.textContent = env.motions_cli_on_path
-          ? `Ready${verTag} (${env.motions_cli_path || "on PATH"})`
-          : "Not on PATH yet (auto-added on run)";
+        if (env.motions_cli_on_path) {
+          cliPathEl.textContent = `Ready${verTag} (${env.motions_cli_path || "on PATH"})`;
+        } else if (env.motions_cli_available) {
+          cliPathEl.textContent = "Installed (not on PATH yet)";
+        } else {
+          cliPathEl.textContent = "Not installed (optional — separate CLI download)";
+        }
       }
       const mcpHttpEl = $("envMcpHttpUrl");
       if (mcpHttpEl) {
@@ -1870,10 +1874,27 @@
     };
   }
 
+  function syncMcpTransportUi(cliAvailable, defaultTransport) {
+    const sel = $("mcpTransportSelect");
+    if (!sel) return;
+    const stdioOpt = sel.querySelector('option[value="stdio"]');
+    if (stdioOpt) {
+      stdioOpt.disabled = !cliAvailable;
+      stdioOpt.textContent = cliAvailable
+        ? "Stdio (auto-starts server)"
+        : "Stdio (download standalone motions CLI)";
+    }
+    const desired = defaultTransport || (cliAvailable ? "stdio" : "http");
+    if (!state.mcpTransportUserChosen || (!cliAvailable && sel.value === "stdio")) {
+      sel.value = desired;
+    }
+    renderMcpConfigPreview();
+  }
+
   function renderMcpConfigPreview() {
     const pre = $("mcpConfigPre");
     if (!pre || !state.mcpConfigData) return;
-    const mode = $("mcpTransportSelect")?.value || "stdio";
+    const mode = $("mcpTransportSelect")?.value || "http";
     const obj = mode === "http" ? state.mcpConfigData.http_config_json : state.mcpConfigData.config_json;
     const text = JSON.stringify(obj, null, 2);
     state.mcpConfigText = text;
@@ -1886,7 +1907,7 @@
     try {
       const data = await api("/api/mcp/config");
       state.mcpConfigData = data;
-      renderMcpConfigPreview();
+      syncMcpTransportUi(Boolean(data.cli_available), data.default_transport);
     } catch (err) {
       state.mcpConfigData = null;
       state.mcpConfigText = "";
@@ -1898,15 +1919,16 @@
     const strip = $("mcpSetupStrip");
     if (!strip || !data) return;
     const dismissed = localStorage.getItem("motions.mcpStripDismissed") === "1";
-    const detected = Number(data.detected_count || 0);
+    const cliAvailable = Boolean(data.cli_available);
+    const connectable = (data.clients || []).filter(
+      (c) => c.detected && (c.supports_http || cliAvailable)
+    );
+    const detected = connectable.length;
     const installed = Number(data.installed_count || 0);
     const shouldShow = !dismissed && detected > 0 && installed === 0;
     strip.classList.toggle("hidden", !shouldShow);
     if (shouldShow) {
-      const names = (data.clients || [])
-        .filter((c) => c.detected)
-        .map((c) => c.name)
-        .join(", ");
+      const names = connectable.map((c) => c.name).join(", ");
       const txt = $("mcpSetupStripText");
       if (txt) {
         txt.textContent = `Detected ${detected} AI agent${detected === 1 ? "" : "s"} (${names}) — connect motions MCP in one click so they can guide you and run training.`;
@@ -1918,22 +1940,27 @@
     const list = $("mcpClientsList");
     if (!list) return;
     const clients = data?.clients || [];
+    const cliAvailable = Boolean(data?.cli_available);
     if (!clients.length) {
       list.innerHTML = `<p class="panel-note">No supported AI agent definitions returned.</p>`;
       return;
     }
     list.innerHTML = clients
       .map((c) => {
-        const checked = c.detected || c.installed ? "checked" : "";
+        const needsCli = !cliAvailable && !c.supports_http;
+        const checked = (c.installed || (c.detected && !needsCli)) ? "checked" : "";
+        const disabled = needsCli && !c.installed ? "disabled" : "";
         let badge = `<span class="badge neutral">Not found</span>`;
         if (c.installed) {
           badge = `<span class="badge ok">Connected (${escapeHtml(c.configured_transport || "stdio")})</span>`;
+        } else if (needsCli) {
+          badge = `<span class="badge neutral" title="Requires downloading the standalone motions CLI">Needs CLI</span>`;
         } else if (c.detected) {
           badge = `<span class="badge warn">Detected</span>`;
         }
         return `
           <label class="mcp-client-row">
-            <input type="checkbox" class="mcp-client-cb" value="${escapeHtml(c.id)}" ${checked} />
+            <input type="checkbox" class="mcp-client-cb" value="${escapeHtml(c.id)}" ${checked} ${disabled} />
             <span class="mcp-client-name">${escapeHtml(c.name)}</span>
             <span>${badge}</span>
             <span class="mcp-client-path mono" title="${escapeHtml(c.config_path)}">${escapeHtml(c.config_path)}</span>
@@ -1947,6 +1974,7 @@
     try {
       const data = await api("/api/mcp/clients");
       state.mcpClientsData = data;
+      syncMcpTransportUi(Boolean(data.cli_available), data.default_transport);
       renderMcpClients(data);
       updateMcpSetupStrip(data);
     } catch (err) {
@@ -1999,20 +2027,29 @@
     const onPath = Boolean(data?.on_path);
     const managedInstalled = Boolean(data?.managed_installed);
     const profileConfigured = Boolean(data?.profile_configured);
+    const cliAvailable = Boolean(data?.cli_available || onPath || managedInstalled);
     state.cliPathManaged = managedInstalled || profileConfigured;
     if (badge) {
-      badge.className = `badge ${onPath ? "ok" : profileConfigured ? "warn" : "neutral"}`;
-      badge.textContent = onPath
-        ? "On PATH"
-        : profileConfigured
-          ? "Restart terminal"
-          : "Not on PATH";
+      if (!cliAvailable) {
+        badge.className = "badge neutral";
+        badge.textContent = "Not installed";
+      } else {
+        badge.className = `badge ${onPath ? "ok" : profileConfigured ? "warn" : "neutral"}`;
+        badge.textContent = onPath
+          ? "On PATH"
+          : profileConfigured
+            ? "Restart terminal"
+            : "Not on PATH";
+      }
     }
     if (btn) {
+      btn.classList.toggle("hidden", !cliAvailable);
       btn.textContent = state.cliPathManaged ? "Remove from PATH" : "Add to PATH";
     }
     if (note) {
-      if (data?.auto_path_disabled) {
+      if (!cliAvailable) {
+        note.textContent = "Optional separate download. The motions-lab desktop app serves the UI and HTTP MCP (/mcp) directly without modifying your PATH. Download the standalone motions CLI from GitHub Releases if you also want terminal commands or Claude Desktop (stdio MCP).";
+      } else if (data?.auto_path_disabled) {
         note.textContent = "Automatic PATH setup is disabled via MOTIONS_NO_AUTO_PATH.";
       } else if (onPath) {
         note.textContent = "The `motions` command is ready in this environment.";
@@ -2049,8 +2086,8 @@
     );
   }
 
-  async function connectMcpClients(clientIds) {
-    const transport = $("mcpTransportSelect")?.value || "stdio";
+  async function connectMcpClients(clientIds, transportOverride) {
+    const transport = transportOverride || $("mcpTransportSelect")?.value || state.mcpClientsData?.default_transport || "http";
     try {
       const res = await api("/api/mcp/install", {
         method: "POST",
@@ -2060,7 +2097,7 @@
       const errCount = (res.results || []).filter((r) => r.error).length;
       const summary = errCount
         ? `Connected ${okCount} agent(s), ${errCount} error(s). Restart your AI agent to pick up motions MCP.`
-        : `Connected motions MCP (${transport}) to ${okCount} AI agent${okCount === 1 ? "" : "s"}. Restart your agent to use all 51 tools.`;
+        : `Connected motions MCP (${transport}) to ${okCount} AI agent${okCount === 1 ? "" : "s"}. Restart your agent to use all 58 tools.`;
       showInlineBanner("mcpInstallResult", summary, errCount ? "error" : "ok");
       showToast(summary, errCount ? "warning" : "ok");
       await loadMcpClients();
@@ -2089,6 +2126,156 @@
     }
   }
 
+  async function loadUpdateStatus(force = false) {
+    try {
+      const data = force
+        ? await api("/api/updates/check", { method: "POST", body: JSON.stringify({ force: true }) })
+        : await api("/api/updates/status");
+      state.updateStatus = data;
+      renderUpdateStatus(data);
+    } catch (err) {
+      const badge = $("updateStatusBadge");
+      if (badge) {
+        badge.className = "badge neutral";
+        badge.textContent = "Unavailable";
+      }
+      const note = $("updateStatusNote");
+      if (note) note.textContent = `Could not check for updates: ${err.message}`;
+    }
+  }
+
+  function renderUpdateStatus(data) {
+    if (!data) return;
+    const badge = $("updateStatusBadge");
+    const note = $("updateStatusNote");
+    const desktopBtn = $("btnUpdateApplyDesktop");
+    const cliBtn = $("btnUpdateApplyCli");
+    const dismissBtn = $("btnUpdateDismiss");
+    const statusbarBtn = $("statusbarUpdateBtn");
+    const releaseLink = $("updateReleaseLink");
+    const autoChk = $("chkUpdateAutoCheck");
+    const notesDetails = $("updateNotesDetails");
+    const notesPre = $("updateNotesPre");
+
+    const currentVer = data.desktop_version || data.current_version || "unknown";
+    const available = Boolean(data.update_available);
+    const dismissed = available && data.dismissed_version && data.dismissed_version === data.latest_tag;
+
+    if (autoChk && typeof data.auto_check === "boolean") {
+      autoChk.checked = data.auto_check;
+    }
+
+    if (badge) {
+      if (available) {
+        badge.className = "badge accent";
+        badge.textContent = `Update ${data.latest_tag || data.latest_version}`;
+      } else if (data.error) {
+        badge.className = "badge warn";
+        badge.textContent = "Check failed";
+      } else if (data.latest_tag) {
+        badge.className = "badge ok";
+        badge.textContent = "Up to date";
+      } else {
+        badge.className = "badge neutral";
+        badge.textContent = `v${currentVer}`;
+      }
+    }
+
+    if (note) {
+      if (available) {
+        const checkedNote = data.checked_at_ms
+          ? ` (checked ${new Date(data.checked_at_ms).toLocaleTimeString()})`
+          : "";
+        note.textContent = `Installed: v${currentVer} · Latest: ${data.latest_tag}${checkedNote}. Downloads are SHA-256 verified against SHA256SUMS.txt before install.`;
+      } else if (data.error) {
+        note.textContent = `Installed: v${currentVer}. Last check could not reach releases: ${data.error}`;
+      } else if (data.latest_tag) {
+        note.textContent = `You are on the latest release (v${currentVer}).`;
+      } else {
+        note.textContent = `Installed: v${currentVer}. Click Check Now to look for newer verified releases on GitHub.`;
+      }
+    }
+
+    if (desktopBtn) {
+      desktopBtn.classList.toggle("hidden", !(available && data.desktop_asset));
+      if (data.desktop_asset?.install_mode === "appimage_replace") {
+        desktopBtn.textContent = `Update AppImage (${data.latest_tag})`;
+      } else {
+        desktopBtn.textContent = `Download Desktop Update`;
+      }
+    }
+    if (cliBtn) {
+      const showCli = available && Boolean(data.cli_asset) && Boolean(data.cli_available) && !data.cli_in_dev_checkout;
+      cliBtn.classList.toggle("hidden", !showCli);
+      cliBtn.textContent = `Update CLI (${data.latest_tag})`;
+    }
+    if (dismissBtn) {
+      dismissBtn.classList.toggle("hidden", !(available && !dismissed));
+    }
+    if (statusbarBtn) {
+      const showPill = available && !dismissed;
+      statusbarBtn.classList.toggle("hidden", !showPill);
+      if (showPill) {
+        statusbarBtn.textContent = `↑ Update ${data.latest_tag}`;
+      }
+    }
+    if (releaseLink) {
+      if (data.release_url) {
+        releaseLink.href = data.release_url;
+        releaseLink.classList.remove("hidden");
+      } else {
+        releaseLink.classList.add("hidden");
+      }
+    }
+    if (notesDetails && notesPre) {
+      if (data.release_notes) {
+        notesPre.textContent = data.release_notes;
+        notesDetails.classList.remove("hidden");
+      } else {
+        notesDetails.classList.add("hidden");
+      }
+    }
+  }
+
+  function renderUpdateProgress(pct, label, visible) {
+    const wrap = $("updateProgressWrap");
+    const lbl = $("updateProgressLabel");
+    const pctEl = $("updateProgressPct");
+    const fill = $("updateProgressFill");
+    if (!wrap) return;
+    wrap.classList.toggle("hidden", !visible);
+    if (lbl && label) lbl.textContent = label;
+    const clamped = Math.max(0, Math.min(1, Number(pct) || 0));
+    if (pctEl) pctEl.textContent = `${Math.round(clamped * 100)}%`;
+    if (fill) fill.style.transform = `scaleX(${clamped})`;
+  }
+
+  async function applySoftwareUpdate(target) {
+    const btn = target === "desktop" ? $("btnUpdateApplyDesktop") : $("btnUpdateApplyCli");
+    if (btn) btn.disabled = true;
+    renderUpdateProgress(0.05, `Starting ${target} update…`, true);
+    showInlineBanner("updateActionBanner", `Downloading and verifying ${target} update…`, "info");
+    try {
+      const res = await api("/api/updates/apply", {
+        method: "POST",
+        body: JSON.stringify({ target, launch_installer: true }),
+      });
+      if (res.job_id) {
+        state.activeUpdateJobId = res.job_id;
+        showToast("Downloading verified update…", "ok");
+      } else if (res.next_step) {
+        renderUpdateProgress(1, "Complete", false);
+        showInlineBanner("updateActionBanner", res.next_step, "ok");
+      }
+    } catch (err) {
+      renderUpdateProgress(0, "", false);
+      showInlineBanner("updateActionBanner", `Update failed: ${err.message}`, "error");
+      showToast(`Update failed: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function loadSettings() {
     try {
       const data = await api("/api/settings");
@@ -2101,9 +2288,11 @@
     loadMcpClients();
     loadServiceStatus();
     loadPathStatus();
+    loadUpdateStatus(false);
   }
 
   $("mcpTransportSelect")?.addEventListener("change", () => {
+    state.mcpTransportUserChosen = true;
     renderMcpConfigPreview();
   });
 
@@ -2111,6 +2300,63 @@
     loadMcpClients();
     loadServiceStatus();
     loadPathStatus();
+    loadUpdateStatus(false);
+  });
+
+  $("btnUpdateCheck")?.addEventListener("click", async () => {
+    const btn = $("btnUpdateCheck");
+    if (btn) btn.disabled = true;
+    try {
+      await loadUpdateStatus(true);
+      const tag = state.updateStatus?.latest_tag;
+      if (state.updateStatus?.update_available) {
+        showToast(`New version available: ${tag}`, "ok");
+      } else if (state.updateStatus?.error) {
+        showToast(`Update check failed: ${state.updateStatus.error}`, "warning");
+      } else {
+        showToast("You are up to date.", "ok");
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("btnUpdateApplyDesktop")?.addEventListener("click", () => applySoftwareUpdate("desktop"));
+  $("btnUpdateApplyCli")?.addEventListener("click", () => applySoftwareUpdate("cli"));
+
+  $("btnUpdateDismiss")?.addEventListener("click", async () => {
+    const tag = state.updateStatus?.latest_tag;
+    if (!tag) return;
+    try {
+      const updated = await api("/api/updates/prefs", {
+        method: "PUT",
+        body: JSON.stringify({ dismissed_version: tag }),
+      });
+      state.updateStatus = updated;
+      renderUpdateStatus(updated);
+      showToast(`Dismissed notice for ${tag}.`, "ok");
+    } catch (err) {
+      showToast(`Could not dismiss update: ${err.message}`, "error");
+    }
+  });
+
+  $("chkUpdateAutoCheck")?.addEventListener("change", async (e) => {
+    const enabled = Boolean(e.target.checked);
+    try {
+      const updated = await api("/api/updates/prefs", {
+        method: "PUT",
+        body: JSON.stringify({ auto_check: enabled }),
+      });
+      state.updateStatus = updated;
+    } catch (err) {
+      showToast(`Could not save update preference: ${err.message}`, "error");
+    }
+  });
+
+  $("statusbarUpdateBtn")?.addEventListener("click", () => {
+    setActiveTab("settings");
+    selectSettingsTab("pref-env");
+    $("softwareUpdatesSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
   $("btnMcpConnectSelected")?.addEventListener("click", async () => {
@@ -2132,11 +2378,12 @@
   });
 
   $("btnMcpStripConnect")?.addEventListener("click", async () => {
+    const cliAvailable = Boolean(state.mcpClientsData?.cli_available);
     const detected = (state.mcpClientsData?.clients || [])
-      .filter((c) => c.detected)
+      .filter((c) => c.detected && (c.supports_http || cliAvailable))
       .map((c) => c.id);
     if (!detected.length) return;
-    await connectMcpClients(detected);
+    await connectMcpClients(detected, state.mcpClientsData?.default_transport || (cliAvailable ? "stdio" : "http"));
   });
 
   $("btnMcpStripChoose")?.addEventListener("click", () => {
@@ -7408,7 +7655,10 @@
         const cmd = state.pipelineStatus?.next_action?.step_id === stationId && state.pipelineStatus?.next_action?.command
           ? state.pipelineStatus.next_action.command
           : meta.cli;
-        await copyTextToClipboard(cmd, "CLI command copied.");
+        const msg = state.environment?.motions_cli_on_path
+          ? "CLI command copied."
+          : "CLI command copied (requires standalone motions CLI).";
+        await copyTextToClipboard(cmd, msg);
         break;
       }
       case "open-agent-tools": {
@@ -8322,6 +8572,27 @@
     renderJobDock();
     renderPipelineStatus();
     syncLiveIndicators();
+
+    if (kind === "update_install" || state.activeUpdateJobId === evt.job_id) {
+      renderUpdateProgress(evt.progress, evt.line || "Updating…", !isNowTerminal);
+      if (isNowTerminal && wasRunning) {
+        state.activeUpdateJobId = null;
+        api(`/api/jobs/${encodeURIComponent(evt.job_id)}`)
+          .then((job) => {
+            if (job.status === "succeeded") {
+              const step = job.stats?.next_step || "Update finished.";
+              showInlineBanner("updateActionBanner", step, "ok");
+              showToast(step, "ok");
+            } else {
+              const msg = job.error || "Update failed.";
+              showInlineBanner("updateActionBanner", `Update failed: ${msg}`, "error");
+              showToast(`Update failed: ${msg}`, "error");
+            }
+            loadUpdateStatus(false);
+          })
+          .catch(() => {});
+      }
+    }
 
     if (isNowTerminal && wasRunning) {
       const ok = evt.status === "succeeded";

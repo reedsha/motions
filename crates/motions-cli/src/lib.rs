@@ -1,29 +1,34 @@
-//! `motions` — thin HTTP command-line client for the running workbench server.
+//! `motions` — self-contained CLI, MCP server, and interactive TUI for `motions-lab`.
 //!
-//! Every command writes exactly one JSON document to stdout and exits with a
-//! stable code: 0 success, 1 API error or failed/timed-out job, 2 usage error,
-//! 3 server unreachable.
+//! One-shot commands write exactly one JSON document to stdout by default
+//! (pass `--human` for readable tables) and exit with stable codes:
+//! 0 success, 1 API error or failed/timed-out job, 2 usage error,
+//! 3 server unreachable. Running bare `motions` in an interactive terminal
+//! opens the full-screen terminal UI (`motions tui`).
+
+pub mod human;
+pub mod tui;
 
 pub use motions_workbench::{
     ExitClass, MotionsClient, autostart, client, exit_code, mcp, mcp_install, path_install,
-    service, set_dotted_key,
+    service, set_dotted_key, updater,
 };
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{IsTerminal as _, Read};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand, error::ErrorKind};
+use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::client::{Client, ClientError, encode_path_segment};
 
 #[derive(Debug, Parser)]
-#[command(name = "motions", version, about = "CLI client for the local motions workbench server")]
+#[command(name = "motions", version, about = "CLI & interactive terminal UI for the local motions-lab workbench")]
 pub struct Cli {
-    /// Workbench base URL (defaults to MOTIONS_SERVER or http://127.0.0.1:8765).
+    /// Workbench base URL (defaults to MOTIONS_SERVER, server.json discovery, or http://127.0.0.1:8765).
     #[arg(long, global = true)]
     pub server: Option<String>,
     /// Actor name recorded in the server audit log (defaults to MOTIONS_ACTOR or agent:unknown).
@@ -32,8 +37,11 @@ pub struct Cli {
     /// Disable automatic startup of the local motions server (also MOTIONS_NO_AUTOSTART=1).
     #[arg(long, global = true)]
     pub no_autostart: bool,
+    /// Print readable tables/summaries instead of raw JSON (for interactive human use).
+    #[arg(long, global = true, default_value_t = false)]
+    pub human: bool,
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -56,9 +64,15 @@ pub enum Command {
     },
     /// Extract body-dot tables from videos.
     Extract {
-        /// Only extract this video ID (defaults to all imported videos).
+        /// Video ID(s) to extract (repeat flag or comma-separate; defaults to all videos).
+        #[arg(long = "video-id", alias = "video-ids", value_delimiter = ',')]
+        video_ids: Vec<String>,
+        /// Optional override path to a local ONNX pose model.
         #[arg(long)]
-        video_id: Option<String>,
+        pose_model_path: Option<String>,
+        /// Skip videos whose dot table already exists on disk.
+        #[arg(long)]
+        skip_existing: bool,
         /// Wait for the background job to finish and print the final job record.
         #[arg(long)]
         wait: bool,
@@ -201,10 +215,91 @@ pub enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
+    /// Manage isolated Testing-only clips (never enter Training datasets or splits).
+    Testing {
+        #[command(subcommand)]
+        command: TestingCommand,
+    },
+    /// Run seeing-model shootout on local mini-clips (folded from `motions-infer`).
+    Shootout {
+        #[arg(long, num_args = 1.., required = true)]
+        clips: Vec<PathBuf>,
+        #[arg(long = "pose-model", required = true, num_args = 1..)]
+        pose_models: Vec<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        max_frames: Option<usize>,
+    },
+    /// Run automated Phase 5 bridge/tracker/bundle stress tests (folded from `motions-infer`).
+    StressTest {
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Open the full-screen interactive terminal UI (`motions` bare in a TTY launches this).
+    #[command(alias = "dashboard")]
+    Tui {
+        /// Initial tab to display.
+        #[arg(long, value_parser = ["overview", "dataset", "review", "models", "testing", "jobs", "system"])]
+        tab: Option<String>,
+    },
+    /// Check for new releases and install SHA-256-verified CLI or desktop updates.
+    Update {
+        #[command(subcommand)]
+        command: Option<UpdateCommand>,
+    },
     /// Inspect, install, or remove automatic `PATH` setup for the `motions` CLI.
     Path {
         #[command(subcommand)]
         command: PathCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UpdateCommand {
+    /// Check GitHub Releases for a newer version of `motions-lab` or `motions` CLI.
+    Check {
+        /// Bypass the 6-hour local cache and check immediately.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Download, verify SHA-256, and install or open an update.
+    Install {
+        /// Target component: `auto`, `cli`, or `desktop`.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "cli", "desktop"])]
+        target: String,
+        /// Optional release tag/version (defaults to latest release).
+        #[arg(long)]
+        version: Option<String>,
+        /// Preview matched asset and expected SHA-256 without downloading or installing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not launch installer / open folder after downloading desktop package.
+        #[arg(long)]
+        no_launch: bool,
+        /// Do not automatically restart the local running server after replacing CLI.
+        #[arg(long)]
+        no_restart: bool,
+        /// Explicit CLI destination path (useful for custom installs or testing).
+        #[arg(long)]
+        target_path: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Configure automatic startup update checks or dismissed version.
+    Prefs {
+        #[arg(long, action = clap::ArgAction::Set)]
+        auto_check: Option<bool>,
+        #[arg(long)]
+        dismiss: Option<String>,
+        #[arg(long)]
+        clear_dismissed: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -284,6 +379,8 @@ pub enum PathCommand {
 pub enum McpCommand {
     /// Detect installed AI agents and check whether `motions` MCP is registered in each.
     Status,
+    /// Print ready-to-paste stdio and Streamable HTTP MCP JSON snippets.
+    Config,
     /// Register `motions` MCP with installed (or explicitly chosen) AI agents across Linux, macOS, and Windows.
     Install {
         /// Comma-separated or repeated agent IDs (e.g. antigravity,claude-desktop,claude-code,cursor,windsurf,opencode,vscode,codex). Defaults to all detected agents.
@@ -347,8 +444,24 @@ pub enum ServiceCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum VideosCommand {
-    /// Print only the `videos` array from the project index.
-    List,
+    /// List imported videos (array by default; pass --envelope/--limit/--offset for paged object).
+    List {
+        #[arg(long, value_parser = ["train", "val", "test"])]
+        split: Option<String>,
+        #[arg(long)]
+        exercise_id: Option<String>,
+        #[arg(long)]
+        person_id: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        has_dots: Option<bool>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Return paged `{total, offset, limit, has_more, videos}` object even without limit/offset.
+        #[arg(long)]
+        envelope: bool,
+    },
     /// Import one local video file.
     Import {
         #[arg(long)]
@@ -359,6 +472,14 @@ pub enum VideosCommand {
         exercise_id: String,
         #[arg(long)]
         is_reference: bool,
+        #[arg(long, value_parser = ["side", "front", "other"])]
+        camera_view: Option<String>,
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long)]
+        licence: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        commercial_ok: Option<bool>,
     },
     /// Update fields on an imported video.
     Update {
@@ -372,6 +493,50 @@ pub enum VideosCommand {
         /// Pass `--is-reference` or `--is-reference true|false`.
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         is_reference: Option<bool>,
+        #[arg(long, value_parser = ["side", "front", "other"])]
+        camera_view: Option<String>,
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long)]
+        licence: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        commercial_ok: Option<bool>,
+    },
+    /// Delete an imported video, its dot table, labels, and rep cards (respects locked test split).
+    Delete { id: String },
+    /// Show pose-model provenance and keypoint confidence stats for a video's dot table.
+    DotsSummary { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TestingCommand {
+    /// List isolated Testing-only clips.
+    List,
+    /// Copy a local video file into the isolated Testing-only sandbox.
+    #[command(alias = "add")]
+    Import {
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value = "squat")]
+        exercise_id: String,
+    },
+    /// Extract body dots for one isolated Testing clip.
+    Extract {
+        id: String,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
+    /// Delete one isolated Testing clip and its dot table.
+    Delete { id: String },
+    /// Run full-clip judging evaluation on an extracted Testing clip.
+    Eval {
+        id: String,
+        #[arg(long, value_parser = ["onnx", "baseline"])]
+        engine: Option<String>,
+        #[arg(long)]
+        exercise_id: Option<String>,
     },
 }
 
@@ -387,25 +552,51 @@ pub enum DatasetCommand {
 #[derive(Debug, Subcommand)]
 pub enum SplitsCommand {
     /// Automatically assign person-level train/val/test splits.
-    Auto,
+    Auto {
+        #[arg(long)]
+        train_ratio: Option<f32>,
+        #[arg(long)]
+        val_ratio: Option<f32>,
+        #[arg(long)]
+        seed: Option<u64>,
+    },
     /// Lock the test split so no video can move into or out of Split::Test.
     Lock,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum JobsCommand {
-    List,
+    List {
+        #[arg(long, value_parser = ["queued", "running", "succeeded", "failed", "cancelled"])]
+        status: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        max_logs: Option<usize>,
+        #[arg(long)]
+        envelope: bool,
+    },
     Get { id: String },
     Wait {
         id: String,
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
+    /// Cancel a queued or running background job cleanly.
+    Cancel { id: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ModelsCommand {
-    List,
+    List {
+        /// Return `{active_pose_model_id, models}` instead of a bare array.
+        #[arg(long)]
+        with_active: bool,
+    },
     Catalog,
     Download {
         catalog_id: String,
@@ -433,12 +624,32 @@ pub enum ModelsCommand {
         expected_sha256: Option<String>,
         #[arg(long, value_parser = ["simple_keypoints", "movenet17", "rtmo_coco17"])]
         output_format: Option<String>,
+        /// Optional 4D input tensor shape (comma-separated, e.g. 1,192,192,3).
+        #[arg(long, value_delimiter = ',')]
+        input_size: Vec<usize>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum LabelsCommand {
-    List,
+    List {
+        #[arg(long, value_parser = ["proposed", "accepted", "disputed", "gold"])]
+        status: Option<String>,
+        #[arg(long)]
+        exercise_id: Option<String>,
+        #[arg(long)]
+        video_id: Option<String>,
+        #[arg(long)]
+        rep_id: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        include_submissions: Option<bool>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        envelope: bool,
+    },
     Delete { id: String },
     /// Record a clinician rep label via POST /api/labels.
     Create {
@@ -482,10 +693,28 @@ pub enum RepsCommand {
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
-    /// List task cards from GET /api/reps (optionally filtered by video ID).
+    /// List task cards from GET /api/reps (optionally filtered).
     List {
         #[arg(long, alias = "video")]
         video_id: Option<String>,
+        #[arg(long)]
+        exercise_id: Option<String>,
+        #[arg(long, value_parser = ["train", "val", "test"])]
+        split: Option<String>,
+        #[arg(long)]
+        compact: bool,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        envelope: bool,
+    },
+    /// Inspect one rep card's task.json (and optional metrics.json) without acquiring a lease.
+    Inspect {
+        rep_id: String,
+        #[arg(long)]
+        include_metrics: bool,
     },
     /// Download one card file (grid.png, chart.png, reference.png, clip.mp4, metrics.json, task.json) to --out.
     File {
@@ -502,6 +731,13 @@ pub enum RubricsCommand {
     List,
     /// Print one exercise rubric by exercise_id (for example `squat`).
     Get { exercise_id: String },
+    /// Enable or disable auto_label_enabled on one LLM-judged rubric fault.
+    SetFault {
+        exercise_id: String,
+        fault_id: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -527,9 +763,30 @@ pub enum LabelCommand {
     },
     /// Show label queue counts (total, pending, leased, proposed, accepted, disputed, gold).
     Summary,
+    /// Release an active label task lease early.
+    Release {
+        rep_id: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// List labels whose consensus status is `disputed`.
-    Disputed,
-    /// Resolve a disputed label with a human override.
+    Disputed {
+        #[arg(long)]
+        exercise_id: Option<String>,
+        #[arg(long)]
+        video_id: Option<String>,
+        #[arg(long)]
+        rep_id: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        include_submissions: Option<bool>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        envelope: bool,
+    },
+    /// Resolve a disputed label with a human or agent override.
     Resolve {
         label_id: String,
         #[arg(long, value_parser = ["good", "needs_work"])]
@@ -538,6 +795,9 @@ pub enum LabelCommand {
         status: Option<String>,
         #[arg(long)]
         notes: Option<String>,
+        /// Optional JSON array of per-fault verdicts, or `@path/to/file.json`.
+        #[arg(long)]
+        fault_verdicts: Option<String>,
     },
     /// Run the built-in batch vision-LLM auto-labeler job on the server.
     Autolabel {
@@ -577,6 +837,8 @@ pub enum LabelCommand {
         #[arg(long)]
         min_samples: Option<usize>,
         #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long)]
         apply: bool,
     },
     /// Print the latest saved calibration report from the server.
@@ -602,11 +864,24 @@ pub enum RunsCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum BundleCommand {
-    Verify,
+    Verify {
+        /// Optional bundle directory override.
+        #[arg(long)]
+        dir: Option<String>,
+    },
     Load {
         /// Bundle directory override (defaults to settings.bundle_dir on the server).
         #[arg(long)]
         dir: Option<String>,
+    },
+    /// Benchmark pose, bridge, and judging latency on host CPU (local, no server needed).
+    Bench {
+        #[arg(long, default_value = "bundle")]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 50)]
+        iters: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -647,6 +922,7 @@ struct ImportVideoPayload<'a> {
 
 /// Runs the CLI against `std::env::args_os()` and returns the process exit code.
 pub fn run() -> i32 {
+    updater::cleanup_stale_windows_old_binary();
     let args: Vec<OsString> = std::env::args_os().collect();
     let skip_auto_path = args.iter().skip(1).any(|arg| {
         let s = arg.to_string_lossy();
@@ -669,14 +945,31 @@ where
 {
     match Cli::try_parse_from(args) {
         Ok(cli) => {
-            if matches!(cli.command, Command::Mcp { action: None, .. }) {
-                return run_mcp_command(cli);
+            let human_mode = cli.human;
+            let Some(ref cmd) = cli.command else {
+                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                    return tui::run_tui(cli.server, cli.actor, cli.no_autostart, None);
+                }
+                let _ = Cli::command().print_help();
+                println!();
+                return 2;
+            };
+            match cmd {
+                Command::Mcp { action: None, .. } => return run_mcp_command(cli),
+                Command::Serve { .. } => return run_serve_command(cli),
+                Command::Tui { tab } => {
+                    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                        let out = json!({ "error": "interactive TUI requires a terminal (TTY)", "status": Value::Null });
+                        print_output("tui", ExitClass::Usage, &out, human_mode);
+                        return 2;
+                    }
+                    return tui::run_tui(cli.server, cli.actor, cli.no_autostart, tab.clone());
+                }
+                _ => {}
             }
-            if matches!(cli.command, Command::Serve { .. }) {
-                return run_serve_command(cli);
-            }
+            let hint = command_hint(cmd);
             let (class, out) = execute(cli);
-            print_json(&out);
+            print_output(&hint, class, &out, human_mode);
             exit_code(class)
         }
         Err(err) => {
@@ -687,6 +980,52 @@ where
             let _ = err.print();
             code
         }
+    }
+}
+
+fn command_hint(cmd: &Command) -> String {
+    match cmd {
+        Command::Status => "status",
+        Command::Health => "health",
+        Command::Videos { command: VideosCommand::List { .. } } => "videos list",
+        Command::Testing { command: TestingCommand::List } => "testing list",
+        Command::Testing { command: TestingCommand::Eval { .. } } => "testing eval",
+        Command::Testing { command: TestingCommand::Extract { .. } } => "testing extract",
+        Command::Models { command: ModelsCommand::List { .. } } => "models list",
+        Command::Models { command: ModelsCommand::Catalog } => "models catalog",
+        Command::Models { command: ModelsCommand::Download { .. } } => "models download",
+        Command::Jobs { command: JobsCommand::List { .. } } => "jobs list",
+        Command::Jobs { command: JobsCommand::Get { .. } } => "jobs get",
+        Command::Extract { .. } => "extract",
+        Command::Reps { command: RepsCommand::Propose { .. } } => "reps propose",
+        Command::Reps { command: RepsCommand::List { .. } } => "reps list",
+        Command::Train { .. } => "train",
+        Command::Runs { command: RunsCommand::List { .. } } => "runs list",
+        Command::Labels { command: LabelsCommand::List { .. } } => "labels list",
+        Command::Label { command: LabelCommand::Disputed { .. } } => "label disputed",
+        Command::Label { command: LabelCommand::Summary } => "label summary",
+        Command::Label { command: LabelCommand::Autolabel { .. } } => "label autolabel",
+        Command::Rubrics { command: RubricsCommand::List } => "rubrics list",
+        Command::Mcp { action: Some(McpCommand::Status), .. } => "mcp status",
+        Command::Server { command: ServerCommand::Status { .. } } => "server status",
+        Command::Service { command: ServiceCommand::Status { .. } } => "service status",
+        Command::Path { command: PathCommand::Status } => "path status",
+        Command::Bundle { command: BundleCommand::Verify { .. } } => "bundle verify",
+        Command::Update { command: Some(UpdateCommand::Install { .. }) } => "update install",
+        Command::Update { command: None | Some(UpdateCommand::Check { .. }) | Some(UpdateCommand::Prefs { .. }) } => "update check",
+        Command::Benchmark => "benchmark",
+        _ => "",
+    }
+    .to_string()
+}
+
+fn print_output(hint: &str, class: ExitClass, value: &Value, human_mode: bool) {
+    if human_mode {
+        let use_color =
+            std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
+        println!("{}", human::format_human(hint, class, value, use_color));
+    } else {
+        print_json(value);
     }
 }
 
@@ -710,14 +1049,14 @@ fn from_client(res: Result<Value, ClientError>) -> (ExitClass, Value) {
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedServer {
-    url: String,
-    source: &'static str,
-    explicit: bool,
-    discovered: Option<autostart::ServerRecord>,
+pub(crate) struct ResolvedServer {
+    pub url: String,
+    pub source: &'static str,
+    pub explicit: bool,
+    pub discovered: Option<autostart::ServerRecord>,
 }
 
-fn resolve_server_target(
+pub(crate) fn resolve_server_target(
     server_opt: Option<&str>,
     data_dir_opt: Option<&std::path::Path>,
 ) -> ResolvedServer {
@@ -790,7 +1129,7 @@ fn resolve_server_actor(
     (resolved.url, actor)
 }
 
-fn build_autostart_config(
+pub(crate) fn build_autostart_config(
     no_autostart: bool,
     workbench_bin: Option<PathBuf>,
     repo_root: Option<PathBuf>,
@@ -811,7 +1150,7 @@ fn build_autostart_config(
 
 fn run_serve_command(cli: Cli) -> i32 {
     let opts = match cli.command {
-        Command::Serve {
+        Some(Command::Serve {
             host,
             port,
             repo_root,
@@ -819,7 +1158,7 @@ fn run_serve_command(cli: Cli) -> i32 {
             ui_dir,
             bundle_dir,
             no_auto_path,
-        } => motions_workbench::ServeOptions {
+        }) => motions_workbench::ServeOptions {
             host,
             port,
             repo_root,
@@ -849,7 +1188,7 @@ fn run_serve_command(cli: Cli) -> i32 {
     }
 }
 
-fn open_url_in_browser(url: &str) -> bool {
+pub(crate) fn open_url_in_browser(url: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -893,12 +1232,12 @@ fn open_url_in_browser(url: &str) -> bool {
 fn run_mcp_command(cli: Cli) -> i32 {
     let no_autostart = cli.no_autostart;
     let (workbench_bin, repo_root, data_dir) = match cli.command {
-        Command::Mcp {
+        Some(Command::Mcp {
             action: None,
             workbench_bin,
             repo_root,
             data_dir,
-        } => (workbench_bin, repo_root, data_dir),
+        }) => (workbench_bin, repo_root, data_dir),
         _ => unreachable!("run_mcp_command only called for Command::Mcp with no subcommand"),
     };
     let (server, actor) = resolve_server_actor(cli.server, cli.actor, "agent:mcp");
@@ -1075,8 +1414,40 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
     let actor = resolve_actor(cli.actor, "agent:unknown");
     let no_autostart = cli.no_autostart;
 
-    if let Command::Server { command } = cli.command {
-        return execute_server_command(raw_server_opt.as_deref(), &actor, no_autostart, command);
+    let cmd = cli.command.expect("command presence checked in run_from");
+    match cmd {
+        Command::Serve { .. } => unreachable!("Command::Serve handled before execute"),
+        Command::Tui { .. } => unreachable!("Command::Tui handled before execute"),
+        Command::Mcp { action: None, .. } => unreachable!("stdio mcp handled in run_from"),
+        Command::Mcp {
+            action: Some(McpCommand::Config),
+            ..
+        } => {
+            let resolved = resolve_server_target(raw_server_opt.as_deref(), None);
+            return build_mcp_config_json(&resolved.url);
+        }
+        Command::Bundle {
+            command: BundleCommand::Bench { dir, iters, out },
+        } => return run_local_bench_bundle(&dir, iters, out.as_deref()),
+        Command::Shootout {
+            clips,
+            pose_models,
+            out,
+            max_frames,
+        } => return run_local_shootout(&clips, &pose_models, out.as_deref(), max_frames),
+        Command::StressTest { bundle, out } => {
+            return run_local_stress_test(bundle.as_deref(), out.as_deref());
+        }
+        Command::Update { command } => {
+            return execute_update_command(command, raw_server_opt.as_deref(), &actor);
+        }
+        _ => {}
+    }
+
+    let raw_server_opt_clone = raw_server_opt.clone();
+    let cli_cmd = cmd;
+    if let Command::Server { command } = cli_cmd {
+        return execute_server_command(raw_server_opt_clone.as_deref(), &actor, no_autostart, command);
     }
 
     if let Command::Ui {
@@ -1086,9 +1457,9 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         workbench_bin,
         repo_root,
         data_dir,
-    } = cli.command
+    } = cli_cmd
     {
-        let resolved = resolve_server_target(raw_server_opt.as_deref(), data_dir.as_deref());
+        let resolved = resolve_server_target(raw_server_opt_clone.as_deref(), data_dir.as_deref());
         warn_if_version_mismatch(&resolved);
         let cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
         let started_res = if resolved.explicit {
@@ -1139,36 +1510,80 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         }));
     }
 
-    let resolved = resolve_server_target(raw_server_opt.as_deref(), None);
+    let resolved = resolve_server_target(raw_server_opt_clone.as_deref(), None);
     warn_if_version_mismatch(&resolved);
     let autostart_cfg = build_autostart_config(no_autostart, None, None, None);
     let client = Client::with_autostart(&resolved.url, &actor, autostart_cfg);
 
-    match cli.command {
+    match cli_cmd {
         Command::Status => from_client(client.get("/api/pipeline/status")),
         Command::Health => from_client(client.get("/api/health")),
         Command::Index => from_client(client.get("/api/index")),
         Command::Serve { .. } => unreachable!("Command::Serve handled before execute"),
         Command::Server { .. } => unreachable!("Command::Server handled above"),
         Command::Ui { .. } => unreachable!("Command::Ui handled above"),
+        Command::Tui { .. } => unreachable!("Command::Tui handled before execute"),
+        Command::Shootout { .. } => unreachable!("Command::Shootout handled above"),
+        Command::StressTest { .. } => unreachable!("Command::StressTest handled above"),
+        Command::Update { .. } => unreachable!("Command::Update handled above"),
         Command::Videos { command } => match command {
-            VideosCommand::List => match client.get("/api/index") {
-                Ok(index) => ok(index.get("videos").cloned().unwrap_or(Value::Null)),
-                Err(err) => (err.exit_class(), err.to_json()),
-            },
+            VideosCommand::List {
+                split,
+                exercise_id,
+                person_id,
+                has_dots,
+                limit,
+                offset,
+                envelope,
+            } => {
+                let mut owned: Vec<(&str, String)> = Vec::new();
+                if let Some(s) = split {
+                    owned.push(("split", s));
+                }
+                if let Some(ex) = exercise_id {
+                    owned.push(("exercise_id", ex));
+                }
+                if let Some(p) = person_id {
+                    owned.push(("person_id", p));
+                }
+                if let Some(hd) = has_dots {
+                    owned.push(("has_dots", hd.to_string()));
+                }
+                if let Some(l) = limit {
+                    owned.push(("limit", l.to_string()));
+                }
+                if let Some(o) = offset {
+                    owned.push(("offset", o.to_string()));
+                }
+                let qref: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let want_env = envelope || limit.is_some() || offset.is_some();
+                match client.get_with_query("/api/videos", &qref) {
+                    Ok(resp) => {
+                        if want_env {
+                            ok(resp)
+                        } else {
+                            ok(resp.get("videos").cloned().unwrap_or_else(|| json!([])))
+                        }
+                    }
+                    Err(err) => (err.exit_class(), err.to_json()),
+                }
+            }
             VideosCommand::Import {
                 path,
                 person_id,
                 exercise_id,
                 is_reference,
+                camera_view,
+                dataset,
+                licence,
+                commercial_ok,
             } => {
-                let payload = ImportVideoPayload {
+                let mut body = match serde_json::to_value(ImportVideoPayload {
                     path: &path,
                     person_id: &person_id,
                     exercise_id: &exercise_id,
                     is_reference,
-                };
-                let body = match serde_json::to_value(payload) {
+                }) {
                     Ok(v) => v,
                     Err(err) => {
                         return (
@@ -1177,6 +1592,20 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                         );
                     }
                 };
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(cv) = camera_view {
+                        obj.insert("camera_view".to_string(), json!(cv));
+                    }
+                    if let Some(ds) = dataset {
+                        obj.insert("dataset".to_string(), json!(ds));
+                    }
+                    if let Some(lic) = licence {
+                        obj.insert("licence".to_string(), json!(lic));
+                    }
+                    if let Some(ok_flag) = commercial_ok {
+                        obj.insert("commercial_ok".to_string(), json!(ok_flag));
+                    }
+                }
                 from_client(client.post("/api/videos/import", &body))
             }
             VideosCommand::Update {
@@ -1185,6 +1614,10 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 exercise_id,
                 split,
                 is_reference,
+                camera_view,
+                dataset,
+                licence,
+                commercial_ok,
             } => {
                 let mut body = Map::new();
                 if let Some(v) = person_id {
@@ -1199,8 +1632,69 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 if let Some(v) = is_reference {
                     body.insert("is_reference".to_string(), json!(v));
                 }
+                if let Some(v) = camera_view {
+                    body.insert("camera_view".to_string(), json!(v));
+                }
+                if let Some(v) = dataset {
+                    body.insert("dataset".to_string(), json!(v));
+                }
+                if let Some(v) = licence {
+                    body.insert("licence".to_string(), json!(v));
+                }
+                if let Some(v) = commercial_ok {
+                    body.insert("commercial_ok".to_string(), json!(v));
+                }
                 from_client(client.patch(
                     &format!("/api/videos/{}", encode_path_segment(&id)),
+                    &Value::Object(body),
+                ))
+            }
+            VideosCommand::Delete { id } => from_client(client.delete(&format!(
+                "/api/videos/{}",
+                encode_path_segment(&id)
+            ))),
+            VideosCommand::DotsSummary { id } => from_client(client.get(&format!(
+                "/api/videos/{}/dots/summary",
+                encode_path_segment(&id)
+            ))),
+        },
+        Command::Testing { command } => match command {
+            TestingCommand::List => from_client(client.get("/api/testing/videos")),
+            TestingCommand::Import { path, exercise_id } => from_client(client.post(
+                "/api/testing/videos/import",
+                &json!({ "path": path, "exercise_id": exercise_id }),
+            )),
+            TestingCommand::Extract {
+                id,
+                wait,
+                timeout_secs,
+            } => start_job(
+                &client,
+                client.post(
+                    &format!("/api/testing/videos/{}/extract", encode_path_segment(&id)),
+                    &json!({}),
+                ),
+                wait,
+                timeout_secs,
+            ),
+            TestingCommand::Delete { id } => from_client(client.delete(&format!(
+                "/api/testing/videos/{}",
+                encode_path_segment(&id)
+            ))),
+            TestingCommand::Eval {
+                id,
+                engine,
+                exercise_id,
+            } => {
+                let mut body = Map::new();
+                if let Some(eng) = engine {
+                    body.insert("engine".to_string(), json!(eng));
+                }
+                if let Some(ex) = exercise_id {
+                    body.insert("exercise_id".to_string(), json!(ex));
+                }
+                from_client(client.post(
+                    &format!("/api/testing/videos/{}/evaluate", encode_path_segment(&id)),
                     &Value::Object(body),
                 ))
             }
@@ -1212,18 +1706,52 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             )),
         },
         Command::Extract {
-            video_id,
+            video_ids,
+            pose_model_path,
+            skip_existing,
             wait,
             timeout_secs,
         } => {
-            let body = match video_id {
-                Some(id) => json!({ "video_ids": [id] }),
-                None => json!({}),
-            };
-            start_job(&client, client.post("/api/jobs/extract", &body), wait, timeout_secs)
+            let mut body = Map::new();
+            let clean_ids: Vec<String> = video_ids
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !clean_ids.is_empty() {
+                body.insert("video_ids".to_string(), json!(clean_ids));
+            }
+            if let Some(p) = pose_model_path {
+                body.insert("pose_model_path".to_string(), json!(p));
+            }
+            if skip_existing {
+                body.insert("skip_existing".to_string(), json!(true));
+            }
+            start_job(
+                &client,
+                client.post("/api/jobs/extract", &Value::Object(body)),
+                wait,
+                timeout_secs,
+            )
         }
         Command::Splits { command } => match command {
-            SplitsCommand::Auto => from_client(client.post("/api/splits/auto", &json!({}))),
+            SplitsCommand::Auto {
+                train_ratio,
+                val_ratio,
+                seed,
+            } => {
+                let mut body = Map::new();
+                if let Some(r) = train_ratio {
+                    body.insert("train_ratio".to_string(), json!(r));
+                }
+                if let Some(r) = val_ratio {
+                    body.insert("val_ratio".to_string(), json!(r));
+                }
+                if let Some(s) = seed {
+                    body.insert("seed".to_string(), json!(s));
+                }
+                from_client(client.post("/api/splits/auto", &Value::Object(body)))
+            }
             SplitsCommand::Lock => from_client(client.post("/api/splits/lock", &json!({}))),
         },
         Command::Train {
@@ -1272,15 +1800,55 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             ))),
         },
         Command::Jobs { command } => match command {
-            JobsCommand::List => from_client(client.get("/api/jobs")),
+            JobsCommand::List {
+                status,
+                kind,
+                limit,
+                offset,
+                max_logs,
+                envelope,
+            } => {
+                let mut owned: Vec<(&str, String)> = Vec::new();
+                if let Some(s) = status {
+                    owned.push(("status", s));
+                }
+                if let Some(k) = kind {
+                    owned.push(("kind", k));
+                }
+                if let Some(l) = limit {
+                    owned.push(("limit", l.to_string()));
+                }
+                if let Some(o) = offset {
+                    owned.push(("offset", o.to_string()));
+                }
+                if let Some(m) = max_logs {
+                    owned.push(("max_logs", m.to_string()));
+                }
+                if envelope {
+                    owned.push(("envelope", "true".to_string()));
+                }
+                let qref: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                from_client(client.get_with_query("/api/jobs", &qref))
+            }
             JobsCommand::Get { id } => from_client(client.get(&format!(
                 "/api/jobs/{}",
                 encode_path_segment(&id)
             ))),
             JobsCommand::Wait { id, timeout_secs } => wait_for_job(&client, &id, timeout_secs),
+            JobsCommand::Cancel { id } => from_client(client.post(
+                &format!("/api/jobs/{}/cancel", encode_path_segment(&id)),
+                &json!({}),
+            )),
         },
         Command::Models { command } => match command {
-            ModelsCommand::List => from_client(client.get("/api/models")),
+            ModelsCommand::List { with_active } => {
+                let query: &[(&str, &str)] = if with_active {
+                    &[("with_active", "true")]
+                } else {
+                    &[]
+                };
+                from_client(client.get_with_query("/api/models", query))
+            }
             ModelsCommand::Catalog => from_client(client.get("/api/models/catalog")),
             ModelsCommand::Download {
                 catalog_id,
@@ -1304,7 +1872,17 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 commercial_ok,
                 expected_sha256,
                 output_format,
+                input_size,
             } => {
+                if !input_size.is_empty() && input_size.len() != 4 {
+                    return (
+                        ExitClass::Usage,
+                        json!({
+                            "error": format!("--input-size must have exactly 4 dimensions (got {})", input_size.len()),
+                            "status": Value::Null,
+                        }),
+                    );
+                }
                 let display_name = name.unwrap_or_else(|| model_id.clone());
                 let mut body = json!({
                     "model_id": model_id,
@@ -1321,12 +1899,52 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                     if let Some(fmt) = output_format {
                         obj.insert("output_format".to_string(), json!(fmt));
                     }
+                    if !input_size.is_empty() {
+                        obj.insert("input_size".to_string(), json!(input_size));
+                    }
                 }
                 from_client(client.post("/api/models/register", &body))
             }
         },
         Command::Labels { command } => match command {
-            LabelsCommand::List => from_client(client.get("/api/labels")),
+            LabelsCommand::List {
+                status,
+                exercise_id,
+                video_id,
+                rep_id,
+                include_submissions,
+                limit,
+                offset,
+                envelope,
+            } => {
+                let mut owned: Vec<(&str, String)> = Vec::new();
+                if let Some(s) = status {
+                    owned.push(("status", s));
+                }
+                if let Some(ex) = exercise_id {
+                    owned.push(("exercise_id", ex));
+                }
+                if let Some(v) = video_id {
+                    owned.push(("video_id", v));
+                }
+                if let Some(r) = rep_id {
+                    owned.push(("rep_id", r));
+                }
+                if let Some(inc) = include_submissions {
+                    owned.push(("include_submissions", inc.to_string()));
+                }
+                if let Some(l) = limit {
+                    owned.push(("limit", l.to_string()));
+                }
+                if let Some(o) = offset {
+                    owned.push(("offset", o.to_string()));
+                }
+                if envelope {
+                    owned.push(("envelope", "true".to_string()));
+                }
+                let qref: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                from_client(client.get_with_query("/api/labels", &qref))
+            }
             LabelsCommand::Delete { id } => from_client(client.delete(&format!(
                 "/api/labels/{}",
                 encode_path_segment(&id)
@@ -1377,13 +1995,69 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                     timeout_secs,
                 )
             }
-            RepsCommand::List { video_id } => {
-                let query_value = video_id.as_deref().filter(|s| !s.trim().is_empty());
-                let query: &[(&str, &str)] = match query_value {
-                    Some(v) => &[("video_id", v)],
-                    None => &[],
+            RepsCommand::List {
+                video_id,
+                exercise_id,
+                split,
+                compact,
+                limit,
+                offset,
+                envelope,
+            } => {
+                let mut owned: Vec<(&str, String)> = Vec::new();
+                if let Some(v) = video_id.filter(|s| !s.trim().is_empty()) {
+                    owned.push(("video_id", v));
+                }
+                if let Some(ex) = exercise_id {
+                    owned.push(("exercise_id", ex));
+                }
+                if let Some(s) = split {
+                    owned.push(("split", s));
+                }
+                if compact {
+                    owned.push(("compact", "true".to_string()));
+                }
+                if let Some(l) = limit {
+                    owned.push(("limit", l.to_string()));
+                }
+                if let Some(o) = offset {
+                    owned.push(("offset", o.to_string()));
+                }
+                if envelope {
+                    owned.push(("envelope", "true".to_string()));
+                }
+                let qref: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                from_client(client.get_with_query("/api/reps", &qref))
+            }
+            RepsCommand::Inspect {
+                rep_id,
+                include_metrics,
+            } => {
+                let task_path = format!(
+                    "/api/label-tasks/{}/files/task.json",
+                    encode_path_segment(&rep_id)
+                );
+                let task = match client.get(&task_path) {
+                    Ok(v) => v,
+                    Err(err) => return (err.exit_class(), err.to_json()),
                 };
-                from_client(client.get_with_query("/api/reps", query))
+                let metrics = if include_metrics {
+                    let m_path = format!(
+                        "/api/label-tasks/{}/files/metrics.json",
+                        encode_path_segment(&rep_id)
+                    );
+                    match client.get(&m_path) {
+                        Ok(v) => Some(v),
+                        Err(err) => return (err.exit_class(), err.to_json()),
+                    }
+                } else {
+                    None
+                };
+                let mut obj = json!({ "rep_id": rep_id, "task": task });
+                if let Some(m) = metrics {
+                    obj["metrics"] = m;
+                }
+                ok(obj)
             }
             RepsCommand::File { rep_id, name, out } => {
                 let path = format!(
@@ -1400,6 +2074,18 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 "/api/rubrics/{}",
                 encode_path_segment(&exercise_id)
             ))),
+            RubricsCommand::SetFault {
+                exercise_id,
+                fault_id,
+                enabled,
+            } => from_client(client.patch(
+                &format!(
+                    "/api/rubrics/{}/faults/{}",
+                    encode_path_segment(&exercise_id),
+                    encode_path_segment(&fault_id)
+                ),
+                &json!({ "auto_label_enabled": enabled }),
+            )),
         },
         Command::Label { command } => match command {
             LabelCommand::Next { model, exercise_id } => {
@@ -1461,14 +2147,56 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 ))
             }
             LabelCommand::Summary => from_client(client.get("/api/label-tasks/summary")),
-            LabelCommand::Disputed => {
-                from_client(client.get_with_query("/api/labels", &[("status", "disputed")]))
+            LabelCommand::Release { rep_id, model } => {
+                let mut body = Map::new();
+                if let Some(m) = model {
+                    body.insert("model".to_string(), json!(m));
+                }
+                from_client(client.post(
+                    &format!("/api/label-tasks/{}/release", encode_path_segment(&rep_id)),
+                    &Value::Object(body),
+                ))
+            }
+            LabelCommand::Disputed {
+                exercise_id,
+                video_id,
+                rep_id,
+                include_submissions,
+                limit,
+                offset,
+                envelope,
+            } => {
+                let mut owned: Vec<(&str, String)> = vec![("status", "disputed".to_string())];
+                if let Some(ex) = exercise_id {
+                    owned.push(("exercise_id", ex));
+                }
+                if let Some(v) = video_id {
+                    owned.push(("video_id", v));
+                }
+                if let Some(r) = rep_id {
+                    owned.push(("rep_id", r));
+                }
+                if let Some(inc) = include_submissions {
+                    owned.push(("include_submissions", inc.to_string()));
+                }
+                if let Some(l) = limit {
+                    owned.push(("limit", l.to_string()));
+                }
+                if let Some(o) = offset {
+                    owned.push(("offset", o.to_string()));
+                }
+                if envelope {
+                    owned.push(("envelope", "true".to_string()));
+                }
+                let qref: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                from_client(client.get_with_query("/api/labels", &qref))
             }
             LabelCommand::Resolve {
                 label_id,
                 overall,
                 status,
                 notes,
+                fault_verdicts,
             } => {
                 let mut body = json!({ "overall": overall });
                 if let (Some(obj), Some(st)) = (body.as_object_mut(), status) {
@@ -1476,6 +2204,38 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 }
                 if let (Some(obj), Some(n)) = (body.as_object_mut(), notes) {
                     obj.insert("notes".to_string(), json!(n));
+                }
+                if let (Some(obj), Some(fv_raw)) = (body.as_object_mut(), fault_verdicts) {
+                    let parsed_text = if let Some(path) = fv_raw.strip_prefix('@') {
+                        match std::fs::read_to_string(path) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                return (
+                                    ExitClass::ApiError,
+                                    json!({ "error": format!("cannot read fault verdicts file {path}: {err}"), "status": Value::Null }),
+                                );
+                            }
+                        }
+                    } else {
+                        fv_raw
+                    };
+                    match serde_json::from_str::<Value>(&parsed_text) {
+                        Ok(arr @ Value::Array(_)) => {
+                            obj.insert("fault_verdicts".to_string(), arr);
+                        }
+                        Ok(_) => {
+                            return (
+                                ExitClass::Usage,
+                                json!({ "error": "--fault-verdicts must be a JSON array", "status": Value::Null }),
+                            );
+                        }
+                        Err(err) => {
+                            return (
+                                ExitClass::Usage,
+                                json!({ "error": format!("invalid --fault-verdicts JSON: {err}"), "status": Value::Null }),
+                            );
+                        }
+                    }
                 }
                 from_client(client.post(
                     &format!("/api/labels/{}/resolve", encode_path_segment(&label_id)),
@@ -1526,6 +2286,7 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 exercise_id,
                 kappa_threshold,
                 min_samples,
+                seed,
                 apply,
             } => {
                 let mut body = json!({ "apply": apply });
@@ -1539,6 +2300,9 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                     if let Some(n) = min_samples {
                         obj.insert("min_samples".to_string(), json!(n));
                     }
+                    if let Some(s) = seed {
+                        obj.insert("seed".to_string(), json!(s));
+                    }
                 }
                 from_client(client.post("/api/label-tasks/calibrate", &body))
             }
@@ -1547,7 +2311,13 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             }
         },
         Command::Bundle { command } => match command {
-            BundleCommand::Verify => from_client(client.get("/api/bundle/verify")),
+            BundleCommand::Verify { dir } => {
+                let query: Vec<(&str, &str)> = match dir.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(d) => vec![("dir", d)],
+                    None => vec![],
+                };
+                from_client(client.get_with_query("/api/bundle/verify", &query))
+            }
             BundleCommand::Load { dir } => {
                 let body = match dir {
                     Some(d) => json!({ "dir": d }),
@@ -1555,6 +2325,7 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 };
                 from_client(client.post("/api/bundle/load", &body))
             }
+            BundleCommand::Bench { .. } => unreachable!("Command::Bundle::Bench handled above"),
         },
         Command::Benchmark => from_client(client.get("/api/benchmark")),
         Command::Settings { command } => match command {
@@ -1600,6 +2371,104 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         Command::Mcp { action: None, .. } => unreachable!("stdio mcp handled in run_from"),
         Command::Service { command } => execute_service_command(command),
         Command::Path { command } => execute_path_command(command),
+    }
+}
+
+fn execute_update_command(
+    command: Option<UpdateCommand>,
+    server_opt: Option<&str>,
+    actor: &str,
+) -> (ExitClass, Value) {
+    match command.unwrap_or(UpdateCommand::Check {
+        force: true,
+        data_dir: None,
+    }) {
+        UpdateCommand::Check { force, data_dir } => {
+            let dir = data_dir.unwrap_or_else(autostart::default_user_data_dir);
+            let status = updater::check_for_updates(&dir, force);
+            match serde_json::to_value(status) {
+                Ok(v) => ok(v),
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
+        UpdateCommand::Install {
+            target,
+            version,
+            dry_run,
+            no_launch,
+            no_restart,
+            target_path,
+            data_dir,
+        } => {
+            let dir = data_dir.unwrap_or_else(autostart::default_user_data_dir);
+            let opts = updater::ApplyUpdateOptions {
+                target,
+                version,
+                dry_run,
+                launch_installer: !no_launch,
+                target_cli_path: target_path,
+            };
+            match updater::apply_update(&dir, &opts, |_, _| {}, || false) {
+                Ok(mut res) => {
+                    if !res.dry_run
+                        && res.action_taken == "replaced_cli"
+                        && !no_restart
+                    {
+                        let resolved = resolve_server_target(server_opt, Some(&dir));
+                        if autostart::is_workbench_healthy(&resolved.url) {
+                            let (cls, _) = stop_running_server(&resolved.url, actor, false);
+                            if cls == ExitClass::Success {
+                                let cfg = build_autostart_config(false, None, None, Some(dir.clone()));
+                                if autostart::ensure_default_server_running(8765, &cfg).is_ok() {
+                                    res.restart_required = false;
+                                    res.next_step = "CLI updated and local motions server restarted cleanly.".to_string();
+                                }
+                            }
+                        }
+                    }
+                    match serde_json::to_value(res) {
+                        Ok(v) => ok(v),
+                        Err(e) => (
+                            ExitClass::ApiError,
+                            json!({ "error": e.to_string(), "status": Value::Null }),
+                        ),
+                    }
+                }
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
+        UpdateCommand::Prefs {
+            auto_check,
+            dismiss,
+            clear_dismissed,
+            data_dir,
+        } => {
+            let dir = data_dir.unwrap_or_else(autostart::default_user_data_dir);
+            let dismissed_opt = if clear_dismissed {
+                Some(None)
+            } else {
+                dismiss.map(Some)
+            };
+            match updater::update_prefs(&dir, auto_check, dismissed_opt) {
+                Ok(st) => match serde_json::to_value(st) {
+                    Ok(v) => ok(v),
+                    Err(e) => (
+                        ExitClass::ApiError,
+                        json!({ "error": e.to_string(), "status": Value::Null }),
+                    ),
+                },
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
     }
 }
 
@@ -1661,9 +2530,202 @@ fn execute_path_command(command: PathCommand) -> (ExitClass, Value) {
     }
 }
 
+pub(crate) fn build_mcp_config_json(server_url: &str) -> (ExitClass, Value) {
+    let base = server_url.trim().trim_end_matches('/');
+    let mcp_http_url = format!("{base}/mcp");
+    let motions_bin = mcp_install::resolve_motions_binary();
+    let args = vec![
+        "mcp".to_string(),
+        "--server".to_string(),
+        base.to_string(),
+        "--actor".to_string(),
+        "agent:desktop".to_string(),
+    ];
+    let command_line = format!("\"{motions_bin}\" mcp --server {base} --actor agent:desktop");
+    let cli_install_command = format!("\"{motions_bin}\" mcp install --server {base}");
+    ok(json!({
+        "server_url": base,
+        "mcp_http_url": mcp_http_url,
+        "motions_bin": motions_bin,
+        "cli_available": true,
+        "default_transport": "stdio",
+        "autostart": true,
+        "args": args,
+        "command_line": command_line,
+        "cli_install_command": cli_install_command,
+        "config_json": {
+            "mcpServers": {
+                "motions": {
+                    "command": motions_bin,
+                    "args": args,
+                }
+            }
+        },
+        "http_config_json": {
+            "mcpServers": {
+                "motions": {
+                    "url": mcp_http_url,
+                }
+            }
+        },
+    }))
+}
+
+fn write_optional_out(out: Option<&std::path::Path>, value: &Value) -> Result<(), String> {
+    if let Some(path) = out {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        std::fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn run_local_bench_bundle(
+    dir: &std::path::Path,
+    iters: usize,
+    out: Option<&std::path::Path>,
+) -> (ExitClass, Value) {
+    match motions_inference::benchmark_bundle(dir, iters) {
+        Ok(report) => match serde_json::to_value(report) {
+            Ok(v) => {
+                if let Err(e) = write_optional_out(out, &v) {
+                    return (
+                        ExitClass::ApiError,
+                        json!({ "error": format!("failed writing output file: {e}"), "status": Value::Null }),
+                    );
+                }
+                ok(v)
+            }
+            Err(e) => (
+                ExitClass::ApiError,
+                json!({ "error": e.to_string(), "status": Value::Null }),
+            ),
+        },
+        Err(e) => (
+            ExitClass::ApiError,
+            json!({ "error": e.to_string(), "status": Value::Null }),
+        ),
+    }
+}
+
+fn run_local_shootout(
+    clips: &[PathBuf],
+    pose_models: &[PathBuf],
+    out: Option<&std::path::Path>,
+    max_frames: Option<usize>,
+) -> (ExitClass, Value) {
+    let mut backends: Vec<Box<dyn motions_inference::PoseBackend>> =
+        Vec::with_capacity(pose_models.len());
+    for (idx, path) in pose_models.iter().enumerate() {
+        let model_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("onnx_pose_{idx}"));
+        let shape = motions_inference::inspect_onnx_input_size(path)
+            .ok()
+            .flatten();
+        let (h, w, fmt) = if let Some(ref dims) = shape
+            && dims.len() == 4
+            && dims[3] == 3
+        {
+            (dims[1], dims[2], motions_inference::OneStageFormat::MoveNet17)
+        } else if let Some(ref dims) = shape
+            && dims.len() == 4
+        {
+            let fmt = if model_id.to_ascii_lowercase().contains("movenet") {
+                motions_inference::OneStageFormat::MoveNet17
+            } else {
+                motions_inference::OneStageFormat::SimpleKeypoints
+            };
+            (dims[2], dims[3], fmt)
+        } else {
+            (256, 256, motions_inference::OneStageFormat::SimpleKeypoints)
+        };
+        match motions_inference::OneStageOnnxPoseBackend::load(
+            path,
+            &model_id,
+            "1.0.0",
+            motions_core::SkeletonId::Coco17,
+            h,
+            w,
+            fmt,
+        ) {
+            Ok(b) => backends.push(Box::new(b)),
+            Err(e) => {
+                return (
+                    ExitClass::ApiError,
+                    json!({ "error": format!("failed loading pose model {}: {e}", path.display()), "status": Value::Null }),
+                );
+            }
+        }
+    }
+    match motions_inference::run_shootout(clips, &mut backends, max_frames) {
+        Ok(results) => match serde_json::to_value(results) {
+            Ok(v) => {
+                if let Err(e) = write_optional_out(out, &v) {
+                    return (
+                        ExitClass::ApiError,
+                        json!({ "error": format!("failed writing output file: {e}"), "status": Value::Null }),
+                    );
+                }
+                ok(v)
+            }
+            Err(e) => (
+                ExitClass::ApiError,
+                json!({ "error": e.to_string(), "status": Value::Null }),
+            ),
+        },
+        Err(e) => (
+            ExitClass::ApiError,
+            json!({ "error": e.to_string(), "status": Value::Null }),
+        ),
+    }
+}
+
+fn run_local_stress_test(
+    bundle: Option<&std::path::Path>,
+    out: Option<&std::path::Path>,
+) -> (ExitClass, Value) {
+    match motions_inference::run_stress_suite(bundle) {
+        Ok(report) => {
+            let passed = report.all_passed;
+            match serde_json::to_value(report) {
+                Ok(v) => {
+                    if let Err(e) = write_optional_out(out, &v) {
+                        return (
+                            ExitClass::ApiError,
+                            json!({ "error": format!("failed writing output file: {e}"), "status": Value::Null }),
+                        );
+                    }
+                    let class = if passed {
+                        ExitClass::Success
+                    } else {
+                        ExitClass::ApiError
+                    };
+                    (class, v)
+                }
+                Err(e) => (
+                    ExitClass::ApiError,
+                    json!({ "error": e.to_string(), "status": Value::Null }),
+                ),
+            }
+        }
+        Err(e) => (
+            ExitClass::ApiError,
+            json!({ "error": e.to_string(), "status": Value::Null }),
+        ),
+    }
+}
+
 fn execute_mcp_action(action: McpCommand, server_url: &str) -> (ExitClass, Value) {
     let env = mcp_install::PlatformEnv::current();
     match action {
+        McpCommand::Config => build_mcp_config_json(server_url),
         McpCommand::Status => {
             let clients = mcp_install::list_client_statuses(&env);
             let detected_count = clients.iter().filter(|c| c.detected).count();
@@ -1704,6 +2766,7 @@ fn execute_mcp_action(action: McpCommand, server_url: &str) -> (ExitClass, Value
                 motions_bin: motions_bin.unwrap_or_else(mcp_install::resolve_motions_binary),
                 server_url: server_url.to_string(),
                 transport: tr,
+                cli_available: true,
             };
             let results: Vec<_> = selected
                 .iter()
@@ -1987,7 +3050,7 @@ mod tests {
             "--wait",
         ])
         .expect("propose args parse");
-        match cli.command {
+        match cli.command.expect("command") {
             Command::Reps {
                 command:
                     RepsCommand::Propose {
@@ -2015,7 +3078,7 @@ mod tests {
             "/tmp/g.png",
         ])
         .expect("file args parse");
-        match cli.command {
+        match cli.command.expect("command") {
             Command::Reps {
                 command:
                     RepsCommand::File {
@@ -2043,7 +3106,7 @@ mod tests {
         let cli = Cli::try_parse_from(["motions", "rubrics", "get", "squat"]).expect("rubrics get");
         assert!(matches!(
             cli.command,
-            Command::Rubrics { command: RubricsCommand::Get { exercise_id } } if exercise_id == "squat"
+            Some(Command::Rubrics { command: RubricsCommand::Get { exercise_id } }) if exercise_id == "squat"
         ));
 
         let cli = Cli::try_parse_from([
@@ -2058,9 +3121,9 @@ mod tests {
         .expect("label next");
         assert!(matches!(
             cli.command,
-            Command::Label {
+            Some(Command::Label {
                 command: LabelCommand::Next { model, exercise_id }
-            } if model.as_deref() == Some("claude-opus-5-5")
+            }) if model.as_deref() == Some("claude-opus-5-5")
                 && exercise_id.as_deref() == Some("squat")
         ));
 
@@ -2075,9 +3138,9 @@ mod tests {
         .expect("label submit --file");
         assert!(matches!(
             cli.command,
-            Command::Label {
+            Some(Command::Label {
                 command: LabelCommand::Submit { rep_id, file, stdin }
-            } if rep_id == "vid_1_r0"
+            }) if rep_id == "vid_1_r0"
                 && file.as_deref() == Some(std::path::Path::new("/tmp/sub.json"))
                 && !stdin
         ));
@@ -2092,9 +3155,9 @@ mod tests {
         .expect("label submit --stdin");
         assert!(matches!(
             cli.command,
-            Command::Label {
+            Some(Command::Label {
                 command: LabelCommand::Submit { stdin, file: None, .. }
-            } if stdin
+            }) if stdin
         ));
 
         let cli = Cli::try_parse_from([
@@ -2108,16 +3171,19 @@ mod tests {
             "gold",
             "--notes",
             "reviewed by clinician",
+            "--fault-verdicts",
+            "[{\"fault_id\":\"knee_valgus\",\"decided_by\":\"llm\",\"verdict\":\"no\",\"confidence\":0.9,\"reason\":\"aligned\"}]",
         ])
         .expect("label resolve");
         assert!(matches!(
             cli.command,
-            Command::Label {
-                command: LabelCommand::Resolve { label_id, overall, status, notes }
-            } if label_id == "lbl_1"
+            Some(Command::Label {
+                command: LabelCommand::Resolve { label_id, overall, status, notes, fault_verdicts }
+            }) if label_id == "lbl_1"
                 && overall == "good"
                 && status.as_deref() == Some("gold")
                 && notes.as_deref() == Some("reviewed by clinician")
+                && fault_verdicts.is_some()
         ));
 
         // Missing --file/--stdin and invalid enum values are usage errors (exit code 2).
@@ -2144,77 +3210,81 @@ mod tests {
         assert!(!mcp_default.no_autostart);
         assert!(matches!(
             mcp_default.command,
-            Command::Mcp { action: None, .. }
+            Some(Command::Mcp { action: None, .. })
         ));
         let mcp_no_auto = Cli::try_parse_from(["motions", "mcp", "--no-autostart", "--data-dir", "/tmp/md"]).unwrap();
         assert!(mcp_no_auto.no_autostart);
         assert!(matches!(
             mcp_no_auto.command,
-            Command::Mcp { action: None, data_dir: Some(_), .. }
+            Some(Command::Mcp { action: None, data_dir: Some(_), .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "serve", "--port", "9090", "--no-auto-path"]).unwrap().command,
-            Command::Serve { port: 9090, no_auto_path: true, .. }
+            Some(Command::Serve { port: 9090, no_auto_path: true, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "ui", "--view", "training", "--no-browser"]).unwrap().command,
-            Command::Ui { view: Some(ref v), no_browser: true, .. } if v == "training"
+            Some(Command::Ui { view: Some(ref v), no_browser: true, .. }) if v == "training"
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "open"]).unwrap().command,
-            Command::Ui { view: None, browser: false, no_browser: false, .. }
+            Some(Command::Ui { view: None, browser: false, no_browser: false, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "ui", "--browser"]).unwrap().command,
-            Command::Ui { browser: true, .. }
+            Some(Command::Ui { browser: true, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "server", "status"]).unwrap().command,
-            Command::Server { command: ServerCommand::Status { .. } }
+            Some(Command::Server { command: ServerCommand::Status { .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "server", "start", "--port", "9001"]).unwrap().command,
-            Command::Server { command: ServerCommand::Start { port: Some(9001), .. } }
+            Some(Command::Server { command: ServerCommand::Start { port: Some(9001), .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "server", "stop", "--force"]).unwrap().command,
-            Command::Server { command: ServerCommand::Stop { force: true, .. } }
+            Some(Command::Server { command: ServerCommand::Stop { force: true, .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "server", "restart", "--port", "9002"]).unwrap().command,
-            Command::Server { command: ServerCommand::Restart { port: Some(9002), .. } }
+            Some(Command::Server { command: ServerCommand::Restart { port: Some(9002), .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "mcp", "status"]).unwrap().command,
-            Command::Mcp { action: Some(McpCommand::Status), .. }
+            Some(Command::Mcp { action: Some(McpCommand::Status), .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "mcp", "config"]).unwrap().command,
+            Some(Command::Mcp { action: Some(McpCommand::Config), .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "mcp", "install", "--clients", "antigravity,cursor", "--transport", "http", "--dry-run"]).unwrap().command,
-            Command::Mcp { action: Some(McpCommand::Install { dry_run: true, .. }), .. }
+            Some(Command::Mcp { action: Some(McpCommand::Install { dry_run: true, .. }), .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "service", "status"]).unwrap().command,
-            Command::Service { command: ServiceCommand::Status { port: 8765 } }
+            Some(Command::Service { command: ServiceCommand::Status { port: 8765 } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "service", "install", "--dry-run"]).unwrap().command,
-            Command::Service { command: ServiceCommand::Install { dry_run: true, .. } }
+            Some(Command::Service { command: ServiceCommand::Install { dry_run: true, .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "path", "status"]).unwrap().command,
-            Command::Path { command: PathCommand::Status }
+            Some(Command::Path { command: PathCommand::Status })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "path", "install", "--dry-run", "--auto"]).unwrap().command,
-            Command::Path { command: PathCommand::Install { dry_run: true, auto: true, .. } }
+            Some(Command::Path { command: PathCommand::Install { dry_run: true, auto: true, .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "path", "uninstall", "--dry-run"]).unwrap().command,
-            Command::Path { command: PathCommand::Uninstall { dry_run: true } }
+            Some(Command::Path { command: PathCommand::Uninstall { dry_run: true } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "splits", "lock"]).unwrap().command,
-            Command::Splits { command: SplitsCommand::Lock }
+            Some(Command::Splits { command: SplitsCommand::Lock })
         ));
         let cli = Cli::try_parse_from([
             "motions", "label", "autolabel",
@@ -2228,36 +3298,136 @@ mod tests {
         ]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Label {
+            Some(Command::Label {
                 command: LabelCommand::Autolabel { ref provider, ref model, ref api_key_env, max_tasks: Some(10), wait: true, .. }
-            } if provider == "gemini" && model == "gemini-2.5-flash" && api_key_env == "GEMINI_API_KEY"
+            }) if provider == "gemini" && model == "gemini-2.5-flash" && api_key_env == "GEMINI_API_KEY"
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "label", "import-gold", "--file", "/tmp/gold.json"]).unwrap().command,
-            Command::Label { command: LabelCommand::ImportGold { .. } }
+            Some(Command::Label { command: LabelCommand::ImportGold { .. } })
         ));
         let cli = Cli::try_parse_from([
             "motions", "label", "calibrate",
             "--exercise-id", "squat",
             "--kappa-threshold", "0.7",
             "--min-samples", "3",
+            "--seed", "9",
             "--apply",
         ]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Label {
-                command: LabelCommand::Calibrate { exercise_id: Some(_), kappa_threshold: Some(k), min_samples: Some(3), apply: true }
-            } if (k - 0.7).abs() < 1e-6
+            Some(Command::Label {
+                command: LabelCommand::Calibrate { exercise_id: Some(_), kappa_threshold: Some(k), min_samples: Some(3), seed: Some(9), apply: true }
+            }) if (k - 0.7).abs() < 1e-6
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "label", "calibration"]).unwrap().command,
-            Command::Label { command: LabelCommand::Calibration }
+            Some(Command::Label { command: LabelCommand::Calibration })
         ));
         // Invalid provider is a clap usage error (exit 2).
         assert_eq!(
             run_from(["motions", "label", "autolabel", "--provider", "bad", "--model", "m", "--api-key-env", "E"]),
             2
         );
+    }
+
+    #[test]
+    fn parity_flags_and_tui_cli_arguments_parse() {
+        let cli = Cli::try_parse_from([
+            "motions", "--human", "videos", "list", "--split", "train", "--limit", "5", "--has-dots",
+        ]).unwrap();
+        assert!(cli.human);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Videos { command: VideosCommand::List { split: Some(ref s), limit: Some(5), has_dots: Some(true), .. } }) if s == "train"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "videos", "delete", "vid_1"]).unwrap().command,
+            Some(Command::Videos { command: VideosCommand::Delete { ref id } }) if id == "vid_1"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "videos", "dots-summary", "vid_1"]).unwrap().command,
+            Some(Command::Videos { command: VideosCommand::DotsSummary { ref id } }) if id == "vid_1"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "extract", "--video-id", "a", "--video-id", "b", "--skip-existing"]).unwrap().command,
+            Some(Command::Extract { ref video_ids, skip_existing: true, .. }) if video_ids == &vec!["a".to_string(), "b".to_string()]
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "splits", "auto", "--train-ratio", "0.7", "--val-ratio", "0.15", "--seed", "9"]).unwrap().command,
+            Some(Command::Splits { command: SplitsCommand::Auto { train_ratio: Some(_), val_ratio: Some(_), seed: Some(9) } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "jobs", "cancel", "job_1"]).unwrap().command,
+            Some(Command::Jobs { command: JobsCommand::Cancel { ref id } }) if id == "job_1"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "rubrics", "set-fault", "squat", "knee_valgus", "--enabled", "false"]).unwrap().command,
+            Some(Command::Rubrics { command: RubricsCommand::SetFault { ref exercise_id, ref fault_id, enabled: false } })
+            if exercise_id == "squat" && fault_id == "knee_valgus"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "label", "release", "vid_1_r0", "--model", "m1"]).unwrap().command,
+            Some(Command::Label { command: LabelCommand::Release { ref rep_id, model: Some(ref m) } })
+            if rep_id == "vid_1_r0" && m == "m1"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "reps", "inspect", "vid_1_r0", "--include-metrics"]).unwrap().command,
+            Some(Command::Reps { command: RepsCommand::Inspect { ref rep_id, include_metrics: true } })
+            if rep_id == "vid_1_r0"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "testing", "eval", "testvid_1", "--engine", "baseline"]).unwrap().command,
+            Some(Command::Testing { command: TestingCommand::Eval { ref id, engine: Some(ref e), .. } })
+            if id == "testvid_1" && e == "baseline"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "bundle", "verify", "--dir", "/tmp/b"]).unwrap().command,
+            Some(Command::Bundle { command: BundleCommand::Verify { dir: Some(ref d) } }) if d == "/tmp/b"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "bundle", "bench", "--dir", "bundle", "--iters", "10"]).unwrap().command,
+            Some(Command::Bundle { command: BundleCommand::Bench { iters: 10, .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "shootout", "--clips", "a.mp4", "--pose-model", "m.onnx"]).unwrap().command,
+            Some(Command::Shootout { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "stress-test"]).unwrap().command,
+            Some(Command::StressTest { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "tui", "--tab", "models"]).unwrap().command,
+            Some(Command::Tui { tab: Some(ref t) }) if t == "models"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "models", "register", "--model-id", "m1", "--path", "m.onnx", "--input-size", "1,192,192,3"]).unwrap().command,
+            Some(Command::Models { command: ModelsCommand::Register { ref input_size, .. } }) if input_size == &vec![1, 192, 192, 3]
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "update"]).unwrap().command,
+            Some(Command::Update { command: None })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "update", "check", "--force"]).unwrap().command,
+            Some(Command::Update { command: Some(UpdateCommand::Check { force: true, .. }) })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "update", "install", "--target", "desktop", "--dry-run"]).unwrap().command,
+            Some(Command::Update { command: Some(UpdateCommand::Install { ref target, dry_run: true, .. }) }) if target == "desktop"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["motions", "update", "prefs", "--auto-check", "false"]).unwrap().command,
+            Some(Command::Update { command: Some(UpdateCommand::Prefs { auto_check: Some(false), .. }) })
+        ));
+    }
+
+    #[test]
+    fn non_tty_bare_motions_prints_help_and_exits_two() {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            assert_eq!(run_from(["motions"]), 2);
+        }
     }
 
     #[test]

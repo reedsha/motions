@@ -25,9 +25,9 @@ pub const DEFAULT_JOBS_WAIT_TIMEOUT_SECS: u64 = 30;
 
 fn build_server_instructions(client: &MotionsClient) -> String {
     let autostart_note = if client.autostart_enabled() {
-        "\nNote: `motions` is self-contained with auto-start enabled — if the local server is not running yet, your first tool call will start it automatically. Humans can open the full UI anytime with `motions ui`, or manage the shared engine with `motions server status|start|stop|restart`."
+        "\nNote: If using the `motions-lab` desktop app, keep it open (or enable Background Server Auto-Start) while agents connect over HTTP `/mcp`. If using the standalone `motions` CLI (auto-start enabled), your first stdio tool call starts the local server automatically and humans can open the UI with `motions ui`."
     } else {
-        "\nNote: Humans can open the full UI anytime with `motions ui`, or manage the shared engine with `motions server status|start|stop|restart`."
+        "\nNote: Keep the `motions-lab` desktop app open while agents connect over HTTP `/mcp` (or run `motions ui` / `motions server status|start|stop|restart` if the standalone `motions` CLI is installed)."
     };
     format!(
         "motions MCP server drives a private, on-device physiotherapy/Pilates movement-evaluation workbench (videos never leave this computer).\n\
@@ -257,7 +257,7 @@ fn tool_destructive(name: &str, description: &str, input_schema: Value, idempote
     tool_with_hints(name, description, input_schema, false, true, idempotent, false)
 }
 
-/// Returns the 47 MCP tool definitions exposed by `tools/list`.
+/// Returns the 58 MCP tool definitions exposed by `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_ro(
@@ -914,6 +914,83 @@ pub fn tool_definitions() -> Vec<Value> {
                 json!({ "limit": prop_int_range("Maximum number of recent entries to return (default 200, max 2000)", Some(0), Some(2000)) }),
                 &[],
             ),
+        ),
+        tool_ro(
+            "testing_videos_list",
+            "List isolated Testing-only clips that never enter Training datasets or splits (GET /api/testing/videos).",
+            schema(json!({}), &[]),
+        ),
+        tool_rw(
+            "testing_videos_import",
+            "Copy a local video file into the isolated Testing-only sandbox (POST /api/testing/videos/import). Never affects Training datasets or splits.",
+            schema(
+                json!({
+                    "path": prop_str("Path to local video file on disk"),
+                    "exercise_id": prop_str("Exercise ID, e.g. squat, glute_bridge, bird_dog (default squat)")
+                }),
+                &["path"],
+            ),
+            false,
+        ),
+        tool_rw(
+            "testing_videos_extract",
+            "Extract body dots for one isolated Testing clip using the active seeing model (POST /api/testing/videos/{video_id}/extract).",
+            schema(
+                json!({
+                    "video_id": prop_str("Testing clip ID (testvid_...)"),
+                    "wait": prop_bool("Wait for background extraction job to finish (default false)", false),
+                    "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
+                }),
+                &["video_id"],
+            ),
+            false,
+        ),
+        tool_destructive(
+            "testing_videos_delete",
+            "Delete an isolated Testing clip and its extracted dot table from disk (DELETE /api/testing/videos/{video_id}).",
+            schema(
+                json!({ "video_id": prop_str("Testing clip ID (testvid_...) to delete") }),
+                &["video_id"],
+            ),
+            false,
+        ),
+        tool_ro(
+            "testing_videos_evaluate",
+            "Run full-clip judging evaluation on an extracted Testing clip (POST /api/testing/videos/{video_id}/evaluate). Never falls back silently when engine='onnx' and no bundle is loaded.",
+            schema(
+                json!({
+                    "video_id": prop_str("Testing clip ID (testvid_...) with extracted body dots"),
+                    "engine": { "type": "string", "enum": ["onnx", "baseline"], "description": "Optional engine override (defaults to settings.default_judging_engine)" },
+                    "exercise_id": prop_str("Optional exercise_id override")
+                }),
+                &["video_id"],
+            ),
+        ),
+        tool_ro(
+            "updates_check",
+            "Check GitHub Releases for newer motions-lab desktop or standalone CLI versions (POST /api/updates/check).",
+            schema(
+                json!({
+                    "force": prop_bool("Bypass the 6-hour cache and query releases immediately (default true)", true)
+                }),
+                &[],
+            ),
+        ),
+        tool_open(
+            "updates_apply",
+            "Download, SHA-256 verify, and install/open a motions-lab or standalone motions CLI update (POST /api/updates/apply). Always fails closed if SHA256SUMS.txt or matching checksum is missing or mismatches.",
+            schema(
+                json!({
+                    "target": { "type": "string", "enum": ["auto", "cli", "desktop"], "description": "Target component to update (default auto)" },
+                    "version": prop_str("Optional release tag or version (defaults to latest release)"),
+                    "dry_run": prop_bool("Preview asset and expected SHA-256 without downloading or installing", false),
+                    "launch_installer": prop_bool("Open DMG/EXE/MSI installer or folder after verification (default true)", true),
+                    "wait": prop_bool("Wait for update job to complete (default false)", false),
+                    "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
+                }),
+                &[],
+            ),
+            false,
         ),
     ]
 }
@@ -2267,6 +2344,85 @@ fn dispatch_tool(
             };
             from_api(client.get_with_query("/api/agent-log", query))
         }
+        "testing_videos_list" => from_api(client.get("/api/testing/videos")),
+        "testing_videos_import" => {
+            let Some(path) = non_empty_str(args, "path") else {
+                return Ok(fail_msg("testing_videos_import requires 'path'"));
+            };
+            let mut body = json!({ "path": path });
+            if let Some(ex) = non_empty_str(args, "exercise_id") {
+                body["exercise_id"] = json!(ex);
+            }
+            from_api(client.post("/api/testing/videos/import", &body))
+        }
+        "testing_videos_extract" => {
+            let Some(vid) = non_empty_str(args, "video_id") else {
+                return Ok(fail_msg("testing_videos_extract requires 'video_id'"));
+            };
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            start_or_wait_job(
+                client,
+                client.post(
+                    &format!("/api/testing/videos/{}/extract", encode_path_segment(vid)),
+                    &json!({}),
+                ),
+                wait,
+                timeout_arg(args),
+                on_progress,
+            )
+        }
+        "testing_videos_delete" => {
+            let Some(vid) = non_empty_str(args, "video_id") else {
+                return Ok(fail_msg("testing_videos_delete requires 'video_id'"));
+            };
+            from_api(client.delete(&format!("/api/testing/videos/{}", encode_path_segment(vid))))
+        }
+        "testing_videos_evaluate" => {
+            let Some(vid) = non_empty_str(args, "video_id") else {
+                return Ok(fail_msg("testing_videos_evaluate requires 'video_id'"));
+            };
+            let mut body = Map::new();
+            if let Some(eng) = non_empty_str(args, "engine") {
+                body.insert("engine".to_string(), json!(eng));
+            }
+            if let Some(ex) = non_empty_str(args, "exercise_id") {
+                body.insert("exercise_id".to_string(), json!(ex));
+            }
+            from_api(client.post(
+                &format!("/api/testing/videos/{}/evaluate", encode_path_segment(vid)),
+                &Value::Object(body),
+            ))
+        }
+        "updates_check" => {
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(true);
+            from_api(client.post("/api/updates/check", &json!({ "force": force })))
+        }
+        "updates_apply" => {
+            let mut body = Map::new();
+            if let Some(t) = non_empty_str(args, "target") {
+                body.insert("target".to_string(), json!(t));
+            }
+            if let Some(v) = non_empty_str(args, "version") {
+                body.insert("version".to_string(), json!(v));
+            }
+            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            body.insert("dry_run".to_string(), json!(dry_run));
+            if let Some(li) = args.get("launch_installer").and_then(Value::as_bool) {
+                body.insert("launch_installer".to_string(), json!(li));
+            }
+            if dry_run {
+                from_api(client.post("/api/updates/apply", &Value::Object(body)))
+            } else {
+                let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+                start_or_wait_job(
+                    client,
+                    client.post("/api/updates/apply", &Value::Object(body)),
+                    wait,
+                    timeout_arg(args),
+                    on_progress,
+                )
+            }
+        }
         other => {
             return Err(format!("Unknown MCP tool '{other}'"));
         }
@@ -2476,7 +2632,7 @@ mod tests {
     #[test]
     fn tool_list_has_all_47_tools_with_valid_schemas_and_annotations() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 51);
+        assert_eq!(tools.len(), 58);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "server_health",
@@ -2530,6 +2686,13 @@ mod tests {
             "settings_set",
             "settings_reset",
             "agent_log",
+            "testing_videos_list",
+            "testing_videos_import",
+            "testing_videos_extract",
+            "testing_videos_delete",
+            "testing_videos_evaluate",
+            "updates_check",
+            "updates_apply",
         ] {
             assert!(names.contains(&expected), "missing MCP tool '{expected}'");
         }
@@ -2618,7 +2781,7 @@ mod tests {
         );
         assert_eq!(lines[1]["result"]["protocolVersion"], json!("2025-03-26"));
         assert_eq!(lines[2], json!({ "jsonrpc": "2.0", "id": 2, "result": {} }));
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 51);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 58);
         assert_eq!(lines[4]["error"]["code"], json!(-32601));
         assert_eq!(lines[5]["error"]["code"], json!(-32602));
         assert_eq!(lines[6]["error"]["code"], json!(-32600)); // id: null rejected

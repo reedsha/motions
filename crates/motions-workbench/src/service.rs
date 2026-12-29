@@ -259,9 +259,9 @@ pub fn service_status(env: &PlatformEnv, opts: &ServiceOptions) -> ServiceStatus
     let note = if installed && running {
         Some("Background auto-start is enabled and server is reachable.".to_string())
     } else if installed {
-        Some("Auto-start service file is installed; server will start on login (or via `motions mcp`).".to_string())
+        Some("Auto-start service file is installed; the local server and HTTP /mcp endpoint will start on login.".to_string())
     } else {
-        Some("Login auto-start is off. `motions mcp` still auto-starts the server on demand.".to_string())
+        Some("Login auto-start is off. Keep motions-lab open while AI agents use HTTP /mcp, or enable this to keep it running in the background.".to_string())
     };
     ServiceStatus {
         os: format!("{:?}", env.os).to_ascii_lowercase(),

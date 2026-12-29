@@ -236,7 +236,7 @@ async fn mcp_tools_call_over_memory_transport_with_images_and_submit() {
 
     // tools/list
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 51);
+    assert_eq!(tools.len(), 58);
 
     // pipeline_status
     assert_eq!(response_by_id(&responses, 3)["result"]["isError"], json!(false));

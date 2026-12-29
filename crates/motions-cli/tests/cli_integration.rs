@@ -308,6 +308,70 @@ async fn cli_rubrics_and_label_commands_work_against_live_server() {
     let (_, disp_after) = run_motions(&server_url, "agent:test", &["label", "disputed"], None).await;
     assert_eq!(disp_after, json!([]));
 
+    // New CLI parity commands:
+    let (code, vids) = run_motions(&server_url, "agent:test", &["videos", "list", "--split", "train"], None).await;
+    assert_eq!(code, 0, "{vids}");
+    assert!(vids.is_array(), "videos list must return bare array without --envelope");
+
+    let (code, vids_env) = run_motions(&server_url, "agent:test", &["videos", "list", "--envelope"], None).await;
+    assert_eq!(code, 0, "{vids_env}");
+    assert!(vids_env.get("videos").is_some() && vids_env.get("total").is_some());
+
+    let (code, cancel_val) = run_motions(&server_url, "agent:test", &["jobs", "cancel", "no_such_job"], None).await;
+    assert_eq!(code, 1, "{cancel_val}");
+    assert_eq!(cancel_val["status"], json!(404));
+
+    let (code, insp) = run_motions(&server_url, "agent:test", &["reps", "inspect", "vid_cli_r0", "--include-metrics"], None).await;
+    assert_eq!(code, 0, "{insp}");
+    assert_eq!(insp["rep_id"], json!("vid_cli_r0"));
+    assert!(insp["task"].is_object() && insp["metrics"].is_object());
+
+    let (code, rel) = run_motions(&server_url, "agent:test", &["label", "release", "vid_cli_r0"], None).await;
+    assert_eq!(code, 0, "{rel}");
+
+    let (code, mcp_cfg) = run_motions(&server_url, "agent:test", &["mcp", "config"], None).await;
+    assert_eq!(code, 0, "{mcp_cfg}");
+    assert!(mcp_cfg["config_json"]["mcpServers"]["motions"].is_object());
+
+    let (code, tlist) = run_motions(&server_url, "agent:test", &["testing", "list"], None).await;
+    assert_eq!(code, 0, "{tlist}");
+    assert_eq!(tlist["total"], json!(0));
+
+    let (code, del_err) = run_motions(&server_url, "agent:test", &["videos", "delete", "missing_vid"], None).await;
+    assert_eq!(code, 1, "{del_err}");
+    assert_eq!(del_err["status"], json!(404));
+
+    // --human prints readable text (not JSON) and exits 0.
+    let human_url = server_url.clone();
+    let human_out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_motions"))
+            .args(["--server", &human_url, "--human", "status"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run --human status")
+    })
+    .await
+    .unwrap();
+    assert_eq!(human_out.status.code(), Some(0));
+    let human_txt = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_txt.contains("motions Pipeline Status"), "{human_txt}");
+
+    // Non-TTY bare `motions` prints help and exits 2 without hanging.
+    let bare_out = tokio::task::spawn_blocking(|| {
+        Command::new(env!("CARGO_BIN_EXE_motions"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run bare motions")
+    })
+    .await
+    .unwrap();
+    assert_eq!(bare_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bare_out.stdout).contains("Usage:"));
+
     server.abort();
     let _ = fs::remove_dir_all(&work_dir);
 }

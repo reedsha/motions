@@ -11,7 +11,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.0.2-prototype"
+version = "0.0.3-prototype"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -31,3 +31,5 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 imageproc = { version = "0.27", default-features = false, features = ["text"] }
 ab_glyph = "0.2"
 base64 = "0.22"
+ratatui = "0.30"
+crossterm = "0.29"

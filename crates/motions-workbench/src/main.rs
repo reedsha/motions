@@ -1,7 +1,7 @@
 //! Entrypoint for the standalone `motions-workbench` server binary.
 //!
-//! Kept for backwards compatibility with development scripts; delegates to
-//! `motions_workbench::run_server` (also embedded directly inside `motions serve`).
+//! Serves the local HTTP/WebSocket UI and Streamable HTTP `/mcp` endpoint used
+//! by the `motions-lab` desktop app. Never modifies `PATH` or bundles the CLI.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ struct Args {
     ui_dir: Option<PathBuf>,
     #[arg(long)]
     bundle_dir: Option<PathBuf>,
-    /// Disable automatic per-user `PATH` registration for the sibling `motions` CLI on startup.
+    /// Deprecated no-op: `motions-workbench` never modifies `PATH`.
     #[arg(long, default_value_t = false)]
     no_auto_path: bool,
 }
@@ -33,6 +33,7 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let _ = args.no_auto_path;
     run_server(ServeOptions {
         host: args.host,
         port: args.port,
@@ -40,7 +41,7 @@ async fn main() -> Result<()> {
         data_dir: args.data_dir,
         ui_dir: args.ui_dir,
         bundle_dir: args.bundle_dir,
-        no_auto_path: args.no_auto_path,
+        no_auto_path: true,
     })
     .await
 }

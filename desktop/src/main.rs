@@ -1,8 +1,9 @@
 //! Tauri v2 desktop launcher for `motions-lab`.
 //!
-//! Automatically starts (or reuses) the local `motions serve` engine on
-//! loopback, points the desktop window at it, and leaves it running when
-//! background jobs, MCP sessions, or login auto-start are active.
+//! Automatically starts (or reuses) the local `motions-workbench` server
+//! (UI + Streamable HTTP `/mcp`) on loopback, points the desktop window at it,
+//! and leaves it running when background jobs, MCP sessions, or login auto-start
+//! are active. Does not bundle or modify `PATH` for the standalone `motions` CLI.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -103,7 +104,7 @@ fn read_log_tail(path: &Path, max_bytes: usize) -> String {
 }
 
 fn spawn_and_wait(
-    motions_bin: &Path,
+    workbench_bin: &Path,
     port: u16,
     data_dir: &Path,
 ) -> Result<(String, Child), String> {
@@ -128,9 +129,8 @@ fn spawn_and_wait(
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
-    let mut cmd = Command::new(motions_bin);
-    cmd.arg("serve")
-        .arg("--host")
+    let mut cmd = Command::new(workbench_bin);
+    cmd.arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
@@ -140,10 +140,14 @@ fn spawn_and_wait(
         .arg(data_dir)
         .arg("--bundle-dir")
         .arg(&bundle_dir)
-        .arg("--no-auto-path")
+        .env("MOTIONS_DESKTOP_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .stdin(Stdio::null())
         .stdout(stdout_stdio)
         .stderr(stderr_stdio);
+
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("MOTIONS_DESKTOP_APP_BIN", exe);
+    }
 
     #[cfg(windows)]
     {
@@ -154,7 +158,7 @@ fn spawn_and_wait(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to start {}: {e}", motions_bin.display()))?;
+        .map_err(|e| format!("failed to start {}: {e}", workbench_bin.display()))?;
 
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
@@ -165,7 +169,7 @@ fn spawn_and_wait(
             Ok(Some(status)) => {
                 let tail = read_log_tail(&log_path, 1024);
                 return Err(format!(
-                    "motions serve exited early ({status}). Log ({}): {tail}",
+                    "motions-workbench exited early ({status}). Log ({}): {tail}",
                     log_path.display()
                 ));
             }
@@ -177,7 +181,7 @@ fn spawn_and_wait(
             let _ = child.wait();
             let tail = read_log_tail(&log_path, 1024);
             return Err(format!(
-                "timed out waiting for motions serve at {server_url}. Log ({}): {tail}",
+                "timed out waiting for motions-workbench at {server_url}. Log ({}): {tail}",
                 log_path.display()
             ));
         }
@@ -237,13 +241,13 @@ fn resolve_shared_data_dir(tauri_data_dir: PathBuf) -> PathBuf {
     tauri_data_dir
 }
 
-fn find_motions_bin() -> Option<PathBuf> {
+fn find_workbench_bin() -> Option<PathBuf> {
     let current_exe = std::env::current_exe().ok()?;
     let exe_dir = current_exe.parent()?;
     let plain_name = if cfg!(windows) {
-        "motions.exe"
+        "motions-workbench.exe"
     } else {
-        "motions"
+        "motions-workbench"
     };
     let plain = exe_dir.join(plain_name);
     if plain.is_file() {
@@ -253,9 +257,7 @@ fn find_motions_bin() -> Option<PathBuf> {
         for entry in entries.flatten() {
             let candidate = entry.path();
             if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
-                && name.starts_with("motions-")
-                && !name.starts_with("motions-workbench")
-                && !name.starts_with("motions-infer")
+                && name.starts_with("motions-workbench-")
                 && (!cfg!(windows) || name.ends_with(".exe"))
                 && candidate.is_file()
             {
@@ -266,35 +268,10 @@ fn find_motions_bin() -> Option<PathBuf> {
     None
 }
 
-fn auto_register_cli_on_path() {
-    let disabled = std::env::var("MOTIONS_NO_AUTO_PATH")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    if disabled {
-        return;
-    }
-    let Some(motions_bin) = find_motions_bin() else {
-        return;
-    };
-    let mut cmd = Command::new(motions_bin);
-    cmd.args(["path", "install", "--auto"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let _ = cmd.spawn();
-}
-
 fn main() {
     let app = tauri::Builder::default()
         .manage(ServerState::default())
         .setup(|app| {
-            auto_register_cli_on_path();
             let raw_data_dir = app
                 .path()
                 .app_data_dir()
@@ -308,10 +285,10 @@ fn main() {
             } else {
                 let port = pick_loopback_port(DEFAULT_PORT)
                     .map_err(|e| std::io::Error::other(e))?;
-                let motions_bin = find_motions_bin()
-                    .ok_or_else(|| std::io::Error::other("bundled motions binary not found next to desktop executable"))?;
+                let workbench_bin = find_workbench_bin()
+                    .ok_or_else(|| std::io::Error::other("bundled motions-workbench binary not found next to desktop executable"))?;
                 let (url, child) =
-                    spawn_and_wait(&motions_bin, port, &data_dir)
+                    spawn_and_wait(&workbench_bin, port, &data_dir)
                         .map_err(|e| std::io::Error::other(e))?;
                 *app.state::<ServerState>().0.lock().unwrap() = Some(ManagedServer {
                     child,
