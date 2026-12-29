@@ -1094,7 +1094,7 @@ fn extract_cli_archive(archive_path: &Path, extract_dir: &Path) -> Result<()> {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let script = format!(
-                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{}', '{}')",
                 archive_path.display().to_string().replace('\'', "''"),
                 extract_dir.display().to_string().replace('\'', "''")
             );
@@ -1102,9 +1102,9 @@ fn extract_cli_archive(archive_path: &Path, extract_dir: &Path) -> Result<()> {
                 .args(["-NoProfile", "-Command", &script])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
-                .context("failed running PowerShell Expand-Archive")?;
+                .context("failed running PowerShell ZipFile::ExtractToDirectory")?;
             if !status.success() {
-                bail!("Expand-Archive failed ({status})");
+                bail!("ZipFile::ExtractToDirectory failed ({status})");
             }
             return Ok(());
         }
@@ -1316,15 +1316,16 @@ mod tests {
         let archive_path = work.join(archive_name);
         #[cfg(windows)]
         {
+            let _ = fs::remove_file(&archive_path);
             let script = format!(
-                "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
-                fake_new_bin.display().to_string().replace('\'', "''"),
+                "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}')",
+                pkg_dir.display().to_string().replace('\'', "''"),
                 archive_path.display().to_string().replace('\'', "''")
             );
             let zip_status = Command::new("powershell")
                 .args(["-NoProfile", "-Command", &script])
                 .status()
-                .expect("powershell Compress-Archive must exist");
+                .expect("powershell ZipFile::CreateFromDirectory must exist");
             assert!(zip_status.success());
         }
         #[cfg(not(windows))]
