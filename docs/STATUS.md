@@ -6,7 +6,7 @@
 
 ## Snapshot
 - **Last updated:** 2026-12-29
-- **Current phase:** **Software Build Complete — preparing `motions-lab` `v0.0.3-prototype` release (`ADR-019`–`ADR-024`)**
+- **Current phase:** **Software Build Complete — `motions-lab` `v0.0.3-prototype` published (`ADR-019`–`ADR-024`)**
 - **Summary:** All 5 Rust crates (`motions-core`, `motions-inference`, `motions-workbench`, `motions-cli`, `motions-py`), versioned starter `rubrics/` (`squat`, `glute_bridge`, `bird_dog`), the 3-view offline browser `ui/` (**Testing**, **Training Supervisor Hub** per `ADR-017`, and **Settings** with **Software Updates** + statusbar update pill per `ADR-024`), the standalone `desktop/` Tauri v2 launcher shell + cross-platform GitHub Actions installer workflow (`.github/workflows/release.yml`), the minimal Python `training/` pipeline (with Label v2 filtering & `label_summary`), and the 9 golden JSON `fixtures/` are in place. **All mockup, demo, placeholder, and synthetic data remains absent** from production code, `training/artifacts/`, and `workbench_data/project_index.json` (while preserving contract fixtures in `fixtures/`). Agents can connect over **both** stdio (`motions mcp`, with automatic local workbench startup on first tool call using the shared `org.motions.lab` data folder) and **Streamable HTTP** (`POST /mcp` inside `motions-workbench`) with all **58 tools** (including 5 isolated `testing_videos_*` tools and 2 `updates_*` tools), user-onboarding `initialize` instructions, **3 guided MCP Prompts**, environment readiness checks, one-click registration across 8 AI agents, and optional per-user login auto-start. Humans can run bare `motions` in any interactive terminal to open the 7-tab dark burnt-amber TUI with embedded half-block brand logo, `/` Command Palette, top-bar `↑ vX.Y.Z (U)` update notifier, and live one-command `CLI:` previews — or run `motions update` / `--human` on any one-shot CLI command (JSON remains default for agents/scripts).
 
 ## What Exists Right Now
@@ -29,6 +29,13 @@
 - `bundle/` & `training/artifacts/` — **Empty/clean** (ready for real public-dataset runs).
 
 ## Verification Results (2026-12-29)
+- **Published `motions-lab` `v0.0.3-prototype` cross-OS release via GitHub Actions (2026-12-29):**
+  - Run `52475388361` on commit `ca62d83` / tag `v0.0.3-prototype` — **all 4 jobs passed**:
+    - `Test & Build (linux-x86_64)` (`8m1s`): `motions-lab_0.0.3_amd64.deb` (21.50 MiB), `motions-lab_0.0.3_amd64.AppImage` (94.16 MiB), `motions-cli-linux-x86_64.tar.gz` (16.71 MiB).
+    - `Test & Build (macos-arm64)` (`9m7s`): `motions-lab_0.0.3_aarch64.dmg` (21.56 MiB), `motions-cli-macos-arm64.tar.gz` (14.90 MiB).
+    - `Test & Build (windows-x86_64)` (`20m46s`): `motions-lab_0.0.3_x64_en-US.msi` (17.67 MiB), `motions-lab_0.0.3_x64-setup.exe` (12.64 MiB), `motions-cli-windows-x86_64.zip` (14.17 MiB).
+    - `Publish GitHub Release` (`31s`): generated `SHA256SUMS.txt` (777 bytes) and published `v0.0.3-prototype` at `https://github.com/reedsha/motions/releases/tag/v0.0.3-prototype` (9 assets total; promoted to **Latest** full release).
+  - CI fix completed during `v0.0.3-prototype` release: initial run `52472176982` (`9cf22d6`) passed Linux and macOS but failed on Windows because PowerShell 5.1 loaded PowerShell 7's `Microsoft.PowerShell.Archive` module (`ExtractToDirectory` overload mismatch). Replaced `Expand-Archive` and test `Compress-Archive` calls in `crates/motions-workbench/src/updater.rs` with direct `.NET` `System.IO.Compression.ZipFile` calls (`ca62d83`).
 - **Unified SHA-256-verified update notifier & updater (`ADR-024`, 2026-12-29):**
   - Added pure-Rust `crates/motions-workbench/src/updater.rs` (zero new deps, 6h cache in `update_cache.json`, SemVer comparison, fail-closed `SHA256SUMS.txt` verification, atomic CLI/AppImage replacement, Windows `.exe.old` cleanup, DMG/EXE/MSI/DEB handling, dev `target/` overwrite protection).
   - Wired `MOTIONS_DESKTOP_APP_BIN` & `MOTIONS_DESKTOP_APP_VERSION` in `desktop/src/main.rs`; added `/api/updates/{status,check,apply,prefs}` + `classify_activity` in `routes.rs`; added `updates_check` & `updates_apply` MCP tools (`56` → **`58` tools**); added statusbar update pill + Settings › **AI Agents & System › Software Updates** in `ui/`; added `motions update [check|install|prefs]` CLI + `--human` formatters; added TUI `↑ vX.Y.Z (U)` pill, Overview notice, and System tab (`C` check, `U` install, `X` MCP uninstall).
