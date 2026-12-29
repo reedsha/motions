@@ -132,8 +132,10 @@ pub fn assign_person_splits(
         return Err(SplitValidationError::InvalidRatios);
     }
 
-    let mut unique_people: BTreeSet<&str> = BTreeSet::new();
-    for (video_id, person_id, _) in recordings {
+    // Collect each person's sorted unique exercise signature so splits stratify
+    // across exercises while remaining strictly person-level (zero leakage).
+    let mut person_exercises: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (video_id, person_id, exercise_id) in recordings {
         if video_id.trim().is_empty() {
             return Err(SplitValidationError::EmptyVideoId);
         }
@@ -142,28 +144,49 @@ pub fn assign_person_splits(
                 video_id: video_id.clone(),
             });
         }
-        unique_people.insert(person_id.as_str());
+        person_exercises
+            .entry(person_id.as_str())
+            .or_default()
+            .insert(exercise_id.as_str());
     }
 
-    let mut ordered_people: Vec<&str> = unique_people.into_iter().collect();
-    ordered_people.sort_by_key(|person| (stable_hash(person, seed), *person));
+    let mut groups: BTreeMap<Vec<&str>, Vec<&str>> = BTreeMap::new();
+    for (person_id, ex_set) in person_exercises {
+        let sig: Vec<&str> = ex_set.into_iter().collect();
+        groups.entry(sig).or_default().push(person_id);
+    }
 
-    let total_people = ordered_people.len();
-    let train_count = ((total_people as f32) * train_ratio).round() as usize;
-    let val_count = ((total_people as f32) * val_ratio)
-        .round()
-        .min(total_people.saturating_sub(train_count) as f32) as usize;
-
+    let want_train = train_ratio > 0.0;
+    let want_test = (train_ratio + val_ratio) < 1.0 - 1e-6;
     let mut person_to_split: BTreeMap<&str, Split> = BTreeMap::new();
-    for (idx, person) in ordered_people.into_iter().enumerate() {
-        let split = if idx < train_count {
-            Split::Train
-        } else if idx < train_count + val_count {
-            Split::Val
-        } else {
-            Split::Test
-        };
-        person_to_split.insert(person, split);
+    for (_sig, mut members) in groups {
+        members.sort_by_key(|person| (stable_hash(person, seed), *person));
+        let n = members.len();
+        let mut train_count = ((n as f32) * train_ratio).round() as usize;
+        let mut val_count = ((n as f32) * val_ratio)
+            .round()
+            .min(n.saturating_sub(train_count) as f32) as usize;
+
+        if n >= 2 && want_train && want_test {
+            if train_count == 0 {
+                train_count = 1;
+            }
+            if train_count >= n {
+                train_count = n - 1;
+            }
+            val_count = val_count.min(n - train_count - 1);
+        }
+
+        for (idx, person) in members.into_iter().enumerate() {
+            let split = if idx < train_count {
+                Split::Train
+            } else if idx < train_count + val_count {
+                Split::Val
+            } else {
+                Split::Test
+            };
+            person_to_split.insert(person, split);
+        }
     }
 
     let assigned: Vec<RecordingRecord> = recordings
@@ -188,4 +211,32 @@ fn stable_hash(input: &str, seed: u64) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assign_person_splits_stratifies_by_exercise_without_leakage() {
+        let mut recs = Vec::new();
+        for i in 0..6 {
+            recs.push((format!("sq_{i}"), format!("p_sq_{i}"), "squat".to_string()));
+            recs.push((format!("gb_{i}"), format!("p_gb_{i}"), "glute_bridge".to_string()));
+        }
+        let assigned = assign_person_splits(&recs, 0.7, 0.15, 7).expect("stratified splits");
+        let summary = validate_person_splits(&assigned).expect("zero leakage");
+        assert_eq!(summary.unique_people, 12);
+
+        for ex in ["squat", "glute_bridge"] {
+            let has_train = assigned
+                .iter()
+                .any(|r| r.exercise_id == ex && r.split == Split::Train);
+            let has_test = assigned
+                .iter()
+                .any(|r| r.exercise_id == ex && r.split == Split::Test);
+            assert!(has_train, "expected train coverage for {ex}");
+            assert!(has_test, "expected test coverage for {ex}");
+        }
+    }
 }

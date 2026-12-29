@@ -963,8 +963,13 @@ fn extract_frame_at_ms(video_path: &Path, ts_ms: u64, duration_ms: u64) -> Resul
     };
     let sec = format_seconds(clamped);
 
+    let ffmpeg_bin =
+        motions_inference::find_ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+
     // 1. Fast input seek with exact timestamp decode up to `sec`.
-    let out = Command::new("ffmpeg")
+    let mut cmd1 = Command::new(&ffmpeg_bin);
+    motions_inference::configure_hidden_command(&mut cmd1);
+    let out = cmd1
         .args(["-v", "error", "-ss", &sec, "-i"])
         .arg(video_path)
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
@@ -982,7 +987,9 @@ fn extract_frame_at_ms(video_path: &Path, ts_ms: u64, duration_ms: u64) -> Resul
 
     // 2. Fallback: decode from start up to first frame with t >= sec (handles exact EOF seeks).
     let filter = format!("select=gte(t\\,{sec})");
-    let out2 = Command::new("ffmpeg")
+    let mut cmd2 = Command::new(&ffmpeg_bin);
+    motions_inference::configure_hidden_command(&mut cmd2);
+    let out2 = cmd2
         .args(["-v", "error", "-i"])
         .arg(video_path)
         .args(["-vf", &filter, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
@@ -1025,7 +1032,11 @@ fn extract_rep_clip(
     let out_w = if rw.is_multiple_of(2) { rw } else { rw - 1 }.max(2);
     let vf = format!("scale={out_w}:{out_h}");
 
-    let out = Command::new("ffmpeg")
+    let ffmpeg_bin =
+        motions_inference::find_ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut cmd = Command::new(&ffmpeg_bin);
+    motions_inference::configure_hidden_command(&mut cmd);
+    let out = cmd
         .args(["-y", "-v", "error", "-ss", &start_s, "-i"])
         .arg(video_path)
         .args(["-t", &dur_s, "-vf", &vf])
@@ -1050,11 +1061,41 @@ fn extract_rep_clip(
         .output()
         .context("spawn ffmpeg for rep clip")?;
 
-    if !out.status.success() || !out_mp4.is_file() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() && out_mp4.is_file() {
+        return Ok(());
+    }
+
+    // Fallback to mpeg4 so LGPL-only static ffmpeg builds without libx264 still succeed.
+    let mut fallback = Command::new(&ffmpeg_bin);
+    motions_inference::configure_hidden_command(&mut fallback);
+    let out2 = fallback
+        .args(["-y", "-v", "error", "-ss", &start_s, "-i"])
+        .arg(video_path)
+        .args(["-t", &dur_s, "-vf", &vf])
+        .args([
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "6",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "1",
+            "-an",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out_mp4)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("spawn ffmpeg (mpeg4 fallback) for rep clip")?;
+
+    if !out2.status.success() || !out_mp4.is_file() {
+        let stderr = String::from_utf8_lossy(&out2.stderr);
         bail!(
             "ffmpeg exited with {}: {}",
-            out.status,
+            out2.status,
             stderr.trim().chars().take(160).collect::<String>()
         );
     }

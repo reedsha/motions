@@ -45,7 +45,8 @@ pub use pose::{
 pub use shootout::{ShootoutMetrics, evaluate_dot_table_stability, run_shootout};
 pub use stress::{StressCaseResult, StressReport, run_stress_suite};
 pub use video::{
-    DecodedFrame, LetterboxTransform, VideoMetadata, crop_and_resize_rgb, letterbox_rgb,
-    probe_frame_timestamps_ms, probe_video, read_video_frames, resize_rgb_bilinear,
-    rgb_to_nchw_f32,
+    DecodedFrame, LetterboxTransform, VideoMetadata, configure_hidden_command,
+    crop_and_resize_rgb, find_ffmpeg_binary, find_ffprobe_binary, find_media_tool_in,
+    letterbox_rgb, probe_frame_timestamps_ms, probe_video, read_video_frames,
+    resize_rgb_bilinear, rgb_to_nchw_f32,
 };

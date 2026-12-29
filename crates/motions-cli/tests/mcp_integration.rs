@@ -205,7 +205,7 @@ async fn mcp_tools_call_over_memory_transport_with_images_and_submit() {
             "tools/call",
             json!({
                 "name": "label_next_task",
-                "arguments": { "model": "mcp-vision-model-a", "include_images": true }
+                "arguments": { "model": "mcp-vision-model-a", "include_images": true, "image_format": "png" }
             }),
         ),
         rpc_call(5, "tools/call", json!({ "name": "label_submit", "arguments": submit_body })),
@@ -236,7 +236,7 @@ async fn mcp_tools_call_over_memory_transport_with_images_and_submit() {
 
     // tools/list
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 58);
+    assert_eq!(tools.len(), 61);
 
     // pipeline_status
     assert_eq!(response_by_id(&responses, 3)["result"]["isError"], json!(false));
@@ -1119,12 +1119,12 @@ async fn workbench_mcp_config_endpoint_returns_ready_snippet() {
     assert_eq!(cfg["autostart"], json!(true));
     assert_eq!(cfg["server_url"], json!(format!("http://{addr}")));
     assert_eq!(
-        cfg["config_json"]["mcpServers"]["motions"]["args"][0],
-        json!("mcp")
+        cfg["config_json"]["mcpServers"]["motions"]["args"],
+        json!(["mcp", "--actor", "agent:desktop"])
     );
     assert_eq!(
-        cfg["config_json"]["mcpServers"]["motions"]["args"][2],
-        json!(format!("http://{addr}"))
+        cfg["http_config_json"]["mcpServers"]["motions"]["url"],
+        json!(format!("http://{addr}/mcp"))
     );
 
     server.abort();

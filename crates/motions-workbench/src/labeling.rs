@@ -86,6 +86,8 @@ pub struct NextTaskQuery {
     pub model: Option<String>,
     #[serde(default)]
     pub exercise_id: Option<String>,
+    #[serde(default)]
+    pub split: Option<String>,
 }
 
 /// Optional filters and pagination for `GET /api/labels` (no filters/pagination -> array of all labels, unchanged from v1).
@@ -179,7 +181,9 @@ pub fn validate_submission(
             ));
         }
         Some(r) => {
-            if req.rubric_version.trim() != r.rubric_version {
+            if !req.rubric_version.trim().is_empty()
+                && req.rubric_version.trim() != r.rubric_version
+            {
                 errors.push(format!(
                     "rubric_version mismatch: rubric for '{}' has version '{}', submission supplied '{}'",
                     task.exercise_id, r.rubric_version, req.rubric_version
@@ -893,16 +897,6 @@ pub(crate) async fn load_rubric_for(state: &AppState, exercise_id: &str) -> std:
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Shared in-process lease helper used by `GET /api/label-tasks/next`.
-pub(crate) async fn lease_one_task_inner(
-    state: &AppState,
-    actor: &str,
-    model: &str,
-    exercise_id: Option<String>,
-) -> Result<Option<LeasedTask>, String> {
-    lease_one_task_excluding(state, actor, model, exercise_id, &BTreeSet::new()).await
-}
-
 /// Leases one task card for `(actor, model)`, skipping `exclude` rep IDs in addition to
 /// `lease_next_task`'s built-in skips (non-queue statuses, already-voted cards, other leases).
 /// Used by the built-in batch auto-labeler to avoid re-visiting failed cards within one run.
@@ -913,12 +907,31 @@ pub(crate) async fn lease_one_task_excluding(
     exercise_id: Option<String>,
     exclude: &BTreeSet<String>,
 ) -> Result<Option<LeasedTask>, String> {
-    let (labels, lease_secs, min_votes) = {
+    lease_one_task_with_split(state, actor, model, exercise_id, None, exclude).await
+}
+
+async fn lease_one_task_with_split(
+    state: &AppState,
+    actor: &str,
+    model: &str,
+    exercise_id: Option<String>,
+    split_filter: Option<motions_core::Split>,
+    exclude: &BTreeSet<String>,
+) -> Result<Option<LeasedTask>, String> {
+    let (labels, lease_secs, min_votes, allowed_videos) = {
         let idx = state.index.read().await;
+        let allowed: Option<BTreeSet<String>> = split_filter.map(|sf| {
+            idx.videos
+                .iter()
+                .filter(|v| v.split == sf)
+                .map(|v| v.video_id.clone())
+                .collect()
+        });
         (
             idx.labels.clone(),
             idx.settings.label_lease_secs,
             idx.settings.consensus_min_votes,
+            allowed,
         )
     };
 
@@ -928,18 +941,25 @@ pub(crate) async fn lease_one_task_excluding(
         .map_err(|e| format!("task card scan failed: {e}"))?
         .map_err(|e| format!("failed to scan task cards: {e:#}"))?;
 
-    let filtered: Vec<Value> = if exclude.is_empty() {
-        cards
-    } else {
-        cards
-            .into_iter()
-            .filter(|c| {
-                c.get("rep_id")
+    let filtered: Vec<Value> = cards
+        .into_iter()
+        .filter(|c| {
+            if !exclude.is_empty()
+                && c.get("rep_id")
                     .and_then(Value::as_str)
-                    .is_none_or(|rid| !exclude.contains(rid))
-            })
-            .collect()
-    };
+                    .is_some_and(|rid| exclude.contains(rid))
+            {
+                return false;
+            }
+            if let Some(ref allowed) = allowed_videos {
+                let vid = c.get("video_id").and_then(Value::as_str).unwrap_or("");
+                if !allowed.contains(vid) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
 
     let params = LeaseParams {
         actor: actor.to_string(),
@@ -981,8 +1001,31 @@ pub async fn next_label_task(
         .exercise_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let split_filter = match q.split.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "train" => Some(motions_core::Split::Train),
+            "val" => Some(motions_core::Split::Val),
+            "test" => Some(motions_core::Split::Test),
+            other => {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid split '{other}' (expected 'train', 'val', or 'test')"),
+                );
+            }
+        },
+    };
 
-    let leased = match lease_one_task_inner(&state, &actor, &model, exercise_id.clone()).await {
+    let leased = match lease_one_task_with_split(
+        &state,
+        &actor,
+        &model,
+        exercise_id.clone(),
+        split_filter,
+        &BTreeSet::new(),
+    )
+    .await
+    {
         Ok(l) => l,
         Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };

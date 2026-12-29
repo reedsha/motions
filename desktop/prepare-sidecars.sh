@@ -44,4 +44,25 @@ cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p motions-workben
 
 cp "$REPO_ROOT/target/release/motions-workbench${EXT}" "$SCRIPT_DIR/binaries/motions-workbench-${HOST_TRIPLE}${EXT}"
 
-echo "Prepared sidecar for ${HOST_TRIPLE} in $SCRIPT_DIR/binaries/"
+copy_media_tool() {
+  local tool="$1"
+  local env_var="$2"
+  local src="${!env_var:-}"
+  if [[ -z "$src" ]] && command -v "$tool" >/dev/null 2>&1; then
+    src="$(command -v "$tool")"
+  fi
+  if [[ -n "$src" && -f "$src" ]]; then
+    local dst="$SCRIPT_DIR/binaries/${tool}-${HOST_TRIPLE}${EXT}"
+    cp "$src" "$dst"
+    chmod +x "$dst"
+    echo "Bundled ${tool} sidecar from ${src} -> ${dst}"
+  else
+    echo "ERROR: could not locate ${tool} to bundle (set ${env_var} or install ${tool})." >&2
+    exit 1
+  fi
+}
+
+copy_media_tool "ffmpeg" "MOTIONS_BUNDLE_FFMPEG"
+copy_media_tool "ffprobe" "MOTIONS_BUNDLE_FFPROBE"
+
+echo "Prepared sidecars for ${HOST_TRIPLE} in $SCRIPT_DIR/binaries/"

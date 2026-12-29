@@ -153,8 +153,12 @@ pub struct ViewerState {
 
 impl ViewerState {
     pub fn from_json(title: String, value: &Value) -> Self {
-        let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-        let lines = pretty.lines().map(str::to_string).collect();
+        let text = if let Some(s) = value.as_str() {
+            s.to_string()
+        } else {
+            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+        };
+        let lines = text.lines().map(str::to_string).collect();
         Self {
             title,
             lines,
@@ -567,20 +571,32 @@ pub fn spawn_worker(
 
     thread::spawn(move || {
         let mut server_url = initial_server;
-        let client = Client::with_autostart(&server_url, &actor, autostart_cfg.clone());
+        let mut client = Client::with_dynamic_autostart(&server_url, &actor, autostart_cfg.clone());
         let mut first_refresh = true;
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::Refresh => {
-                    if first_refresh
-                        && autostart_cfg.enabled
-                        && !autostart::is_workbench_healthy(&server_url)
-                        && let Ok((url, _)) =
-                            autostart::ensure_default_server_running(8765, &autostart_cfg)
-                    {
-                        server_url = url;
+                    if !autostart::is_workbench_healthy(&server_url) {
+                        if let Some((rec, _)) =
+                            autostart::discover_running_server(autostart_cfg.data_dir.as_deref())
+                        {
+                            server_url = rec.url;
+                        } else if first_refresh
+                            && autostart_cfg.enabled
+                            && let Ok((url, _)) =
+                                autostart::ensure_default_server_running(8765, &autostart_cfg)
+                        {
+                            server_url = url;
+                        }
+                    }
+                    if server_url != client.server() {
+                        client = Client::with_dynamic_autostart(
+                            &server_url,
+                            &actor,
+                            autostart_cfg.clone(),
+                        );
                     }
                     first_refresh = false;
                     let snap = fetch_snapshot(&server_url, &actor, &autostart_cfg);
@@ -589,12 +605,19 @@ pub fn spawn_worker(
                     }
                 }
                 WorkerCmd::RunAction { id, values } => {
-                    let active_client = if server_url == client.server() {
-                        &client
-                    } else {
-                        &Client::with_autostart(&server_url, &actor, autostart_cfg.clone())
-                    };
-                    let outcome = execute_action(active_client, &server_url, &autostart_cfg, id, &values);
+                    if server_url != client.server() {
+                        client = Client::with_dynamic_autostart(
+                            &server_url,
+                            &actor,
+                            autostart_cfg.clone(),
+                        );
+                    }
+                    let outcome =
+                        execute_action(&client, &server_url, &autostart_cfg, id, &values);
+                    let discovered = client.server();
+                    if discovered != server_url && autostart::is_workbench_healthy(&discovered) {
+                        server_url = discovered;
+                    }
                     let refresh = outcome.refresh_needed;
                     if ev_tx.send(UiEvent::ActionDone(outcome)).is_err() {
                         break;
@@ -627,10 +650,13 @@ fn fetch_snapshot(
 
     // Local host checks always succeed even if server is offline.
     let env = mcp_install::PlatformEnv::current();
-    snap.mcp_clients = serde_json::to_value(mcp_install::list_client_statuses(&env))
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    snap.mcp_clients = serde_json::to_value(mcp_install::list_client_statuses_for_server(
+        &env,
+        Some(server_url),
+    ))
+    .ok()
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default();
     snap.service_status =
         serde_json::to_value(service::service_status(&env, &service::ServiceOptions::default()))
             .unwrap_or(Value::Null);

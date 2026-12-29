@@ -61,6 +61,15 @@ if ($FromSource) {
     if (Test-Path $WorkbenchExe) {
       Copy-Item $WorkbenchExe (Join-Path $InstallDir "motions-workbench.exe") -Force
     }
+    # Install bundled ffmpeg/ffprobe into shared user data bin/ so they never shadow system PATH.
+    $DataBinDir = Join-Path $env:APPDATA "org.motions.lab\bin"
+    foreach ($Tool in @("ffmpeg.exe", "ffprobe.exe")) {
+      $ToolSrc = Join-Path $TempDir $Tool
+      if (Test-Path $ToolSrc) {
+        New-Item -ItemType Directory -Force -Path $DataBinDir | Out-Null
+        Copy-Item $ToolSrc (Join-Path $DataBinDir $Tool) -Force
+      }
+    }
   } finally {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
   }

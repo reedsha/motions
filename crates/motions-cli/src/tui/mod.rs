@@ -182,6 +182,14 @@ fn handle_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, key: KeyEvent) {
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.show_help = true,
+        KeyCode::Char('g') => {
+            if let Ok(md) = crate::guide::render_guide_markdown("all") {
+                app.viewer = Some(state::ViewerState::from_json(
+                    "motions-lab Manual (all topics)".to_string(),
+                    &serde_json::Value::String(md),
+                ));
+            }
+        }
         KeyCode::Char('r') => {
             app.set_toast("Refreshing...".into(), false);
             let _ = cmd_tx.send(WorkerCmd::Refresh);
@@ -411,6 +419,7 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                 KeyCode::Char('X') => trigger_action(app, cmd_tx, ActionId::McpUninstall, BTreeMap::new()),
                 KeyCode::Char('m') => trigger_action(app, cmd_tx, ActionId::McpConfig, BTreeMap::new()),
                 KeyCode::Char('C') => trigger_action(app, cmd_tx, ActionId::UpdateCheck, BTreeMap::new()),
+                KeyCode::Char('E') => trigger_action(app, cmd_tx, ActionId::SetupPython, BTreeMap::new()),
                 KeyCode::Char('S') => trigger_action(app, cmd_tx, ActionId::ServerRestart, BTreeMap::new()),
                 KeyCode::Char('K') => trigger_action(app, cmd_tx, ActionId::ServerStop, BTreeMap::new()),
                 KeyCode::Char('I') => trigger_action(app, cmd_tx, ActionId::ServiceInstall, BTreeMap::new()),

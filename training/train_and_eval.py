@@ -171,7 +171,30 @@ def _binary_f1(preds: np.ndarray, targets: np.ndarray) -> float:
     return (2.0 * tp / denom) if denom > 0 else 0.0
 
 
-def evaluate_encoder(model: MovementEncoder, loader: DataLoader) -> dict[str, float]:
+def select_device(requested: str = "auto") -> torch.device:
+    """Selects CUDA, MPS, or CPU automatically (or honours an explicit override)."""
+    mode = (requested or "auto").strip().lower()
+    if mode == "cpu":
+        return torch.device("cpu")
+    if mode == "cuda":
+        if not torch.cuda.is_available():
+            raise SystemExit("Requested --device cuda, but torch.cuda.is_available() is False.")
+        return torch.device("cuda")
+    if mode == "mps":
+        if not (getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()):
+            raise SystemExit("Requested --device mps, but MPS is not available on this host.")
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def evaluate_encoder(
+    model: MovementEncoder, loader: DataLoader, device: torch.device | None = None
+) -> dict[str, float]:
+    dev = device or torch.device("cpu")
     model.eval()
     phase_preds, phase_true = [], []
     qual_preds, qual_true = [], []
@@ -179,15 +202,16 @@ def evaluate_encoder(model: MovementEncoder, loader: DataLoader) -> dict[str, fl
 
     with torch.no_grad():
         for batch in loader:
-            _, p_logits, q_logit, f_logits = model(
-                batch["coords"], batch["visibility"], batch["torso_angle"]
-            )
-            phase_preds.append(p_logits.argmax(dim=-1).numpy())
-            phase_true.append(batch["phase"].numpy())
-            qual_preds.append((torch.sigmoid(q_logit).squeeze(-1) >= 0.5).int().numpy())
-            qual_true.append(batch["quality"].int().numpy())
-            fault_preds.append((torch.sigmoid(f_logits) >= 0.5).int().numpy())
-            fault_true.append(batch["fault"].int().numpy())
+            coords = batch["coords"].to(dev)
+            vis = batch["visibility"].to(dev)
+            torso = batch["torso_angle"].to(dev)
+            _, p_logits, q_logit, f_logits = model(coords, vis, torso)
+            phase_preds.append(p_logits.argmax(dim=-1).detach().cpu().numpy())
+            phase_true.append(batch["phase"].detach().cpu().numpy())
+            qual_preds.append((torch.sigmoid(q_logit).squeeze(-1) >= 0.5).int().detach().cpu().numpy())
+            qual_true.append(batch["quality"].int().detach().cpu().numpy())
+            fault_preds.append((torch.sigmoid(f_logits) >= 0.5).int().detach().cpu().numpy())
+            fault_true.append(batch["fault"].int().detach().cpu().numpy())
 
     pp = np.concatenate(phase_preds)
     pt = np.concatenate(phase_true)
@@ -206,22 +230,53 @@ def evaluate_encoder(model: MovementEncoder, loader: DataLoader) -> dict[str, fl
     }
 
 
-def evaluate_rust_baseline(test_samples: list[dict[str, Any]]) -> dict[str, float]:
+def evaluate_encoder_per_exercise(
+    model: MovementEncoder,
+    test_samples: list[dict[str, Any]],
+    device: torch.device | None = None,
+) -> dict[str, dict[str, float]]:
+    """Computes phase accuracy, rep MAE, quality F1, and fault F1 per exercise."""
+    by_ex: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for s in test_samples:
+        by_ex[s["exercise_id"]].append(s)
+    out: dict[str, dict[str, float]] = {}
+    for ex in sorted(by_ex):
+        items = by_ex[ex]
+        loader = DataLoader(WindowDataset(items), batch_size=min(32, len(items)), shuffle=False)
+        metrics = evaluate_encoder(model, loader, device=device)
+        out[ex] = {"samples": len(items), **metrics}
+    return out
+
+
+def evaluate_rust_baseline(test_samples: list[dict[str, Any]]) -> dict[str, Any]:
     by_ex: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for s in test_samples:
         by_ex[s["exercise_id"]].append(s)
 
     phase_map = {"rest": 0, "initiating": 1, "peak": 2, "returning": 3, "unknown": 0}
     pp, pt, qp, qt = [], [], [], []
-    for ex, items in by_ex.items():
+    per_exercise: dict[str, dict[str, float]] = {}
+    for ex in sorted(by_ex):
+        items = by_ex[ex]
         windows = [s["window"] for s in items]
         outs = bridge.evaluate_angle_baseline(ex, windows)
+        ex_pp, ex_pt, ex_qp, ex_qt = [], [], [], []
         for s, o in zip(items, outs):
-            pp.append(phase_map.get(o["phase"], 0))
-            pt.append(int(s["phase"]))
+            pv = phase_map.get(o["phase"], 0)
+            tv = int(s["phase"])
             q_score = o["quality_score"] if o["quality_score"] is not None else 0.5
-            qp.append(1 if q_score >= 0.85 else 0)
-            qt.append(int(s["quality_good"]))
+            qv = 1 if q_score >= 0.85 else 0
+            tq = int(s["quality_good"])
+            pp.append(pv); pt.append(tv); qp.append(qv); qt.append(tq)
+            ex_pp.append(pv); ex_pt.append(tv); ex_qp.append(qv); ex_qt.append(tq)
+        epp, ept, eqp, eqt = np.asarray(ex_pp), np.asarray(ex_pt), np.asarray(ex_qp), np.asarray(ex_qt)
+        per_exercise[ex] = {
+            "samples": len(items),
+            "phase_accuracy": float((epp == ept).mean()),
+            "rep_count_mae": float(abs((epp == 2).sum() - (ept == 2).sum()) / max(len(ept) / 4.0, 1.0)),
+            "quality_f1": _binary_f1(eqp, eqt),
+            "fault_f1": 0.0,
+        }
 
     pp_arr = np.asarray(pp)
     pt_arr = np.asarray(pt)
@@ -234,6 +289,7 @@ def evaluate_rust_baseline(test_samples: list[dict[str, Any]]) -> dict[str, floa
         "rep_count_mae": float(abs((pp_arr == 2).sum() - (pt_arr == 2).sum()) / max(len(pt_arr) / 4.0, 1.0)),
         "quality_f1": _binary_f1(qp_arr, qt_arr),
         "fault_f1": 0.0,
+        "per_exercise": per_exercise,
     }
 
 
@@ -243,7 +299,10 @@ def train_supervised(
     epochs: int,
     lr: float = 2e-3,
     freeze_backbone: bool = False,
+    device: torch.device | None = None,
 ) -> None:
+    dev = device or torch.device("cpu")
+    model.to(dev)
     if freeze_backbone:
         for p in model.backbone.parameters():
             p.requires_grad = False
@@ -252,32 +311,40 @@ def train_supervised(
     model.train()
     for _ in range(epochs):
         for batch in train_loader:
+            coords = batch["coords"].to(dev)
+            vis = batch["visibility"].to(dev)
+            torso = batch["torso_angle"].to(dev)
+            phase = batch["phase"].to(dev)
+            quality = batch["quality"].to(dev)
+            fault = batch["fault"].to(dev)
             opt.zero_grad()
-            _, p_logits, q_logit, f_logits = model(
-                batch["coords"], batch["visibility"], batch["torso_angle"]
-            )
-            loss_p = F.cross_entropy(p_logits, batch["phase"])
-            loss_q = F.binary_cross_entropy_with_logits(q_logit.squeeze(-1), batch["quality"])
-            loss_f = F.binary_cross_entropy_with_logits(f_logits, batch["fault"])
+            _, p_logits, q_logit, f_logits = model(coords, vis, torso)
+            loss_p = F.cross_entropy(p_logits, phase)
+            loss_q = F.binary_cross_entropy_with_logits(q_logit.squeeze(-1), quality)
+            loss_f = F.binary_cross_entropy_with_logits(f_logits, fault)
             loss = loss_p + loss_q + loss_f
             loss.backward()
             opt.step()
 
 
 def compute_references(
-    model: MovementEncoder, ref_samples: list[dict[str, Any]]
+    model: MovementEncoder,
+    ref_samples: list[dict[str, Any]],
+    device: torch.device | None = None,
 ) -> dict[str, Any]:
     if not ref_samples:
         return {"embedding_dim": 64, "exercises": {}}
+    dev = device or torch.device("cpu")
+    model.to(dev)
     model.eval()
     by_ex: dict[str, list[np.ndarray]] = defaultdict(list)
     with torch.no_grad():
         for s in ref_samples:
-            c = torch.tensor([s["window"]["coords"]], dtype=torch.float32)
-            v = torch.tensor([s["window"]["visibility"]], dtype=torch.float32)
-            t = torch.tensor([s["window"]["torso_angle_rad"]], dtype=torch.float32)
+            c = torch.tensor([s["window"]["coords"]], dtype=torch.float32, device=dev)
+            v = torch.tensor([s["window"]["visibility"]], dtype=torch.float32, device=dev)
+            t = torch.tensor([s["window"]["torso_angle_rad"]], dtype=torch.float32, device=dev)
             emb, _, _, _ = model(c, v, t)
-            by_ex[s["exercise_id"]].append(emb.squeeze(0).numpy())
+            by_ex[s["exercise_id"]].append(emb.squeeze(0).detach().cpu().numpy())
 
     exercises: dict[str, Any] = {}
     emb_dim = 64
@@ -308,7 +375,20 @@ def main() -> None:
     )
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        choices=("auto", "cpu", "cuda", "mps"),
+        help="Training accelerator (defaults to auto: CUDA -> MPS -> CPU).",
+    )
     args = parser.parse_args()
+
+    device = select_device(args.device)
+    if device.type == "cuda":
+        print(f"Using GPU device: {device} ({torch.cuda.get_device_name(0)})")
+    else:
+        print(f"Using device: {device}")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -367,41 +447,55 @@ def main() -> None:
 
         # Baseline 2: Supervised TCN
         torch.manual_seed(args.seed)
-        sup = MovementEncoder()
-        train_supervised(sup, train_loader, epochs=args.epochs)
-        m_sup = {"model": "baseline_2_supervised_tcn", "label_budget": budget, **evaluate_encoder(sup, test_loader)}
+        sup = MovementEncoder().to(device)
+        train_supervised(sup, train_loader, epochs=args.epochs, device=device)
+        m_sup: dict[str, Any] = {"model": "baseline_2_supervised_tcn", "label_budget": budget, **evaluate_encoder(sup, test_loader, device=device)}
+        if budget == 1.0:
+            m_sup["per_exercise"] = evaluate_encoder_per_exercise(sup, test_samples, device=device)
         results.append(m_sup)
         print(f"[supervised_tcn budget={budget}] phase_acc={m_sup['phase_accuracy']:.3f} fault_f1={m_sup['fault_f1']:.3f}")
 
         # Candidate 3A: JEPA (SIGReg)
         torch.manual_seed(args.seed)
-        jepa = SkeletonJEPA()
+        jepa = SkeletonJEPA().to(device)
         opt_j = torch.optim.AdamW(jepa.parameters(), lr=2e-3)
         jepa.train()
         for _ in range(max(4, args.epochs // 2)):
             for batch in pretrain_loader:
                 opt_j.zero_grad()
-                loss = jepa.pretrain_loss(batch["coords"], batch["visibility"], batch["torso_angle"])
+                loss = jepa.pretrain_loss(
+                    batch["coords"].to(device),
+                    batch["visibility"].to(device),
+                    batch["torso_angle"].to(device),
+                )
                 loss.backward()
                 opt_j.step()
-        train_supervised(jepa.encoder, train_loader, epochs=args.epochs, lr=1.5e-3, freeze_backbone=False)
-        m_jepa = {"model": "candidate_3a_jepa_sigreg", "label_budget": budget, **evaluate_encoder(jepa.encoder, test_loader)}
+        train_supervised(jepa.encoder, train_loader, epochs=args.epochs, lr=1.5e-3, freeze_backbone=False, device=device)
+        m_jepa: dict[str, Any] = {"model": "candidate_3a_jepa_sigreg", "label_budget": budget, **evaluate_encoder(jepa.encoder, test_loader, device=device)}
+        if budget == 1.0:
+            m_jepa["per_exercise"] = evaluate_encoder_per_exercise(jepa.encoder, test_samples, device=device)
         results.append(m_jepa)
         print(f"[jepa_sigreg budget={budget}] phase_acc={m_jepa['phase_accuracy']:.3f} fault_f1={m_jepa['fault_f1']:.3f}")
 
         # Candidate 3B: Masked Autoencoder (MAE)
         torch.manual_seed(args.seed)
-        mae = SkeletonMAE()
+        mae = SkeletonMAE().to(device)
         opt_m = torch.optim.AdamW(mae.parameters(), lr=2e-3)
         mae.train()
         for _ in range(max(4, args.epochs // 2)):
             for batch in pretrain_loader:
                 opt_m.zero_grad()
-                loss = mae.pretrain_loss(batch["coords"], batch["visibility"], batch["torso_angle"])
+                loss = mae.pretrain_loss(
+                    batch["coords"].to(device),
+                    batch["visibility"].to(device),
+                    batch["torso_angle"].to(device),
+                )
                 loss.backward()
                 opt_m.step()
-        train_supervised(mae.encoder, train_loader, epochs=args.epochs, lr=1.5e-3, freeze_backbone=False)
-        m_mae = {"model": "candidate_3b_mae", "label_budget": budget, **evaluate_encoder(mae.encoder, test_loader)}
+        train_supervised(mae.encoder, train_loader, epochs=args.epochs, lr=1.5e-3, freeze_backbone=False, device=device)
+        m_mae: dict[str, Any] = {"model": "candidate_3b_mae", "label_budget": budget, **evaluate_encoder(mae.encoder, test_loader, device=device)}
+        if budget == 1.0:
+            m_mae["per_exercise"] = evaluate_encoder_per_exercise(mae.encoder, test_samples, device=device)
         results.append(m_mae)
         print(f"[mae budget={budget}] phase_acc={m_mae['phase_accuracy']:.3f} fault_f1={m_mae['fault_f1']:.3f}")
 
@@ -417,18 +511,25 @@ def main() -> None:
                 best_name = cand_name
 
     assert best_model is not None
+    best_model = best_model.to("cpu")
     torch.save(best_model.state_dict(), args.out_dir / "best_encoder.pt")
 
     ref_samples = [s for s in train_all if s["is_reference"]] or train_all
-    refs = compute_references(best_model, ref_samples)
+    refs = compute_references(best_model, ref_samples, device=torch.device("cpu"))
     (args.out_dir / "references.json").write_text(json.dumps(refs, indent=2) + "\n", encoding="utf-8")
 
+    selected_per_exercise = next(
+        (r.get("per_exercise", {}) for r in results if r.get("model") == best_name and r.get("label_budget") == 1.0),
+        {},
+    )
     report = {
         "note": "Evaluated on local accepted/gold-labeled recordings using strict person-level splits.",
+        "device": str(device),
         "bridge_version": bridge.bridge_version(),
         "split_summary": split_summary,
         "label_summary": label_summary,
         "selected_model": best_name,
+        "selected_per_exercise": selected_per_exercise,
         "results": results,
     }
     (args.out_dir / "benchmark_report.json").write_text(

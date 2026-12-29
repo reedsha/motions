@@ -101,6 +101,19 @@ else
     cp "${TMPDIR_INSTALL}/motions-workbench" "$INSTALL_DIR/motions-workbench"
     chmod +x "$INSTALL_DIR/motions-workbench"
   fi
+  # Install bundled ffmpeg/ffprobe into shared user data bin/ so they never shadow system PATH.
+  if [[ "$OS" == "Darwin" ]]; then
+    DATA_BIN_DIR="${HOME}/Library/Application Support/org.motions.lab/bin"
+  else
+    DATA_BIN_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/org.motions.lab/bin"
+  fi
+  for TOOL in ffmpeg ffprobe; do
+    if [[ -f "${TMPDIR_INSTALL}/${TOOL}" ]]; then
+      mkdir -p "$DATA_BIN_DIR"
+      cp "${TMPDIR_INSTALL}/${TOOL}" "${DATA_BIN_DIR}/${TOOL}"
+      chmod +x "${DATA_BIN_DIR}/${TOOL}"
+    fi
+  done
 fi
 
 "$INSTALL_DIR/motions" path install --force

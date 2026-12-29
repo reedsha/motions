@@ -24,7 +24,7 @@ pub fn format_human(command_hint: &str, class: ExitClass, value: &Value, use_col
         "models catalog" => format_catalog(value, &c),
         "jobs list" => format_jobs_list(value, &c),
         "jobs get" | "extract" | "reps propose" | "train" | "models download"
-        | "label autolabel" | "testing extract" => format_job_or_started(value, &c),
+        | "label autolabel" | "testing extract" | "setup python" => format_job_or_started(value, &c),
         "runs list" => format_runs_list(value, &c),
         "labels list" | "label disputed" => format_labels(value, &c),
         "label summary" => format_label_summary(value, &c),
@@ -37,6 +37,14 @@ pub fn format_human(command_hint: &str, class: ExitClass, value: &Value, use_col
         "bundle verify" => format_kv_card("Bundle Verification", value, &c),
         "update check" => format_update_check(value, &c),
         "update install" => format_update_install(value, &c),
+        "guide" => {
+            let md = value.get("markdown").and_then(Value::as_str).unwrap_or("");
+            format!(
+                "{}\n\n{}\n",
+                md.trim(),
+                c.dim("Topics: motions guide <overview|quickstart|labeling|troubleshooting|all> --human")
+            )
+        }
         "benchmark" => format_kv_card("Benchmark Report", value, &c),
         _ => format_generic(value, &c, 0),
     }
@@ -134,6 +142,37 @@ fn format_status(v: &Value, c: &Palette) -> String {
             }
         }
     }
+    if let Some(by_ex) = v.get("by_exercise").and_then(Value::as_object)
+        && !by_ex.is_empty()
+    {
+        out.push(String::new());
+        out.push(c.bold("Dataset by Exercise & Split:").to_string());
+        let headers = ["EXERCISE", "SPLIT", "PEOPLE", "CLIPS", "DOTS", "REPS", "ACC/GOLD", "DISPUTED"];
+        let mut owned: Vec<Vec<String>> = Vec::new();
+        for (ex, splits_val) in by_ex {
+            if let Some(splits_map) = splits_val.as_object() {
+                for sp in ["train", "val", "test"] {
+                    if let Some(cell) = splits_map.get(sp) {
+                        let acc = cell.get("accepted").and_then(Value::as_u64).unwrap_or(0);
+                        let gold = cell.get("gold").and_then(Value::as_u64).unwrap_or(0);
+                        owned.push(vec![
+                            ex.clone(),
+                            sp.to_string(),
+                            str_field(cell, "people"),
+                            str_field(cell, "videos"),
+                            str_field(cell, "with_dots"),
+                            str_field(cell, "reps"),
+                            format!("{acc}/{gold}"),
+                            str_field(cell, "disputed"),
+                        ]);
+                    }
+                }
+            }
+        }
+        if !owned.is_empty() {
+            out.push(render_table(&headers, &owned, c, None));
+        }
+    }
     if let Some(next) = v.get("next_action") {
         let cmd = next.get("cli").or_else(|| next.get("command")).and_then(Value::as_str).unwrap_or("");
         let reason = next.get("reason").or_else(|| next.get("description")).and_then(Value::as_str).unwrap_or("");
@@ -171,14 +210,28 @@ fn format_health(v: &Value, c: &Palette) -> String {
     ));
     if let Some(env) = v.get("environment") {
         let ff = env.get("ffmpeg_available").and_then(Value::as_bool).unwrap_or(false);
+        let fp = env.get("ffprobe_available").and_then(Value::as_bool).unwrap_or(ff);
         let py = env.get("python_training_ready").and_then(Value::as_bool).unwrap_or(false);
         let ui = env.get("ui_source").and_then(Value::as_str).unwrap_or("-");
         let mcp = env.get("mcp_http_url").and_then(Value::as_str).unwrap_or("-");
         out.push(format!(
-            "  Environment:   ffmpeg={}  python={}  ui={ui}",
+            "  Environment:   ffmpeg={}  ffprobe={}  python={}  ui={ui}",
             if ff { c.green("ok") } else { c.red("missing") },
+            if fp { c.green("ok") } else { c.red("missing") },
             if py { c.green("ok") } else { c.yellow("missing") }
         ));
+        if !py && let Some(issue) = env.get("python_issue").and_then(Value::as_str) {
+            out.push(format!("  Python issue:  {}", c.yellow(issue)));
+        }
+        if let Some(gpu) = env.get("gpu_name").and_then(Value::as_str) {
+            let gpu_ok = env.get("gpu_available").and_then(Value::as_bool).unwrap_or(false);
+            let label = if gpu_ok {
+                format!("{gpu} (ready)")
+            } else {
+                format!("{gpu} (detected; install CUDA PyTorch via `motions setup python`)")
+            };
+            out.push(format!("  GPU:           {label}"));
+        }
         out.push(format!("  HTTP MCP URL:  {mcp}"));
     }
     if let Some(counts) = v.get("counts").and_then(Value::as_object) {
@@ -476,28 +529,54 @@ fn format_rubrics(v: &Value, c: &Palette) -> String {
 }
 
 fn format_mcp_status(v: &Value, c: &Palette) -> String {
-    let mut out = vec![format!(
-        "{}  ({} detected, {} installed)",
+    let unhealthy = v.get("unhealthy_count").and_then(Value::as_u64).unwrap_or(0);
+    let mut header = format!(
+        "{}  ({} detected, {} installed",
         c.bold("MCP Client Status"),
         str_field(v, "detected_count"),
         str_field(v, "installed_count")
-    )];
+    );
+    if unhealthy > 0 {
+        header.push_str(&format!(", {}", c.red(&format!("{unhealthy} need repair"))));
+    }
+    header.push(')');
+    let mut out = vec![header];
     let rows = extract_array(v, "clients");
     if !rows.is_empty() {
-        let headers = ["CLIENT", "DETECTED", "INSTALLED", "TRANSPORT", "CONFIG"];
+        let headers = ["CLIENT", "STATUS", "TRANSPORT", "CONFIG"];
         let owned: Vec<Vec<String>> = rows
             .iter()
             .map(|r| {
+                let installed = r.get("installed").and_then(Value::as_bool).unwrap_or(false);
+                let healthy = r.get("healthy").and_then(Value::as_bool).unwrap_or(true);
+                let detected = r.get("detected").and_then(Value::as_bool).unwrap_or(false);
+                let st = if installed && !healthy {
+                    "broken"
+                } else if installed {
+                    "connected"
+                } else if detected {
+                    "detected"
+                } else {
+                    "absent"
+                };
+                let tr = r
+                    .get("configured_transport")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
                 vec![
                     str_field(r, "id"),
-                    str_field(r, "detected"),
-                    str_field(r, "installed"),
-                    str_field(r, "transport"),
+                    st.to_string(),
+                    tr.to_string(),
                     truncate(&str_field(r, "config_path"), 44),
                 ]
             })
             .collect();
         out.push(render_table(&headers, &owned, c, None));
+        for r in rows {
+            if let Some(issue) = r.get("issue").and_then(Value::as_str) {
+                out.push(format!("  {} {}: {issue}", c.red("!"), str_field(r, "id")));
+            }
+        }
     }
     out.join("\n")
 }

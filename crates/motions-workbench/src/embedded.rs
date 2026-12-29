@@ -89,7 +89,52 @@ pub fn materialize_runtime_files(target_root: &Path) -> Result<()> {
         }
     }
 
+    if !EMBEDDED_WHEEL_FILES.is_empty() {
+        let wheels_dir = training_dir.join("wheels");
+        fs::create_dir_all(&wheels_dir)
+            .with_context(|| format!("failed to create wheels dir {}", wheels_dir.display()))?;
+        for (name, bytes) in EMBEDDED_WHEEL_FILES {
+            let dst = wheels_dir.join(name);
+            let unchanged = fs::read(&dst).ok().as_deref() == Some(*bytes);
+            if !unchanged {
+                fs::write(&dst, bytes)
+                    .with_context(|| format!("failed to write wheel {}", dst.display()))?;
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Finds the newest bundled `motions_py-*.whl` under `<repo_root>/training/wheels`
+/// or `<data_dir>/training/wheels`.
+pub fn find_bundled_motions_py_wheel(repo_root: &Path, data_dir: &Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    let mut dirs = vec![repo_root.join("training").join("wheels")];
+    if data_dir != repo_root {
+        dirs.push(data_dir.join("training").join("wheels"));
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if path.is_file() && name.starts_with("motions_py-") && name.ends_with(".whl") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(b_time, _)| mtime > *b_time) {
+                    best = Some((mtime, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 #[cfg(test)]

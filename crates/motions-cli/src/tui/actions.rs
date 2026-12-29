@@ -135,6 +135,8 @@ pub enum ActionId {
     StressTest,
     UpdateCheck,
     UpdateInstall,
+    SetupPython,
+    Guide,
 }
 
 #[derive(Debug, Clone)]
@@ -736,6 +738,34 @@ pub fn all_actions() -> Vec<ActionSpec> {
             destructive: false,
             confirm_summary: None,
         },
+        ActionSpec {
+            id: ActionId::SetupPython,
+            title: "Set up Python training env",
+            description: "Create/repair training/.venv, install PyTorch (auto CUDA/MPS/CPU), deps, and motions_py.",
+            tab: TuiTab::System,
+            fields: vec![
+                choice("cuda", "Accelerator", &["auto", "cpu", "cuda"], "auto", true),
+                flag("recreate", "Recreate venv from scratch", false),
+                txt("python_bin", "Python 3.11+ path (optional)", "", "", false),
+            ],
+            destructive: false,
+            confirm_summary: None,
+        },
+        ActionSpec {
+            id: ActionId::Guide,
+            title: "Open motions-lab manual / guide",
+            description: "Read the built-in overview, quickstart + manifest schema, labeling guide, or troubleshooting.",
+            tab: TuiTab::Overview,
+            fields: vec![choice(
+                "topic",
+                "Topic",
+                &["overview", "quickstart", "labeling", "troubleshooting", "all"],
+                "all",
+                true,
+            )],
+            destructive: false,
+            confirm_summary: None,
+        },
     ]
 }
 
@@ -1124,6 +1154,28 @@ pub fn build_cli_command(id: ActionId, values: &BTreeMap<String, String>) -> Str
                 cmd.push_str(" --dry-run");
             }
             cmd
+        }
+        ActionId::SetupPython => {
+            let mut cmd = format!(
+                "motions setup python --cuda {}",
+                if val(values, "cuda").is_empty() { "auto" } else { val(values, "cuda") }
+            );
+            if is_true(values, "recreate") {
+                cmd.push_str(" --recreate");
+            }
+            if !val(values, "python_bin").is_empty() {
+                cmd.push_str(&format!(" --python-bin {}", shell_arg(val(values, "python_bin"))));
+            }
+            cmd.push_str(" --wait");
+            cmd
+        }
+        ActionId::Guide => {
+            let topic = if val(values, "topic").is_empty() {
+                "all"
+            } else {
+                val(values, "topic")
+            };
+            format!("motions guide {topic} --human")
         }
     }
 }
@@ -1808,6 +1860,41 @@ pub fn execute_action(
                     serde_json::to_value(res).unwrap_or(Value::Null),
                 ),
                 Err(e) => err_msg(e.to_string()),
+            }
+        }
+        ActionId::SetupPython => {
+            let mut body = serde_json::Map::new();
+            let cuda = if val(values, "cuda").is_empty() { "auto" } else { val(values, "cuda") };
+            body.insert("cuda".to_string(), json!(cuda));
+            body.insert("recreate".to_string(), json!(is_true(values, "recreate")));
+            if !val(values, "python_bin").is_empty() {
+                body.insert("python_bin".to_string(), json!(val(values, "python_bin")));
+            }
+            match client.post("/api/environment/setup-python", &Value::Object(body)) {
+                Ok(v) => ok_msg(
+                    format!(
+                        "Started Python setup job {}.",
+                        v.get("job_id").and_then(Value::as_str).unwrap_or("-")
+                    ),
+                    Some(v),
+                    true,
+                ),
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+        ActionId::Guide => {
+            let topic = if val(values, "topic").is_empty() {
+                "all"
+            } else {
+                val(values, "topic")
+            };
+            match crate::guide::render_guide_markdown(topic) {
+                Ok(md) => ok_view(
+                    "motions-lab Guide",
+                    format!("Opened guide topic '{topic}'."),
+                    Value::String(md),
+                ),
+                Err(e) => err_msg(e),
             }
         }
     }

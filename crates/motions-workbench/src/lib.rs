@@ -7,10 +7,12 @@ pub mod calibration;
 pub mod client;
 pub mod embedded;
 pub mod evidence;
+pub mod guide;
 pub mod labeling;
 pub mod mcp;
 pub mod mcp_install;
 pub mod path_install;
+pub mod python_env;
 pub mod routes;
 pub mod rubrics;
 pub mod service;
@@ -59,6 +61,7 @@ pub struct ServeOptions {
     pub ui_dir: Option<PathBuf>,
     pub bundle_dir: Option<PathBuf>,
     pub no_auto_path: bool,
+    pub port_fallback: bool,
 }
 
 impl Default for ServeOptions {
@@ -71,6 +74,7 @@ impl Default for ServeOptions {
             ui_dir: None,
             bundle_dir: None,
             no_auto_path: false,
+            port_fallback: false,
         }
     }
 }
@@ -127,8 +131,9 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
         .bundle_dir
         .unwrap_or_else(|| data_dir.join("bundle"));
 
-    if !(repo_root.join("rubrics").is_dir()
-        && repo_root.join("training").join("train_and_eval.py").is_file())
+    if !is_dev_checkout(&repo_root)
+        || !(repo_root.join("rubrics").is_dir()
+            && repo_root.join("training").join("train_and_eval.py").is_file())
     {
         embedded::materialize_runtime_files(&repo_root)?;
     }
@@ -143,7 +148,20 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
     let shutdown_notify = state.shutdown_notify.clone();
 
     let addr = SocketAddr::new(opts.host, opts.port);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(err) if opts.port_fallback && err.kind() == std::io::ErrorKind::AddrInUse => {
+            let fallback_addr = SocketAddr::new(opts.host, 0);
+            let l = tokio::net::TcpListener::bind(fallback_addr).await?;
+            let fb_port = l.local_addr().map(|a| a.port()).unwrap_or(0);
+            eprintln!(
+                "motions: notice: port {} is already in use; falling back to port {fb_port}",
+                opts.port
+            );
+            l
+        }
+        Err(err) => return Err(err.into()),
+    };
     let bound = listener.local_addr().unwrap_or(addr);
     state.set_listen_addr(bound);
     let app = build_router(state);
@@ -171,6 +189,24 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
         started_at_ms: state::now_ms(),
     };
     let _ = autostart::write_server_record(&record_data_dir, &record);
+
+    // Keep already-registered loopback HTTP MCP configs in sync if the port changed.
+    // Guarded strictly to the real user data dir + env opt-out so isolated tests never
+    // touch a developer's real agent configs.
+    let is_default_data_dir = record_data_dir == autostart::default_user_data_dir();
+    let sync_disabled = std::env::var("MOTIONS_NO_AUTO_MCP_SYNC").as_deref() == Ok("1");
+    if bound.ip().is_loopback() && is_default_data_dir && !sync_disabled {
+        let env = mcp_install::PlatformEnv::current();
+        let synced = mcp_install::sync_installed_http_clients(&env, &record.url);
+        for res in synced {
+            if res.changed {
+                eprintln!(
+                    "motions: synced {} HTTP MCP endpoint to {}/mcp",
+                    res.name, record.url
+                );
+            }
+        }
+    }
 
     struct ServerRecordGuard {
         data_dir: PathBuf,

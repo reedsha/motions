@@ -550,6 +550,14 @@ fn install_binary_into_managed_dir(
                             }
                         }
                     }
+                    let data_bin_dir = crate::autostart::default_user_data_dir().join("bin");
+                    for media_tool in ["ffmpeg.exe", "ffprobe.exe"] {
+                        let src = parent.join(media_tool);
+                        if src.is_file() {
+                            let _ = fs::create_dir_all(&data_bin_dir);
+                            let _ = fs::copy(&src, data_bin_dir.join(media_tool));
+                        }
+                    }
                 }
             }
             Ok((true, "copy".to_string()))

@@ -684,7 +684,7 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
     .await;
     assert!(notif.starts_with("HTTP/1.1 202"), "notif={notif}");
 
-    // 7. POST /mcp tools/list returns all 58 tools & prompts/list returns 3 prompts
+    // 7. POST /mcp tools/list returns all 61 tools, prompts/list returns 3 prompts & resources/list returns 4 guide topics
     let tools = json_body(
         &raw_http(
             addr,
@@ -695,7 +695,19 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
         )
         .await,
     );
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 58);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 61);
+
+    let resources = json_body(
+        &raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            "",
+            Some(&json!({"jsonrpc":"2.0","id":20,"method":"resources/list"})),
+        )
+        .await,
+    );
+    assert_eq!(resources["result"]["resources"].as_array().unwrap().len(), 4);
 
     let prompts = json_body(
         &raw_http(

@@ -39,11 +39,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install system prerequisites (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libgtk-3-dev libssl-dev file
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libgtk-3-dev libssl-dev file
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64" -o "$HOME/.local/bin/ffmpeg"
+          curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-linux-x64" -o "$HOME/.local/bin/ffprobe"
+          chmod +x "$HOME/.local/bin/ffmpeg" "$HOME/.local/bin/ffprobe"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "MOTIONS_BUNDLE_FFMPEG=$HOME/.local/bin/ffmpeg" >> "$GITHUB_ENV"
+          echo "MOTIONS_BUNDLE_FFPROBE=$HOME/.local/bin/ffprobe" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/ffmpeg" -version | head -n 1
+          "$HOME/.local/bin/ffprobe" -version | head -n 1
 
       - name: Install ffmpeg & ffprobe (macOS)
         if: runner.os == 'macOS'
@@ -61,13 +74,35 @@ jobs:
           curl -fsSL "$FFPROBE_URL" -o "$HOME/.local/bin/ffprobe"
           chmod +x "$HOME/.local/bin/ffmpeg" "$HOME/.local/bin/ffprobe"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "MOTIONS_BUNDLE_FFMPEG=$HOME/.local/bin/ffmpeg" >> "$GITHUB_ENV"
+          echo "MOTIONS_BUNDLE_FFPROBE=$HOME/.local/bin/ffprobe" >> "$GITHUB_ENV"
           "$HOME/.local/bin/ffmpeg" -version | head -n 1
           "$HOME/.local/bin/ffprobe" -version | head -n 1
 
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: choco install ffmpeg -y --no-progress
+        run: |
+          choco install ffmpeg -y --no-progress
+          $ChocoRoot = Join-Path $env:ProgramData "chocolatey\lib"
+          $RealFfmpeg = Get-ChildItem -Path $ChocoRoot -Filter "ffmpeg.exe" -Recurse -File | Where-Object { $_.Length -ge 5MB } | Sort-Object Length -Descending | Select-Object -First 1
+          $RealFfprobe = Get-ChildItem -Path $ChocoRoot -Filter "ffprobe.exe" -Recurse -File | Where-Object { $_.Length -ge 5MB } | Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $RealFfmpeg -or -not $RealFfprobe) {
+            throw "Failed locating real static ffmpeg.exe / ffprobe.exe (>= 5 MB) under $ChocoRoot"
+          }
+          Write-Host "Resolved ffmpeg: $($RealFfmpeg.FullName) ($($RealFfmpeg.Length) bytes)"
+          Write-Host "Resolved ffprobe: $($RealFfprobe.FullName) ($($RealFfprobe.Length) bytes)"
+          "MOTIONS_BUNDLE_FFMPEG=$($RealFfmpeg.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MOTIONS_BUNDLE_FFPROBE=$($RealFfprobe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build motions_py abi3-py311 wheel
+        run: |
+          python -m pip install --upgrade pip "maturin>=1.7,<2.0"
+          mkdir -p training/wheels dist/release
+          maturin build --release --manifest-path crates/motions-py/Cargo.toml --out training/wheels
+          ls -lh training/wheels/
+          cp training/wheels/*.whl dist/release/
+        shell: bash
 
       - name: Build workspace binaries
         run: cargo build --workspace --bins
@@ -105,8 +140,10 @@ jobs:
           cargo build --release -p motions-cli
           mkdir -p dist/cli-pkg dist/release
           cp target/release/motions dist/cli-pkg/motions
-          chmod +x dist/cli-pkg/motions
-          tar -czf "dist/release/motions-cli-${{ matrix.platform }}.tar.gz" -C dist/cli-pkg motions
+          cp "$MOTIONS_BUNDLE_FFMPEG" dist/cli-pkg/ffmpeg
+          cp "$MOTIONS_BUNDLE_FFPROBE" dist/cli-pkg/ffprobe
+          chmod +x dist/cli-pkg/motions dist/cli-pkg/ffmpeg dist/cli-pkg/ffprobe
+          tar -czf "dist/release/motions-cli-${{ matrix.platform }}.tar.gz" -C dist/cli-pkg motions ffmpeg ffprobe
 
       - name: Package standalone CLI archive (Windows)
         if: runner.os == 'Windows'
@@ -115,6 +152,8 @@ jobs:
           cargo build --release -p motions-cli
           New-Item -ItemType Directory -Force -Path dist/cli-pkg, dist/release | Out-Null
           Copy-Item target/release/motions.exe dist/cli-pkg/motions.exe -Force
+          Copy-Item $env:MOTIONS_BUNDLE_FFMPEG dist/cli-pkg/ffmpeg.exe -Force
+          Copy-Item $env:MOTIONS_BUNDLE_FFPROBE dist/cli-pkg/ffprobe.exe -Force
           Get-ChildItem -Path target/release -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
             Copy-Item $_.FullName (Join-Path dist/cli-pkg $_.Name) -Force
           }
@@ -223,14 +262,15 @@ jobs:
           > **Brand note (`ADR-021`):** `motions-lab` is the internal training app. The plain **`motions`** name is reserved for the future consumer/B2B product app.
 
           ### What's New in __TAG__
-          - **Interactive `motions` Terminal UI (`ADR-023`):** Run bare `motions` in any interactive terminal to open the 7-tab dark burnt-amber workstation with the embedded half-block brand logo, `/` Command Palette, live bottom `CLI:` command previews, 100% one-command CLI parity (including folded `shootout`, `bundle bench`, and `stress-test`), and global `--human` readable tables (JSON stays the default for AI agents and scripts).
-          - **Built-in SHA-256-Verified Notifier & Updater (`ADR-024`):** Desktop App (`Settings › AI Agents & System › Software Updates` + statusbar pill), TUI (`↑ vX.Y.Z (U)` pill + `U` install / `C` check), CLI (`motions update [check|install|prefs]`), and MCP (`58` tools) check GitHub Releases and verify `SHA256SUMS.txt` before replacing or launching installers.
-          - **Clean Desktop vs. CLI Split (`ADR-022`):** The `motions-lab` Desktop App serves the visual UI and Streamable HTTP MCP (`/mcp`) only and never bundles or modifies your terminal `PATH`.
+          - **Zero-Setup Media & Training Packaging (`ADR-025`):** Bundles static `ffmpeg` + `ffprobe` inside Desktop installers and CLI archives (no manual install required), ships prebuilt `abi3-py311` `motions_py` wheels both embedded inside the app and as standalone release assets, and adds one-click Python environment setup (`motions setup python`, Settings › **Set Up Python Env**, TUI `E`, and MCP tool `environment_setup_python` → **59 tools**).
+          - **Automatic GPU Acceleration:** `training/train_and_eval.py` auto-selects CUDA → MPS → CPU (`--device auto`), saving checkpoints cleanly on CPU for ONNX export.
+          - **MCP Health/Repair & Dynamic Port Fallback:** Detects missing stdio binaries (e.g., stale `v0.0.1` paths) or mismatched loopback HTTP URLs with one-click repair, omits hardcoded `--server` on loopback stdio configs so `motions mcp` auto-discovers `server.json`, adds `--port-fallback` to `run_server` and background login services, and auto-syncs already-registered loopback HTTP MCP URLs when the port changes.
+          - **Interactive `motions` Terminal UI (`ADR-023`) & SHA-256 Updater (`ADR-024`):** 7-tab dark burnt-amber workstation with embedded brand logo, `/` Command Palette, 100% CLI parity, and verified release updates.
 
           ### Downloads
-          - **Linux (`x86_64`):** `motions-lab` `.deb` package, `.AppImage`, and single-binary CLI archive (`motions-cli-linux-x86_64.tar.gz`)
-          - **macOS (`arm64` / Apple Silicon):** `motions-lab` `.dmg` disk image and single-binary CLI archive (`motions-cli-macos-arm64.tar.gz`)
-          - **Windows (`x86_64`):** `motions-lab` `.msi` installer, NSIS `-setup.exe`, and single-binary CLI archive (`motions-cli-windows-x86_64.zip`)
+          - **Linux (`x86_64`):** `motions-lab` `.deb`, `.AppImage`, `motions-cli-linux-x86_64.tar.gz`, and `motions_py-*-cp311-abi3-manylinux_*.whl`
+          - **macOS (`arm64` / Apple Silicon):** `motions-lab` `.dmg`, `motions-cli-macos-arm64.tar.gz`, and `motions_py-*-cp311-abi3-macosx_*.whl`
+          - **Windows (`x86_64`):** `motions-lab` `.msi`, NSIS `-setup.exe`, `motions-cli-windows-x86_64.zip`, and `motions_py-*-cp311-abi3-win_amd64.whl`
           - **Checksums:** `SHA256SUMS.txt`
 
           ### Desktop App vs. Standalone CLI

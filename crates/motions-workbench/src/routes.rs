@@ -77,6 +77,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/updates/check", post(check_updates_now))
         .route("/api/updates/apply", post(start_update_apply_job))
         .route("/api/updates/prefs", put(put_update_prefs))
+        .route("/api/environment/python", get(get_python_env_status))
+        .route("/api/environment/setup-python", post(start_setup_python_job))
+        .route("/api/guide", get(get_guide_index))
+        .route("/api/guide/{topic}", get(get_guide_topic))
         .route("/api/pipeline/status", get(get_pipeline_status))
         .route("/api/index", get(get_index))
         .route("/api/videos", get(list_videos))
@@ -198,62 +202,189 @@ fn configured_api_key_envs() -> Vec<&'static str> {
         .collect()
 }
 
-/// Locates `ffmpeg` (explicit `MOTIONS_FFMPEG`, bundled sibling next to server binary, or `PATH`).
+/// Locates `ffmpeg` (explicit `MOTIONS_FFMPEG`, bundled sibling/sidecar, `<data_dir>/bin`, or `PATH`).
 pub fn find_ffmpeg_binary() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("MOTIONS_FFMPEG") {
-        let p = PathBuf::from(raw.trim());
-        if !raw.trim().is_empty() && p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(dir) = current_exe.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    motions_inference::find_ffmpeg_binary()
+}
+
+/// Locates `ffprobe` (explicit `MOTIONS_FFPROBE`, bundled sibling/sidecar, `<data_dir>/bin`, or `PATH`).
+pub fn find_ffprobe_binary() -> Option<PathBuf> {
+    motions_inference::find_ffprobe_binary()
 }
 
 /// Resolves the cross-platform Python interpreter used for local model training.
-///
-/// Order: `MOTIONS_PYTHON` env override → `<repo_root>/training/.venv` →
-/// `<data_dir>/training/.venv`, supporting both Unix (`bin/python`) and
-/// Windows (`Scripts/python.exe`).
 pub fn resolve_training_python(repo_root: &FsPath, data_dir: &FsPath) -> PathBuf {
-    if let Ok(raw) = std::env::var("MOTIONS_PYTHON") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    crate::python_env::resolve_training_python(repo_root, data_dir)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct GuideQuery {
+    #[serde(default)]
+    topic: Option<String>,
+}
+
+async fn get_guide_index(Query(query): Query<GuideQuery>) -> Response {
+    let topic = query.topic.as_deref().unwrap_or("overview");
+    match crate::guide::render_guide_json(topic) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                let summaries: Vec<serde_json::Value> = crate::guide::list_topics()
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "uri": t.uri,
+                            "summary": t.summary,
+                        })
+                    })
+                    .collect();
+                obj.insert("topics".to_string(), serde_json::Value::Array(summaries));
+            }
+            Json(val).into_response()
         }
+        Err(msg) => json_err(StatusCode::NOT_FOUND, msg),
     }
-    let venv_rel = |base: &FsPath| {
-        if cfg!(windows) {
-            base.join("training").join(".venv").join("Scripts").join("python.exe")
-        } else {
-            base.join("training").join(".venv").join("bin").join("python")
+}
+
+async fn get_guide_topic(Path(topic): Path<String>) -> Response {
+    match crate::guide::render_guide_json(&topic) {
+        Ok(val) => Json(val).into_response(),
+        Err(msg) => json_err(StatusCode::NOT_FOUND, msg),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PythonEnvQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn get_python_env_status(
+    State(state): State<AppState>,
+    Query(query): Query<PythonEnvQuery>,
+) -> impl IntoResponse {
+    let repo_root = state.repo_root.clone();
+    let data_dir = state.data_dir.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        if query.refresh {
+            crate::python_env::invalidate_python_env_cache();
+        }
+        crate::python_env::inspect_python_env(&repo_root, &data_dir)
+    })
+    .await
+    .unwrap_or_else(|_| crate::python_env::PythonEnvStatus {
+        ready: false,
+        python_exists: false,
+        python_path: None,
+        venv_dir: String::new(),
+        python_version: None,
+        missing_packages: Vec::new(),
+        gpu_available: false,
+        gpu_name: None,
+        nvidia_gpu_detected: false,
+        system_python: None,
+        bundled_wheel: None,
+        issue: Some("Python environment probe task panicked".to_string()),
+    });
+    Json(status)
+}
+
+async fn start_setup_python_job(
+    State(state): State<AppState>,
+    body: Option<Json<crate::python_env::SetupPythonOptions>>,
+) -> Response {
+    let opts = body.map(|Json(o)| o).unwrap_or_default();
+    let (job_id, scope_guard) = match state
+        .try_create_exclusive_job("setup_python", "env:setup_python".to_string())
+        .await
+    {
+        Ok(pair) => pair,
+        Err(active_job_id) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("Python setup is already running (job_id: {active_job_id})"),
+                    "active_job_id": active_job_id,
+                })),
+            )
+                .into_response();
         }
     };
-    let in_repo = venv_rel(repo_root);
-    if in_repo.is_file() {
-        return in_repo;
-    }
-    let in_data = venv_rel(data_dir);
-    if in_data.is_file() {
-        return in_data;
-    }
-    in_repo
+
+    let state_bg = state.clone();
+    let job_id_bg = job_id.clone();
+    let repo_root = state.repo_root.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::spawn(async move {
+        let cancel = scope_guard.cancel_handle();
+        let _guard = scope_guard;
+        state_bg
+            .push_job_log(
+                &job_id_bg,
+                JobStatus::Running,
+                0.02,
+                "Starting Python training environment setup".to_string(),
+            )
+            .await;
+        let rt = tokio::runtime::Handle::current();
+        let s_prog = state_bg.clone();
+        let j_prog = job_id_bg.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut last_bucket: i32 = -1;
+            crate::python_env::run_setup_python(
+                &repo_root,
+                &data_dir,
+                &opts,
+                |frac, msg| {
+                    let bucket = (frac * 20.0) as i32;
+                    if bucket != last_bucket || frac >= 1.0 {
+                        last_bucket = bucket;
+                        let s = s_prog.clone();
+                        let j = j_prog.clone();
+                        let m = msg.to_string();
+                        rt.block_on(async move {
+                            s.push_job_log(&j, JobStatus::Running, frac, m).await;
+                        });
+                    }
+                },
+                || cancel.is_cancelled(),
+            )
+        })
+        .await;
+
+        match res {
+            Ok(Ok(status)) => {
+                let msg = if let Some(ref gpu) = status.gpu_name {
+                    format!("Python training environment ready (GPU: {gpu})")
+                } else {
+                    "Python training environment ready".to_string()
+                };
+                if let Ok(stats) = serde_json::to_value(&status) {
+                    state_bg.set_job_stats(&job_id_bg, stats).await;
+                }
+                state_bg
+                    .push_job_log(&job_id_bg, JobStatus::Succeeded, 1.0, msg)
+                    .await;
+            }
+            Ok(Err(e)) => {
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+            }
+            Err(e) => {
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+            }
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "ok": true,
+            "job_id": job_id,
+            "kind": "setup_python",
+        })),
+    )
+        .into_response()
 }
 
 async fn health(
@@ -302,8 +433,27 @@ async fn health(
         .unwrap_or("127.0.0.1:8765");
     let mcp_http_url = format!("http://{host}/mcp");
     let ffmpeg_path = find_ffmpeg_binary();
-    let python_path = resolve_training_python(&state.repo_root, &state.data_dir);
-    let python_training_ready = python_path.is_file();
+    let ffprobe_path = find_ffprobe_binary();
+    let py_repo = state.repo_root.clone();
+    let py_data = state.data_dir.clone();
+    let py_status = tokio::task::spawn_blocking(move || {
+        crate::python_env::inspect_python_env(&py_repo, &py_data)
+    })
+    .await
+    .unwrap_or_else(|_| crate::python_env::PythonEnvStatus {
+        ready: false,
+        python_exists: false,
+        python_path: None,
+        venv_dir: String::new(),
+        python_version: None,
+        missing_packages: Vec::new(),
+        gpu_available: false,
+        gpu_name: None,
+        nvidia_gpu_detected: false,
+        system_python: None,
+        bundled_wheel: None,
+        issue: Some("Python environment probe failed".to_string()),
+    });
     let training_scripts_ready = state.repo_root.join("training").join("train_and_eval.py").is_file()
         && state.repo_root.join("training").join("export_bundle.py").is_file();
     let path_env = crate::path_install::PathEnv::current();
@@ -320,6 +470,36 @@ async fn health(
         .ok()
         .map(|p| fs::canonicalize(&p).unwrap_or(p))
         .map(|p| p.display().to_string());
+    let env_json = serde_json::json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "ffmpeg_available": ffmpeg_path.is_some(),
+        "ffmpeg_path": ffmpeg_path.as_ref().map(|p| p.display().to_string()),
+        "ffprobe_available": ffprobe_path.is_some(),
+        "ffprobe_path": ffprobe_path.as_ref().map(|p| p.display().to_string()),
+        "python_training_ready": py_status.ready,
+        "python_path": py_status.python_path,
+        "python_version": py_status.python_version,
+        "python_missing_packages": py_status.missing_packages,
+        "python_issue": py_status.issue,
+        "python_venv_dir": py_status.venv_dir,
+        "gpu_available": py_status.gpu_available,
+        "gpu_name": py_status.gpu_name,
+        "nvidia_gpu_detected": py_status.nvidia_gpu_detected,
+        "system_python": py_status.system_python,
+        "bundled_motions_py_wheel": py_status.bundled_wheel,
+        "training_scripts_ready": training_scripts_ready,
+        "motions_cli_on_path": path_st.on_path,
+        "motions_cli_available": cli_available,
+        "motions_cli_in_current_path": path_st.in_current_path,
+        "motions_cli_path": motions_cli_path,
+        "default_mcp_transport": default_mcp_transport(cli_available),
+        "server_kind": if is_running_from_cli_binary() { "cli" } else { "desktop" },
+        "data_dir": state.data_dir.display().to_string(),
+        "bundle_dir": state.bundle_dir.display().to_string(),
+        "mcp_http_url": mcp_http_url,
+        "ui_source": if state.ui_dir.join("index.html").is_file() { "disk" } else { "embedded" },
+    });
     Json(serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -342,25 +522,7 @@ async fn health(
             "active_mcp_sessions": active_mcp_sessions,
         },
         "configured_api_key_envs": configured_api_key_envs(),
-        "environment": {
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "ffmpeg_available": ffmpeg_path.is_some(),
-            "ffmpeg_path": ffmpeg_path.as_ref().map(|p| p.display().to_string()),
-            "python_training_ready": python_training_ready,
-            "python_path": python_training_ready.then(|| python_path.display().to_string()),
-            "training_scripts_ready": training_scripts_ready,
-            "motions_cli_on_path": path_st.on_path,
-            "motions_cli_available": cli_available,
-            "motions_cli_in_current_path": path_st.in_current_path,
-            "motions_cli_path": motions_cli_path,
-            "default_mcp_transport": default_mcp_transport(cli_available),
-            "server_kind": if is_running_from_cli_binary() { "cli" } else { "desktop" },
-            "data_dir": state.data_dir.display().to_string(),
-            "bundle_dir": state.bundle_dir.display().to_string(),
-            "mcp_http_url": mcp_http_url,
-            "ui_source": if state.ui_dir.join("index.html").is_file() { "disk" } else { "embedded" },
-        },
+        "environment": env_json,
     }))
 }
 
@@ -452,14 +614,22 @@ async fn get_mcp_config(headers: axum::http::HeaderMap) -> impl IntoResponse {
     let cli_available = installed_motions_cli_path().is_some();
     let default_transport = default_mcp_transport(cli_available);
     let motions_bin = resolve_motions_cli_path();
-    let args = vec![
-        "mcp".to_string(),
-        "--server".to_string(),
-        server_url.clone(),
-        "--actor".to_string(),
-        "agent:desktop".to_string(),
-    ];
-    let command_line = format!("\"{motions_bin}\" mcp --server {server_url} --actor agent:desktop");
+    let args = if crate::autostart::parse_loopback_host_port(&server_url).is_some() {
+        vec![
+            "mcp".to_string(),
+            "--actor".to_string(),
+            "agent:desktop".to_string(),
+        ]
+    } else {
+        vec![
+            "mcp".to_string(),
+            "--server".to_string(),
+            server_url.clone(),
+            "--actor".to_string(),
+            "agent:desktop".to_string(),
+        ]
+    };
+    let command_line = format!("\"{motions_bin}\" {}", args.join(" "));
     let cli_install_command = format!("\"{motions_bin}\" mcp install --server {server_url}");
     let config_json = serde_json::json!({
         "mcpServers": {
@@ -702,9 +872,10 @@ async fn get_mcp_clients(headers: axum::http::HeaderMap) -> impl IntoResponse {
         .unwrap_or("127.0.0.1:8765");
     let server_url = format!("http://{host}");
     let env = crate::mcp_install::PlatformEnv::current();
-    let clients = crate::mcp_install::list_client_statuses(&env);
+    let clients = crate::mcp_install::list_client_statuses_for_server(&env, Some(&server_url));
     let detected_count = clients.iter().filter(|c| c.detected).count();
     let installed_count = clients.iter().filter(|c| c.installed).count();
+    let unhealthy_count = clients.iter().filter(|c| c.installed && !c.healthy).count();
     let cli_available = installed_motions_cli_path().is_some();
     let default_transport = default_mcp_transport(cli_available);
     Json(serde_json::json!({
@@ -716,6 +887,7 @@ async fn get_mcp_clients(headers: axum::http::HeaderMap) -> impl IntoResponse {
         "mcp_http_url": format!("{server_url}/mcp"),
         "detected_count": detected_count,
         "installed_count": installed_count,
+        "unhealthy_count": unhealthy_count,
         "clients": clients,
     }))
 }
@@ -767,7 +939,7 @@ async fn install_mcp_clients(
         .map(|&c| crate::mcp_install::install_for_client(&env, c, &target, req.dry_run))
         .collect();
     let any_err = results.iter().any(|r| r.error.is_some());
-    let updated_clients = crate::mcp_install::list_client_statuses(&env);
+    let updated_clients = crate::mcp_install::list_client_statuses_for_server(&env, Some(&server_url));
     Json(serde_json::json!({
         "ok": !any_err,
         "dry_run": req.dry_run,
@@ -779,7 +951,17 @@ async fn install_mcp_clients(
     .into_response()
 }
 
-async fn uninstall_mcp_clients(Json(req): Json<McpUninstallReq>) -> Response {
+async fn uninstall_mcp_clients(
+    headers: axum::http::HeaderMap,
+    Json(req): Json<McpUninstallReq>,
+) -> Response {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("127.0.0.1:8765");
+    let server_url = format!("http://{host}");
     let env = crate::mcp_install::PlatformEnv::current();
     let selected = match crate::mcp_install::select_target_clients(
         &env,
@@ -795,7 +977,8 @@ async fn uninstall_mcp_clients(Json(req): Json<McpUninstallReq>) -> Response {
         .map(|&c| crate::mcp_install::uninstall_for_client(&env, c, req.dry_run))
         .collect();
     let any_err = results.iter().any(|r| r.error.is_some());
-    let updated_clients = crate::mcp_install::list_client_statuses(&env);
+    let updated_clients =
+        crate::mcp_install::list_client_statuses_for_server(&env, Some(&server_url));
     Json(serde_json::json!({
         "ok": !any_err,
         "dry_run": req.dry_run,
@@ -1193,6 +1376,18 @@ pub struct PipelineLabelCounts {
     pub accepted_test: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExerciseSplitCounts {
+    pub people: usize,
+    pub videos: usize,
+    pub with_dots: usize,
+    pub reps: usize,
+    pub proposed: usize,
+    pub accepted: usize,
+    pub disputed: usize,
+    pub gold: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineStatus {
     pub steps: Vec<PipelineStep>,
@@ -1201,6 +1396,8 @@ pub struct PipelineStatus {
     pub split_health: SplitHealth,
     pub calibration_available: bool,
     pub label_counts: PipelineLabelCounts,
+    #[serde(default)]
+    pub by_exercise: BTreeMap<String, BTreeMap<String, ExerciseSplitCounts>>,
 }
 
 /// Computes deterministic Training-pipeline readiness and the exact next CLI/MCP action.
@@ -1219,6 +1416,69 @@ pub fn compute_pipeline_status(
         videos_with_reps_cards,
         false,
     )
+}
+
+fn split_key(split: Split) -> &'static str {
+    match split {
+        Split::Train => "train",
+        Split::Val => "val",
+        Split::Test => "test",
+    }
+}
+
+fn build_by_exercise_matrix(
+    idx: &ProjectIndex,
+    reps_by_video: &HashMap<String, usize>,
+) -> BTreeMap<String, BTreeMap<String, ExerciseSplitCounts>> {
+    let mut people_sets: BTreeMap<(String, &'static str), std::collections::BTreeSet<String>> =
+        BTreeMap::new();
+    let mut matrix: BTreeMap<String, BTreeMap<String, ExerciseSplitCounts>> = BTreeMap::new();
+    let mut video_lookup: HashMap<&str, (&str, &'static str)> = HashMap::new();
+
+    for v in &idx.videos {
+        let sk = split_key(v.split);
+        video_lookup.insert(v.video_id.as_str(), (v.exercise_id.as_str(), sk));
+        let cell = matrix
+            .entry(v.exercise_id.clone())
+            .or_default()
+            .entry(sk.to_string())
+            .or_default();
+        cell.videos += 1;
+        if v.dot_table_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+            cell.with_dots += 1;
+        }
+        cell.reps += reps_by_video.get(&v.video_id).copied().unwrap_or(0);
+        people_sets
+            .entry((v.exercise_id.clone(), sk))
+            .or_default()
+            .insert(v.person_id.clone());
+    }
+
+    for ((ex, sk), set) in people_sets {
+        if let Some(cell) = matrix.get_mut(&ex).and_then(|m| m.get_mut(sk)) {
+            cell.people = set.len();
+        }
+    }
+
+    for l in &idx.labels {
+        let (ex, sk) = video_lookup
+            .get(l.video_id.as_str())
+            .copied()
+            .unwrap_or((l.exercise_id.as_str(), "train"));
+        let cell = matrix
+            .entry(ex.to_string())
+            .or_default()
+            .entry(sk.to_string())
+            .or_default();
+        match l.status {
+            LabelStatus::Proposed => cell.proposed += 1,
+            LabelStatus::Accepted => cell.accepted += 1,
+            LabelStatus::Disputed => cell.disputed += 1,
+            LabelStatus::Gold => cell.gold += 1,
+        }
+    }
+
+    matrix
 }
 
 /// Full pipeline status computation including 0-rep processed tracking, total cards, and calibration.
@@ -1573,6 +1833,7 @@ pub fn compute_pipeline_status_detailed(
             accepted_train,
             accepted_test,
         },
+        by_exercise: build_by_exercise_matrix(idx, &HashMap::new()),
     }
 }
 
@@ -1594,7 +1855,7 @@ async fn get_pipeline_status(State(state): State<AppState>) -> Response {
         .expect("bundle_info mutex")
         .is_some();
     let data_dir = state.data_dir.clone();
-    let (videos_with_cards, videos_processed, total_cards, calibration_available) =
+    let (videos_with_cards, videos_processed, total_cards, reps_by_video, calibration_available) =
         tokio::task::spawn_blocking(move || {
             let mut with_cards = 0usize;
             let mut processed = 0usize;
@@ -1607,15 +1868,20 @@ async fn get_pipeline_status(State(state): State<AppState>) -> Response {
                     processed += 1;
                 }
             }
-            let total_cards = evidence::list_task_cards(&data_dir, None)
-                .map(|c| c.len())
-                .unwrap_or(0);
+            let cards = evidence::list_task_cards(&data_dir, None).unwrap_or_default();
+            let total_cards = cards.len();
+            let mut by_video: HashMap<String, usize> = HashMap::new();
+            for c in &cards {
+                if let Some(vid) = c.get("video_id").and_then(|v| v.as_str()) {
+                    *by_video.entry(vid.to_string()).or_insert(0) += 1;
+                }
+            }
             let cal_avail = data_dir.join("calibration_report.json").is_file();
-            (with_cards, processed, total_cards, cal_avail)
+            (with_cards, processed, total_cards, by_video, cal_avail)
         })
         .await
-        .unwrap_or((0, 0, 0, false));
-    Json(compute_pipeline_status_detailed(
+        .unwrap_or((0, 0, 0, HashMap::new(), false));
+    let mut status = compute_pipeline_status_detailed(
         &idx,
         benchmark_exists,
         bundle_loaded,
@@ -1623,8 +1889,9 @@ async fn get_pipeline_status(State(state): State<AppState>) -> Response {
         videos_processed,
         total_cards,
         calibration_available,
-    ))
-    .into_response()
+    );
+    status.by_exercise = build_by_exercise_matrix(&idx, &reps_by_video);
+    Json(status).into_response()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1741,6 +2008,8 @@ struct ImportVideoRequest {
     licence: Option<String>,
     #[serde(default)]
     commercial_ok: Option<bool>,
+    #[serde(default)]
+    skip_existing: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1842,6 +2111,29 @@ async fn import_video(
         commercial_ok: req.commercial_ok,
         camera_view,
     };
+    if req.skip_existing {
+        let target_norm = normalize_local_path(FsPath::new(req.path.trim()));
+        let existing = {
+            let idx = state.index.read().await;
+            idx.videos
+                .iter()
+                .find(|v| {
+                    v.local_path == req.path.trim()
+                        || normalize_local_path(FsPath::new(&v.local_path)) == target_norm
+                })
+                .cloned()
+        };
+        if let Some(entry) = existing {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "skipped": true,
+                    "video": entry,
+                })),
+            )
+                .into_response();
+        }
+    }
     match import_video_shared(
         &state,
         &req.path,
@@ -1871,6 +2163,8 @@ struct DatasetImportRequest {
     root_dir: Option<String>,
     #[serde(default)]
     videos: Option<Vec<DatasetManifestVideo>>,
+    #[serde(default)]
+    skip_missing: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1936,6 +2230,7 @@ async fn import_dataset(
             return dataset_bad_request(vec![format!("invalid request body: {err}")]);
         }
     };
+    let skip_missing = req.skip_missing;
     let (manifest, manifest_dir) = if let Some(mp_raw) = req
         .manifest_path
         .as_deref()
@@ -2017,29 +2312,36 @@ async fn import_dataset(
     };
 
     // Pre-validate every video entry before importing anything.
-    let mut resolved_paths: Vec<PathBuf> = Vec::with_capacity(manifest.videos.len());
+    let mut resolved_paths: Vec<Option<PathBuf>> = Vec::with_capacity(manifest.videos.len());
+    let mut skipped_missing: Vec<String> = Vec::new();
     let mut seen_paths: BTreeMap<String, usize> = BTreeMap::new();
     for (i, v) in manifest.videos.iter().enumerate() {
         let trimmed_path = v.path.trim();
-        let mut resolved = PathBuf::new();
+        let mut resolved_opt: Option<PathBuf> = None;
         if trimmed_path.is_empty() {
             problems.push(format!("videos[{i}].path must not be empty"));
         } else {
-            resolved = resolve_against(&root_dir, trimmed_path);
+            let resolved = resolve_against(&root_dir, trimmed_path);
             if !resolved.is_file() {
-                problems.push(format!(
-                    "videos[{i}].path file does not exist: {}",
-                    resolved.display()
-                ));
-            }
-            let key = normalize_local_path(&resolved);
-            if let Some(first_idx) = seen_paths.get(&key) {
-                problems.push(format!(
-                    "videos[{i}].path is a duplicate path of videos[{first_idx}].path: {}",
-                    resolved.display()
-                ));
+                if skip_missing {
+                    skipped_missing.push(resolved.display().to_string());
+                } else {
+                    problems.push(format!(
+                        "videos[{i}].path file does not exist: {}",
+                        resolved.display()
+                    ));
+                }
             } else {
-                seen_paths.insert(key, i);
+                let key = normalize_local_path(&resolved);
+                if let Some(first_idx) = seen_paths.get(&key) {
+                    problems.push(format!(
+                        "videos[{i}].path is a duplicate path of videos[{first_idx}].path: {}",
+                        resolved.display()
+                    ));
+                } else {
+                    seen_paths.insert(key, i);
+                }
+                resolved_opt = Some(resolved);
             }
         }
         if v.person_id.trim().is_empty() {
@@ -2055,7 +2357,7 @@ async fn import_dataset(
                 "videos[{i}].camera_view must be 'side', 'front', or 'other' (got '{cv}')"
             ));
         }
-        resolved_paths.push(resolved);
+        resolved_paths.push(resolved_opt);
     }
 
     if !problems.is_empty() {
@@ -2081,12 +2383,15 @@ async fn import_dataset(
     let mut skipped: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
-    for (i, (v, resolved)) in manifest
+    for (i, (v, resolved_opt)) in manifest
         .videos
         .iter()
         .zip(resolved_paths.iter())
         .enumerate()
     {
+        let Some(resolved) = resolved_opt else {
+            continue;
+        };
         let local_path_str = resolved.display().to_string();
         let canonical_key = normalize_local_path(resolved);
         if let Some(existing_id) = existing_by_path
@@ -2129,13 +2434,14 @@ async fn import_dataset(
         }
     }
 
-    if imported.is_empty() && skipped.is_empty() && !errors.is_empty() {
+    if imported.is_empty() && skipped.is_empty() && skipped_missing.is_empty() && !errors.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!("dataset import failed for all {} video(s)", errors.len()),
                 "imported": imported,
                 "skipped": skipped,
+                "skipped_missing": skipped_missing,
                 "errors": errors,
             })),
         )
@@ -2145,6 +2451,7 @@ async fn import_dataset(
     Json(serde_json::json!({
         "imported": imported,
         "skipped": skipped,
+        "skipped_missing": skipped_missing,
         "errors": errors,
     }))
     .into_response()
@@ -3239,7 +3546,9 @@ async fn lock_splits(State(state): State<AppState>) -> Response {
 #[derive(Debug, Deserialize)]
 struct CreateLabelRequest {
     video_id: String,
+    #[serde(default)]
     person_id: String,
+    #[serde(default)]
     exercise_id: String,
     start_ms: u64,
     end_ms: u64,
@@ -3252,22 +3561,47 @@ struct CreateLabelRequest {
 
 async fn create_label(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<CreateLabelRequest>,
 ) -> Response {
     if req.video_id.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "video_id is required");
     }
-    if req.person_id.trim().is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "person_id is required");
-    }
     if req.end_ms <= req.start_ms {
         return json_err(StatusCode::BAD_REQUEST, "end_ms must be > start_ms");
     }
+    let actor = headers
+        .get("x-motions-actor")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_agent = actor.as_deref().is_some_and(|a| a.starts_with("agent:"));
+    let mut idx = state.index.write().await;
+    let video_meta = idx
+        .videos
+        .iter()
+        .find(|v| v.video_id == req.video_id)
+        .map(|v| (v.person_id.clone(), v.exercise_id.clone()));
+    let person_id = if !req.person_id.trim().is_empty() {
+        req.person_id.trim().to_string()
+    } else if let Some((p, _)) = &video_meta {
+        p.clone()
+    } else {
+        return json_err(StatusCode::BAD_REQUEST, "person_id is required (video_id not found to auto-fill)");
+    };
+    let exercise_id = if !req.exercise_id.trim().is_empty() {
+        req.exercise_id.trim().to_string()
+    } else if let Some((_, ex)) = &video_meta {
+        ex.clone()
+    } else {
+        return json_err(StatusCode::BAD_REQUEST, "exercise_id is required (video_id not found to auto-fill)");
+    };
     let label = RepLabel {
         label_id: format!("lbl_{}", now_ms()),
         video_id: req.video_id,
-        person_id: req.person_id,
-        exercise_id: req.exercise_id,
+        person_id,
+        exercise_id,
         start_ms: req.start_ms,
         end_ms: req.end_ms,
         quality: req.quality,
@@ -3276,15 +3610,14 @@ async fn create_label(
         created_at_ms: now_ms(),
         rep_id: None,
         status: LabelStatus::Accepted,
-        source: LabelSource::Human,
+        source: if is_agent { LabelSource::Agent } else { LabelSource::Human },
         rubric_version: None,
         card_sha256: None,
         fault_verdicts: Vec::new(),
         submissions: Vec::new(),
         gold_reference: None,
-        resolved_by: None,
+        resolved_by: is_agent.then_some(actor).flatten(),
     };
-    let mut idx = state.index.write().await;
     idx.labels.push(label.clone());
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -4603,7 +4936,9 @@ fn transcode_png_to_jpeg(path: &FsPath, quality: u8) -> anyhow::Result<Vec<u8>> 
     let q = quality.clamp(1, 100);
     let qscale = ((100 - u32::from(q)) * 29 / 99 + 2).clamp(2, 31);
     let ffmpeg_bin = find_ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg"));
-    let out = std::process::Command::new(ffmpeg_bin)
+    let mut cmd = std::process::Command::new(ffmpeg_bin);
+    motions_inference::configure_hidden_command(&mut cmd);
+    let out = cmd
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -4778,6 +5113,7 @@ async fn start_train_job(
         label_count,
         train_usable_labels,
         test_usable_labels,
+        missing_test_exercises,
         active_model,
     ) = {
         let idx = state.index.read().await;
@@ -4798,16 +5134,30 @@ async fn start_train_job(
         let mut usable = 0usize;
         let mut train_usable = 0usize;
         let mut test_usable = 0usize;
+        let mut per_ex_counts: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
         for l in &idx.labels {
             if matches!(l.status, LabelStatus::Accepted | LabelStatus::Gold) {
                 usable += 1;
+                let entry = per_ex_counts.entry(l.exercise_id.clone()).or_insert((0, 0));
                 match dot_video_splits.get(l.video_id.as_str()).copied() {
-                    Some(Split::Train) => train_usable += 1,
-                    Some(Split::Test) => test_usable += 1,
+                    Some(Split::Train) => {
+                        train_usable += 1;
+                        entry.0 += 1;
+                    }
+                    Some(Split::Test) => {
+                        test_usable += 1;
+                        entry.1 += 1;
+                    }
                     _ => {}
                 }
             }
         }
+        let missing_test_exercises: Vec<String> = per_ex_counts
+            .into_iter()
+            .filter(|(_, (tr, te))| *tr > 0 && *te == 0)
+            .map(|(ex, _)| ex)
+            .collect();
         (
             idx.split_health(),
             idx.settings.default_train_epochs,
@@ -4816,6 +5166,7 @@ async fn start_train_job(
             usable,
             train_usable,
             test_usable,
+            missing_test_exercises,
             reg,
         )
     };
@@ -4933,13 +5284,17 @@ async fn start_train_job(
         let run_artifacts_dir = run_dir.join("artifacts");
         let run_bundle_dir = run_dir.join("bundle");
 
-        if !python.exists() {
+        let py_status = crate::python_env::inspect_python_env(&state_bg.repo_root, &state_bg.data_dir);
+        if !py_status.ready {
             state_bg
                 .fail_job(
                     &job_id_bg,
                     format!(
-                        "Python training environment not found at {} (create training/.venv or set MOTIONS_PYTHON)",
-                        python.display()
+                        "{} (run `motions setup python`, call `environment_setup_python`, or click Set Up Python Env in Settings)",
+                        py_status.issue.unwrap_or_else(|| format!(
+                            "Python training environment not ready at {}",
+                            python.display()
+                        ))
                     ),
                 )
                 .await;
@@ -4957,6 +5312,19 @@ async fn start_train_job(
             return;
         }
 
+        if !missing_test_exercises.is_empty() {
+            state_bg
+                .push_job_log(
+                    &job_id_bg,
+                    JobStatus::Running,
+                    0.09,
+                    format!(
+                        "Warning: exercise(s) with train labels but 0 accepted/gold test labels: {}. Per-exercise test metrics will be unavailable for them.",
+                        missing_test_exercises.join(", ")
+                    ),
+                )
+                .await;
+        }
         state_bg
             .push_job_log(
                 &job_id_bg,
@@ -6433,6 +6801,16 @@ pub fn classify_activity(
         }
         ("PUT", ["api", "updates", "prefs"]) => {
             (None, None, "Updated software update preferences".to_string())
+        }
+        ("GET", ["api", "environment", "python"]) => {
+            (None, None, "Checked Python training environment".to_string())
+        }
+        ("POST", ["api", "environment", "setup-python"]) => {
+            (None, None, "Started Python training environment setup".to_string())
+        }
+        ("GET", ["api", "guide"]) => (None, None, "Read motions-lab guide".to_string()),
+        ("GET", ["api", "guide", topic]) => {
+            (None, None, format!("Read motions-lab guide ({topic})"))
         }
         _ => (None, None, format!("{method} {path}")),
     };

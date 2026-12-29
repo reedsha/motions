@@ -78,6 +78,24 @@ fn collect_training_files(training_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+fn collect_wheel_files(wheel_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(wheel_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("whl")
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            out.push((name.to_string(), path));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn write_table(out: &mut String, name: &str, items: &[(String, PathBuf)]) {
     let _ = writeln!(out, "pub const {name}: &[(&str, &[u8])] = &[");
     for (rel, abs) in items {
@@ -108,8 +126,18 @@ fn main() {
     let rubric_files = collect_rubrics(&rubrics_dir);
     let training_files = collect_training_files(&training_dir);
 
+    println!("cargo:rerun-if-env-changed=MOTIONS_PY_WHEEL_DIR");
+    let wheel_dir = env::var_os("MOTIONS_PY_WHEEL_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| training_dir.join("wheels"));
+    let wheel_files = collect_wheel_files(&wheel_dir);
+
     for d in [ui_dir.as_path(), rubrics_dir.as_path(), training_dir.as_path()] {
         println!("cargo:rerun-if-changed={}", d.display());
+    }
+    if wheel_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", wheel_dir.display());
     }
     for d in &ui_dirs {
         println!("cargo:rerun-if-changed={}", d.display());
@@ -118,6 +146,7 @@ fn main() {
         .iter()
         .chain(rubric_files.iter())
         .chain(training_files.iter())
+        .chain(wheel_files.iter())
     {
         println!("cargo:rerun-if-changed={}", p.display());
     }
@@ -127,6 +156,7 @@ fn main() {
     write_table(&mut generated, "EMBEDDED_UI_FILES", &ui_files);
     write_table(&mut generated, "EMBEDDED_RUBRIC_FILES", &rubric_files);
     write_table(&mut generated, "EMBEDDED_TRAINING_FILES", &training_files);
+    write_table(&mut generated, "EMBEDDED_WHEEL_FILES", &wheel_files);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("embedded_assets.rs"), generated)

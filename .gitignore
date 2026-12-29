@@ -13,6 +13,7 @@ __pycache__/
 venv/
 training/.venv/
 training/artifacts/
+training/wheels/
 *.egg-info/
 .eggs/
 dist/

@@ -34,8 +34,8 @@ fn build_server_instructions(client: &MotionsClient) -> String {
          Connected workbench: {} | Actor: {}\n\
          \n\
          ONBOARDING & WORKING WITH THE USER (follow this whenever a user asks to use motions):\n\
-         1) First call `server_health` AND `pipeline_status` before making assumptions. Check `environment` (`ffmpeg_available`, `python_training_ready`, `training_scripts_ready`, `motions_cli_on_path`), `active_pose_model_id`, `counts`, `bundle_loaded`, `configured_api_key_envs`, and `next_action`.\n\
-         2) Explain in plain, everyday English what `motions` does (trains a local movement-judging model in 8 steps: Seeing Model -> Videos -> Body Dots -> Person Splits -> Rep Cards -> Labels -> Train -> Verified Bundle), what is already ready on this machine, and if anything is missing (e.g., `ffmpeg` or Python training venv).\n\
+         1) First call `server_health` AND `pipeline_status` before making assumptions. Check `environment` (`ffmpeg_available`, `python_training_ready`, `training_scripts_ready`, `motions_cli_on_path`), `active_pose_model_id`, `counts`, `bundle_loaded`, `configured_api_key_envs`, and `next_action`. Need the full manual, dataset manifest JSON schema, labeling loop, or troubleshooting? Call `motions_guide` (topics: `overview`, `quickstart`, `labeling`, `troubleshooting`, `all`) or read MCP resources `motions://guide/*`.\n\
+         2) Explain in plain, everyday English what `motions` does (trains a local movement-judging model in 8 steps: Seeing Model -> Videos -> Body Dots -> Person Splits -> Rep Cards -> Labels -> Train -> Verified Bundle), what is already ready on this machine, and if anything is missing (e.g., `ffmpeg` or Python training venv — call `environment_setup_python` if `python_training_ready` is false).\n\
          3) Ask the user concise, helpful questions before downloading models, importing data, or launching long jobs:\n\
             - What do you want to do right now (start a new training run, import videos, review/label reps, inspect/roll back training runs, or check an exported bundle)?\n\
             - Which exercises are you working on (starter rubrics exist for `squat`, `glute_bridge`, `bird_dog`)?\n\
@@ -257,7 +257,7 @@ fn tool_destructive(name: &str, description: &str, input_schema: Value, idempote
     tool_with_hints(name, description, input_schema, false, true, idempotent, false)
 }
 
-/// Returns the 58 MCP tool definitions exposed by `tools/list`.
+/// Returns the 61 MCP tool definitions exposed by `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_ro(
@@ -297,7 +297,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "camera_view": { "type": "string", "enum": ["side", "front", "other"], "description": "Optional camera view tag" },
                     "dataset": prop_str("Optional source dataset name"),
                     "licence": prop_str("Optional dataset licence string (e.g. CC-BY-4.0)"),
-                    "commercial_ok": prop_bool("Optional commercial-use licence flag", false)
+                    "commercial_ok": prop_bool("Optional commercial-use licence flag", false),
+                    "skip_existing": prop_bool("If true, skip and return existing entry when this file path is already imported (default false)", false)
                 }),
                 &["path", "person_id", "exercise_id"],
             ),
@@ -349,6 +350,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "licence": prop_str("Inline licence string (when omitting manifest_path)"),
                     "commercial_ok": prop_bool("Inline commercial-use licence flag (required when omitting manifest_path)", false),
                     "root_dir": prop_str("Optional base directory for relative inline video paths"),
+                    "skip_missing": prop_bool("If true, skip entries whose video file is missing on disk instead of failing the batch (default false)", false),
                     "videos": {
                         "type": "array",
                         "description": "Inline list of video records (alternative to manifest_path)",
@@ -442,7 +444,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "rep_id": prop_str("Rep/task-card ID to inspect (e.g. vid_123_r0)"),
                     "include_images": prop_bool("Download and attach card images as MCP image blocks", true),
                     "include_reference": prop_bool("Include reference image when present on the card (default true; pass false after seeing reference once)", true),
-                    "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Encoding for grid/reference images (default png; jpeg shrinks payload 5-10x)" },
+                    "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Encoding for grid/reference images (default jpeg — 5-10x smaller than png; chart.png stays PNG)" },
                     "include_metrics": prop_bool("Also include full metrics.json in the text payload", false)
                 }),
                 &["rep_id"],
@@ -482,6 +484,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "model": prop_str("Required non-empty model name of this reviewer (used for lease & independent-vote tracking)"),
                     "actor": prop_str("Optional actor override (defaults to MCP client actor)"),
                     "exercise_id": prop_str("Optional filter by exercise_id"),
+                    "split": { "type": "string", "enum": ["train", "val", "test"], "description": "Optional split filter (e.g. 'test' to label held-out test reps first)" },
                     "include_images": prop_bool("Download and attach card images as MCP image blocks", true),
                     "include_reference": prop_bool("Include reference image when present on the card (default true; pass false after seeing reference once)", true),
                     "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Encoding for grid/reference images (default png; jpeg shrinks payload 5-10x)" }
@@ -505,7 +508,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_rw(
             "label_submit",
-            "Submit a label answer for a leased rep to POST /api/label-tasks/{rep_id}/submit. Pass answer fields at top level (`model`, `overall`, `faults`, `rubric_version`, `card_sha256` from task/rubric) or nested in `submission`.",
+            "Submit a label answer for a leased rep to POST /api/label-tasks/{rep_id}/submit. Pass answer fields at top level (`model`, `overall`, `faults`, optional `rubric_version` and `card_sha256` — auto-filled when omitted) or nested in `submission`.",
             schema(
                 json!({
                     "rep_id": prop_str("Rep/task-card ID from label_next_task lease"),
@@ -559,6 +562,24 @@ pub fn tool_definitions() -> Vec<Value> {
                 }),
                 &[],
             ),
+        ),
+        tool_rw(
+            "label_create",
+            "Directly create an accepted rep label for a video timestamp range (POST /api/labels) — useful escape hatch when reps_propose finds 0 reps on a tricky clip. Auto-fills person_id and exercise_id from video_id when omitted.",
+            schema(
+                json!({
+                    "video_id": prop_str("Imported video ID"),
+                    "start_ms": prop_int("Rep start timestamp in ms"),
+                    "end_ms": prop_int("Rep end timestamp in ms (> start_ms)"),
+                    "quality": { "type": "string", "enum": ["good", "needs_work"], "description": "Overall rep quality" },
+                    "person_id": prop_str("Optional person_id (auto-filled from video_id when omitted)"),
+                    "exercise_id": prop_str("Optional exercise_id (auto-filled from video_id when omitted)"),
+                    "fault_joints": { "type": "array", "items": { "type": "string" }, "description": "Optional list of fault/joint names" },
+                    "notes": prop_str("Optional label notes")
+                }),
+                &["video_id", "start_ms", "end_ms", "quality"],
+            ),
+            false,
         ),
         tool_destructive(
             "labels_delete",
@@ -992,6 +1013,36 @@ pub fn tool_definitions() -> Vec<Value> {
             ),
             false,
         ),
+        tool_open(
+            "motions_guide",
+            "Read the built-in motions-lab operating manual (overview & rules, 8-step quickstart + dataset manifest schema, rep labeling workflow, or troubleshooting). Call this first if you are unfamiliar with motions-lab.",
+            schema(
+                json!({
+                    "topic": {
+                        "type": "string",
+                        "enum": ["overview", "quickstart", "labeling", "troubleshooting", "all"],
+                        "description": "Guide topic to read (default overview)"
+                    }
+                }),
+                &[],
+            ),
+            true,
+        ),
+        tool_open(
+            "environment_setup_python",
+            "Create or repair the local Python training venv (`training/.venv`), install PyTorch (auto CUDA/MPS/CPU), core deps (`numpy`, `onnx`, `onnxscript`, `onnxruntime`), and the bundled `motions_py` wheel, then verify imports (POST /api/environment/setup-python).",
+            schema(
+                json!({
+                    "python_bin": prop_str("Optional path to a Python 3.11+ interpreter"),
+                    "cuda": { "type": "string", "enum": ["auto", "cpu", "cuda"], "description": "PyTorch accelerator selection (default auto)" },
+                    "recreate": prop_bool("Delete and recreate training/.venv from scratch (default false)", false),
+                    "wait": prop_bool("Wait for setup job to complete (default false)", false),
+                    "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
+                }),
+                &[],
+            ),
+            false,
+        ),
     ]
 }
 
@@ -1228,6 +1279,9 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
     if let Some(e) = exercise_id {
         query.push(("exercise_id", e));
     }
+    if let Some(sp) = non_empty_str(args, "split") {
+        query.push(("split", sp));
+    }
     let resp = match client.get_with_query("/api/label-tasks/next", &query) {
         Ok(r) => r,
         Err(e) => return err_json(&e),
@@ -1262,7 +1316,7 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
         .get("include_reference")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let use_jpeg = non_empty_str(args, "image_format") == Some("jpeg");
+    let use_jpeg = non_empty_str(args, "image_format").unwrap_or("jpeg") != "png";
     let photo_mime = if use_jpeg { "image/jpeg" } else { "image/png" };
     let photo_query: &[(&str, &str)] = if use_jpeg { &[("format", "jpeg")] } else { &[] };
 
@@ -1346,8 +1400,23 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
         return fail_msg("label task response did not include a rep_id for downloading card files");
     }
 
-    let grid_bytes = match client.get_bytes_with_query(&file_url("grid", "grid.png"), photo_query) {
-        Ok(b) => b,
+    let (grid_bytes, actual_grid_mime) = match client.get_bytes_with_query(&file_url("grid", "grid.png"), photo_query) {
+        Ok(b) => (b, photo_mime),
+        Err(_) if use_jpeg => match client.get_bytes(&file_url("grid", "grid.png")) {
+            Ok(b) => (b, "image/png"),
+            Err(e) => {
+                release_lease_best_effort(client, &rep_id, &lease_actor, &lease_model);
+                return result_from_parts(
+                    vec![text_block(compact_json(&json!({
+                        "error": format!("failed to fetch grid.png for {rep_id} (lease released)"),
+                        "rep_id": rep_id,
+                        "lease_released": true,
+                        "details": e.to_json(),
+                    })))],
+                    true,
+                );
+            }
+        },
         Err(e) => {
             release_lease_best_effort(client, &rep_id, &lease_actor, &lease_model);
             return result_from_parts(
@@ -1387,9 +1456,22 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
             .pointer("/files/reference")
             .and_then(Value::as_str)
             .is_some();
+    let mut actual_ref_mime = photo_mime;
     let ref_bytes_opt = if include_reference && has_reference {
-        match client.get_bytes_with_query(&file_url("reference", "reference.png"), photo_query) {
-            Ok(b) => {
+        match client
+            .get_bytes_with_query(&file_url("reference", "reference.png"), photo_query)
+            .map(|b| (b, photo_mime))
+            .or_else(|e| {
+                if use_jpeg {
+                    client
+                        .get_bytes(&file_url("reference", "reference.png"))
+                        .map(|b| (b, "image/png"))
+                } else {
+                    Err(e)
+                }
+            }) {
+            Ok((b, m)) => {
+                actual_ref_mime = m;
                 images_attached.push("reference.png");
                 Some(b)
             }
@@ -1416,7 +1498,7 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
         "votes_needed": resp.get("votes_needed").cloned().unwrap_or(Value::Null),
         "files_urls": resp.get("files_urls").cloned().unwrap_or(Value::Null),
         "images_attached": images_attached,
-        "image_format": if use_jpeg { "jpeg" } else { "png" },
+        "image_format": if actual_grid_mime == "image/jpeg" { "jpeg" } else { "png" },
         "instructions": instructions,
     });
     if !warnings.is_empty() {
@@ -1425,11 +1507,11 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
 
     let mut content = vec![
         text_block(compact_json(&text_payload)),
-        image_block(&grid_bytes, photo_mime),
+        image_block(&grid_bytes, actual_grid_mime),
         image_block(&chart_bytes, "image/png"),
     ];
     if let Some(ref_bytes) = ref_bytes_opt {
-        content.push(image_block(&ref_bytes, photo_mime));
+        content.push(image_block(&ref_bytes, actual_ref_mime));
     }
 
     result_from_parts(content, false)
@@ -1447,7 +1529,7 @@ fn reps_inspect_tool(client: &MotionsClient, args: &Value) -> Value {
         .get("include_reference")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let use_jpeg = non_empty_str(args, "image_format") == Some("jpeg");
+    let use_jpeg = non_empty_str(args, "image_format").unwrap_or("jpeg") != "png";
     let photo_mime = if use_jpeg { "image/jpeg" } else { "image/png" };
     let photo_query: &[(&str, &str)] = if use_jpeg { &[("format", "jpeg")] } else { &[] };
     let include_metrics = args
@@ -1476,8 +1558,12 @@ fn reps_inspect_tool(client: &MotionsClient, args: &Value) -> Value {
     let mut img_blocks: Vec<Value> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     if include_images {
-        let grid_bytes = match client.get_bytes_with_query(&format!("{base}/grid.png"), photo_query) {
-            Ok(b) => b,
+        let (grid_bytes, grid_mime) = match client.get_bytes_with_query(&format!("{base}/grid.png"), photo_query) {
+            Ok(b) => (b, photo_mime),
+            Err(_) if use_jpeg => match client.get_bytes(&format!("{base}/grid.png")) {
+                Ok(b) => (b, "image/png"),
+                Err(e) => return err_json(&e),
+            },
             Err(e) => return err_json(&e),
         };
         let chart_bytes = match client.get_bytes(&format!("{base}/chart.png")) {
@@ -1486,7 +1572,7 @@ fn reps_inspect_tool(client: &MotionsClient, args: &Value) -> Value {
         };
         images_attached.push("grid.png");
         images_attached.push("chart.png");
-        img_blocks.push(image_block(&grid_bytes, photo_mime));
+        img_blocks.push(image_block(&grid_bytes, grid_mime));
         img_blocks.push(image_block(&chart_bytes, "image/png"));
         if include_reference
             && task
@@ -1494,10 +1580,19 @@ fn reps_inspect_tool(client: &MotionsClient, args: &Value) -> Value {
                 .and_then(Value::as_str)
                 .is_some()
         {
-            match client.get_bytes_with_query(&format!("{base}/reference.png"), photo_query) {
-                Ok(ref_bytes) => {
+            match client
+                .get_bytes_with_query(&format!("{base}/reference.png"), photo_query)
+                .map(|b| (b, photo_mime))
+                .or_else(|e| {
+                    if use_jpeg {
+                        client.get_bytes(&format!("{base}/reference.png")).map(|b| (b, "image/png"))
+                    } else {
+                        Err(e)
+                    }
+                }) {
+                Ok((ref_bytes, ref_mime)) => {
                     images_attached.push("reference.png");
-                    img_blocks.push(image_block(&ref_bytes, photo_mime));
+                    img_blocks.push(image_block(&ref_bytes, ref_mime));
                 }
                 Err(e) => {
                     warnings.push(format!(
@@ -2057,6 +2152,24 @@ fn dispatch_tool(
             let query: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             from_api(client.get_with_query("/api/labels", &query))
         }
+        "label_create" => {
+            let mut body = Map::new();
+            for k in ["video_id", "person_id", "exercise_id", "quality", "notes"] {
+                if let Some(v) = non_empty_str(args, k) {
+                    body.insert(k.to_string(), json!(v));
+                }
+            }
+            if let Some(s) = args.get("start_ms").and_then(Value::as_u64) {
+                body.insert("start_ms".to_string(), json!(s));
+            }
+            if let Some(e) = args.get("end_ms").and_then(Value::as_u64) {
+                body.insert("end_ms".to_string(), json!(e));
+            }
+            if let Some(fj) = args.get("fault_joints") {
+                body.insert("fault_joints".to_string(), fj.clone());
+            }
+            from_api(client.post("/api/labels", &Value::Object(body)))
+        }
         "labels_delete" => {
             let Some(id) = non_empty_str(args, "label_id") else {
                 return Ok(fail_msg("labels_delete requires 'label_id'"));
@@ -2423,6 +2536,33 @@ fn dispatch_tool(
                 )
             }
         }
+        "motions_guide" => {
+            let topic = non_empty_str(args, "topic").unwrap_or("overview");
+            match crate::guide::render_guide_json(topic) {
+                Ok(val) => result_from_parts(vec![text_block(compact_json(&val))], false),
+                Err(msg) => result_from_parts(vec![text_block(msg)], true),
+            }
+        }
+        "environment_setup_python" => {
+            let mut body = Map::new();
+            if let Some(p) = non_empty_str(args, "python_bin") {
+                body.insert("python_bin".to_string(), json!(p));
+            }
+            if let Some(c) = non_empty_str(args, "cuda") {
+                body.insert("cuda".to_string(), json!(c));
+            }
+            if let Some(r) = args.get("recreate").and_then(Value::as_bool) {
+                body.insert("recreate".to_string(), json!(r));
+            }
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            start_or_wait_job(
+                client,
+                client.post("/api/environment/setup-python", &Value::Object(body)),
+                wait,
+                timeout_arg(args),
+                on_progress,
+            )
+        }
         other => {
             return Err(format!("Unknown MCP tool '{other}'"));
         }
@@ -2449,6 +2589,7 @@ fn handle_request(
             "capabilities": {
                 "tools": {},
                 "prompts": {},
+                "resources": {},
             },
             "serverInfo": {
                 "name": MCP_SERVER_NAME,
@@ -2458,6 +2599,46 @@ fn handle_request(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "resources/list" => {
+            let resources: Vec<Value> = crate::guide::list_topics()
+                .iter()
+                .map(|t| {
+                    json!({
+                        "uri": t.uri,
+                        "name": t.title,
+                        "description": t.summary,
+                        "mimeType": "text/markdown",
+                    })
+                })
+                .collect();
+            Ok(json!({ "resources": resources }))
+        }
+        "resources/read" => {
+            let uri = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if uri.is_empty() {
+                return Err((-32602, "resources/read params must include non-empty 'uri'".to_string()));
+            }
+            let Some(topic) = crate::guide::get_topic_by_uri(uri) else {
+                let valid: Vec<&str> = crate::guide::list_topics().iter().map(|t| t.uri).collect();
+                return Err((
+                    -32002,
+                    format!("Unknown resource URI '{uri}' (available: {})", valid.join(", ")),
+                ));
+            };
+            Ok(json!({
+                "contents": [
+                    {
+                        "uri": topic.uri,
+                        "mimeType": "text/markdown",
+                        "text": topic.markdown,
+                    }
+                ]
+            }))
+        }
         "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
         "prompts/get" => {
             let name = params
@@ -2632,7 +2813,7 @@ mod tests {
     #[test]
     fn tool_list_has_all_47_tools_with_valid_schemas_and_annotations() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 58);
+        assert_eq!(tools.len(), 61);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "server_health",
@@ -2693,6 +2874,8 @@ mod tests {
             "testing_videos_evaluate",
             "updates_check",
             "updates_apply",
+            "motions_guide",
+            "environment_setup_python",
         ] {
             assert!(names.contains(&expected), "missing MCP tool '{expected}'");
         }
@@ -2781,7 +2964,7 @@ mod tests {
         );
         assert_eq!(lines[1]["result"]["protocolVersion"], json!("2025-03-26"));
         assert_eq!(lines[2], json!({ "jsonrpc": "2.0", "id": 2, "result": {} }));
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 58);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 61);
         assert_eq!(lines[4]["error"]["code"], json!(-32601));
         assert_eq!(lines[5]["error"]["code"], json!(-32602));
         assert_eq!(lines[6]["error"]["code"], json!(-32600)); // id: null rejected
@@ -2877,6 +3060,48 @@ mod tests {
                 &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             )
             .is_none()
+        );
+
+        let res_list = handle_jsonrpc_message(
+            &client,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}),
+        )
+        .expect("resources/list returns response");
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+
+        let res_read = handle_jsonrpc_message(
+            &client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": {"uri": "motions://guide/quickstart"}
+            }),
+        )
+        .expect("resources/read returns response");
+        assert!(
+            res_read["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("manifest.json")
+        );
+
+        let guide_call = handle_jsonrpc_message(
+            &client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "motions_guide", "arguments": {"topic": "overview"}}
+            }),
+        )
+        .expect("motions_guide tool call returns response");
+        assert_eq!(guide_call["result"]["isError"], json!(false));
+        assert!(
+            guide_call["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("motions-lab")
         );
     }
 }

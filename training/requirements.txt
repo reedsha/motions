@@ -1,4 +1,8 @@
-# Offline training dependencies (CPU PyTorch recommended for local dev):
+# Offline training dependencies.
+# Preferred: run `motions setup python` (or click "Set Up Python Env" in Settings)
+# which auto-detects NVIDIA CUDA / Apple MPS / CPU and installs the bundled `motions_py` wheel.
+#
+# Manual CPU PyTorch install:
 #   pip install --index-url https://download.pytorch.org/whl/cpu torch
 numpy>=2.0
 onnx>=1.16

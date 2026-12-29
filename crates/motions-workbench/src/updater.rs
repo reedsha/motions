@@ -49,7 +49,7 @@ fn github_repo() -> String {
         .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string())
 }
 
-fn update_base_url_override() -> Option<String> {
+pub(crate) fn update_base_url_override() -> Option<String> {
     std::env::var("MOTIONS_UPDATE_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -689,7 +689,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn fetch_checksum_text(url: &str) -> Result<String> {
+pub(crate) fn fetch_checksum_text(url: &str) -> Result<String> {
     let agent = http_agent(15);
     let ua = format!("motions-lab/{}", env!("CARGO_PKG_VERSION"));
     let mut resp = agent
@@ -1158,6 +1158,7 @@ fn replace_cli_binary(extract_dir: &Path, dest: &Path) -> Result<PathBuf> {
                 }
             }
         }
+        install_bundled_media_tools(extract_dir);
         Ok(dest.to_path_buf())
     }
 
@@ -1169,7 +1170,36 @@ fn replace_cli_binary(extract_dir: &Path, dest: &Path) -> Result<PathBuf> {
         set_executable(&tmp)?;
         fs::rename(&tmp, dest)
             .with_context(|| format!("failed atomically replacing {}", dest.display()))?;
+        install_bundled_media_tools(extract_dir);
         Ok(dest.to_path_buf())
+    }
+}
+
+/// Copies any bundled `ffmpeg(.exe)` / `ffprobe(.exe)` from an extracted CLI archive
+/// into the shared `<data_dir>/bin` directory so they never shadow system `PATH` tools.
+fn install_bundled_media_tools(extract_dir: &Path) {
+    let bin_dir = crate::autostart::default_user_data_dir().join("bin");
+    let names: &[&str] = if cfg!(windows) {
+        &["ffmpeg.exe", "ffprobe.exe"]
+    } else {
+        &["ffmpeg", "ffprobe"]
+    };
+    for name in names {
+        let src = extract_dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let _ = fs::create_dir_all(&bin_dir);
+        let dst = bin_dir.join(name);
+        let tmp = bin_dir.join(format!(".{name}.update.tmp"));
+        if fs::copy(&src, &tmp).is_ok() {
+            let _ = set_executable(&tmp);
+            #[cfg(windows)]
+            if dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+            let _ = fs::rename(&tmp, &dst);
+        }
     }
 }
 

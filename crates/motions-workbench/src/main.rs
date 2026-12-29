@@ -17,6 +17,9 @@ struct Args {
     host: IpAddr,
     #[arg(long, default_value_t = 8765)]
     port: u16,
+    /// Fall back to an ephemeral free loopback port if `--port` is already in use.
+    #[arg(long, default_value_t = false)]
+    port_fallback: bool,
     #[arg(long)]
     repo_root: Option<PathBuf>,
     #[arg(long)]
@@ -42,6 +45,7 @@ async fn main() -> Result<()> {
         ui_dir: args.ui_dir,
         bundle_dir: args.bundle_dir,
         no_auto_path: true,
+        port_fallback: args.port_fallback,
     })
     .await
 }

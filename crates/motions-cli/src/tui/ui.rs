@@ -233,27 +233,43 @@ fn draw_overview(frame: &mut Frame, area: Rect, app: &AppState) {
     let env = app.health.get("environment").unwrap_or(&Value::Null);
     let ff = env.get("ffmpeg_available").and_then(Value::as_bool).unwrap_or(false);
     let py = env.get("python_training_ready").and_then(Value::as_bool).unwrap_or(false);
+    let broken_mcp = app
+        .mcp_clients
+        .iter()
+        .filter(|c| {
+            c.get("installed").and_then(Value::as_bool) == Some(true)
+                && c.get("healthy").and_then(Value::as_bool) == Some(false)
+        })
+        .count();
     let mcp_url = env
         .get("mcp_http_url")
         .and_then(Value::as_str)
         .unwrap_or("http://127.0.0.1:8765/mcp");
 
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Video stays on this device  ·  ", Style::default().fg(t.ink_secondary())),
-            Span::styled(
-                if ff { "ffmpeg ok" } else { "ffmpeg missing" },
-                Style::default().fg(if ff { t.pass() } else { t.alert() }),
-            ),
-            Span::styled("  ·  ", Style::default().fg(t.ink_secondary())),
-            Span::styled(
-                if py { "python ok" } else { "python missing" },
-                Style::default().fg(if py { t.pass() } else { t.caution() }),
-            ),
-            Span::styled(format!("  ·  MCP {mcp_url}"), Style::default().fg(t.ink_secondary())),
-        ])),
-        hero_rows[0],
-    );
+    let mut status_spans = vec![
+        Span::styled("Video stays on this device  ·  ", Style::default().fg(t.ink_secondary())),
+        Span::styled(
+            if ff { "ffmpeg ok" } else { "ffmpeg missing" },
+            Style::default().fg(if ff { t.pass() } else { t.alert() }),
+        ),
+        Span::styled("  ·  ", Style::default().fg(t.ink_secondary())),
+        Span::styled(
+            if py { "python ok" } else { "python setup needed" },
+            Style::default().fg(if py { t.pass() } else { t.caution() }),
+        ),
+    ];
+    if broken_mcp > 0 {
+        status_spans.push(Span::styled("  ·  ", Style::default().fg(t.ink_secondary())));
+        status_spans.push(Span::styled(
+            format!("{broken_mcp} MCP broken"),
+            Style::default().fg(t.alert()),
+        ));
+    }
+    status_spans.push(Span::styled(
+        format!("  ·  MCP {mcp_url}"),
+        Style::default().fg(t.ink_secondary()),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), hero_rows[0]);
 
     let steps = app
         .pipeline
@@ -881,7 +897,10 @@ fn draw_system(frame: &mut Frame, area: Rect, app: &AppState) {
         let id = field_s(c, "id");
         let det = c.get("detected").and_then(Value::as_bool).unwrap_or(false);
         let inst = c.get("installed").and_then(Value::as_bool).unwrap_or(false);
-        let badge = if inst {
+        let healthy = c.get("healthy").and_then(Value::as_bool).unwrap_or(true);
+        let badge = if inst && !healthy {
+            Span::styled("[broken!]  ", Style::default().fg(t.alert()))
+        } else if inst {
             Span::styled("[installed]", Style::default().fg(t.pass()))
         } else if det {
             Span::styled("[detected] ", Style::default().fg(t.caution()))
@@ -889,8 +908,36 @@ fn draw_system(frame: &mut Frame, area: Rect, app: &AppState) {
             Span::styled("[absent]   ", Style::default().fg(t.ink_secondary()))
         };
         sys_lines.push(Line::from(vec![badge, Span::raw(format!(" {id}"))]));
+        if inst && !healthy && let Some(issue) = c.get("issue").and_then(Value::as_str) {
+            sys_lines.push(Line::from(Span::styled(
+                format!("            {issue}"),
+                Style::default().fg(t.alert()),
+            )));
+        }
     }
     sys_lines.push(Line::from(""));
+    let env = app.health.get("environment").unwrap_or(&Value::Null);
+    let py_ready = env.get("python_training_ready").and_then(Value::as_bool).unwrap_or(false);
+    let py_label = if py_ready {
+        "ready".to_string()
+    } else if let Some(missing) = env.get("python_missing_packages").and_then(Value::as_array)
+        && !missing.is_empty()
+    {
+        let names: Vec<&str> = missing.iter().filter_map(Value::as_str).collect();
+        format!("missing: {}", names.join(", "))
+    } else {
+        "not installed".to_string()
+    };
+    sys_lines.push(kv_line("Python training", &py_label, t));
+    if let Some(gpu) = env.get("gpu_name").and_then(Value::as_str) {
+        let gpu_ok = env.get("gpu_available").and_then(Value::as_bool).unwrap_or(false);
+        let label = if gpu_ok {
+            format!("{gpu} (CUDA/MPS ready)")
+        } else {
+            format!("{gpu} (detected)")
+        };
+        sys_lines.push(kv_line("GPU", &label, t));
+    }
     let svc_inst = app.service_status.get("installed").and_then(Value::as_bool).unwrap_or(false);
     let path_ok = app.path_status.get("on_path").and_then(Value::as_bool).unwrap_or(false);
     sys_lines.push(kv_line("Login auto-start", if svc_inst { "installed" } else { "off" }, t));
@@ -908,7 +955,7 @@ fn draw_system(frame: &mut Frame, area: Rect, app: &AppState) {
         "i Install MCP   X Uninstall MCP   m Config",
         "S Start/Restart K Stop Server     T Stress Test",
         "I Enable Service P Install PATH   R Reset Settings",
-        "C Check Updates U Install Update",
+        "C Check Updates U Install Update  E Setup Python",
     ] {
         sys_lines.push(Line::from(Span::styled(line, Style::default().fg(t.ink_secondary()))));
     }
@@ -1210,6 +1257,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         "↑/↓ or j/k      Move selection",
         "Enter           Run action / inspect / resolve / edit",
         "o               Open motions-lab GUI (for video scrubbing)",
+        "g               Open built-in guide / manual",
         "r               Refresh data from local server",
         "?               Toggle this help",
         "q or Ctrl+C     Quit (leaves running server untouched)",

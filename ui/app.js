@@ -526,15 +526,41 @@
       state.configuredApiKeyEnvs = Array.isArray(h.configured_api_key_envs) ? h.configured_api_key_envs : [];
       const ffmpegEl = $("envFfmpegState");
       if (ffmpegEl) {
-        ffmpegEl.textContent = env.ffmpeg_available
-          ? `Ready (${env.ffmpeg_path || "on PATH"})`
-          : "Missing — install ffmpeg for video extraction";
+        const ffOk = Boolean(env.ffmpeg_available);
+        const fpOk = env.ffprobe_available !== false && ffOk;
+        if (ffOk && fpOk) {
+          ffmpegEl.textContent = `Ready (${env.ffmpeg_path || "bundled / on PATH"})`;
+        } else if (ffOk) {
+          ffmpegEl.textContent = `ffmpeg ready, ffprobe missing (${env.ffmpeg_path || "on PATH"})`;
+        } else {
+          ffmpegEl.textContent = "Missing — install ffmpeg + ffprobe for video extraction";
+        }
       }
       const pyEl = $("envPythonState");
+      const pyBtn = $("btnSetupPythonEnv");
       if (pyEl) {
-        pyEl.textContent = env.python_training_ready
-          ? `Ready (${env.python_path || "training/.venv"})`
-          : "Not configured (needed for Step 7 training)";
+        if (env.python_training_ready) {
+          const ver = env.python_version ? `Python ${env.python_version}` : "Ready";
+          pyEl.textContent = `Ready · ${ver} (${env.python_path || "training/.venv"})`;
+        } else if (env.python_issue) {
+          pyEl.textContent = env.python_issue;
+        } else {
+          pyEl.textContent = "Not configured (needed for Step 7 training)";
+        }
+      }
+      if (pyBtn) {
+        pyBtn.textContent = env.python_training_ready ? "Repair / Update" : "Set Up Python Env";
+      }
+      const gpuRow = $("envGpuRow");
+      const gpuEl = $("envGpuState");
+      if (gpuRow && gpuEl) {
+        const hasGpu = Boolean(env.gpu_name);
+        gpuRow.hidden = !hasGpu;
+        if (hasGpu) {
+          gpuEl.textContent = env.gpu_available
+            ? `${env.gpu_name} (active)`
+            : `${env.gpu_name} (detected — run Set Up Python Env for CUDA)`;
+        }
       }
       const cliPathEl = $("envCliPathState");
       if (cliPathEl) {
@@ -1923,15 +1949,26 @@
     const connectable = (data.clients || []).filter(
       (c) => c.detected && (c.supports_http || cliAvailable)
     );
+    const broken = (data.clients || []).filter(
+      (c) => c.installed && c.healthy === false
+    );
     const detected = connectable.length;
     const installed = Number(data.installed_count || 0);
-    const shouldShow = !dismissed && detected > 0 && installed === 0;
+    const shouldShow = broken.length > 0 || (!dismissed && detected > 0 && installed === 0);
     strip.classList.toggle("hidden", !shouldShow);
     if (shouldShow) {
-      const names = connectable.map((c) => c.name).join(", ");
       const txt = $("mcpSetupStripText");
-      if (txt) {
-        txt.textContent = `Detected ${detected} AI agent${detected === 1 ? "" : "s"} (${names}) — connect motions MCP in one click so they can guide you and run training.`;
+      const btn = $("btnStripConnectMcp");
+      if (broken.length > 0) {
+        const names = broken.map((c) => c.name).join(", ");
+        if (txt) txt.textContent = `Broken MCP config detected for ${names} — click Repair to reconnect to ${data.mcp_http_url || "this server"}.`;
+        if (btn) btn.textContent = "Repair MCP Connection";
+      } else {
+        const names = connectable.map((c) => c.name).join(", ");
+        if (txt) {
+          txt.textContent = `Detected ${detected} AI agent${detected === 1 ? "" : "s"} (${names}) — connect motions MCP in one click so they can guide you and run training.`;
+        }
+        if (btn) btn.textContent = "Connect Detected Agents";
       }
     }
   }
@@ -1947,23 +1984,30 @@
     }
     list.innerHTML = clients
       .map((c) => {
+        const isBroken = Boolean(c.installed && c.healthy === false);
         const needsCli = !cliAvailable && !c.supports_http;
-        const checked = (c.installed || (c.detected && !needsCli)) ? "checked" : "";
+        const checked = (isBroken || c.installed || (c.detected && !needsCli)) ? "checked" : "";
         const disabled = needsCli && !c.installed ? "disabled" : "";
         let badge = `<span class="badge neutral">Not found</span>`;
-        if (c.installed) {
+        if (isBroken) {
+          badge = `<span class="badge warn" title="${escapeHtml(c.issue || "Needs repair")}">Needs repair</span>`;
+        } else if (c.installed) {
           badge = `<span class="badge ok">Connected (${escapeHtml(c.configured_transport || "stdio")})</span>`;
         } else if (needsCli) {
           badge = `<span class="badge neutral" title="Requires downloading the standalone motions CLI">Needs CLI</span>`;
         } else if (c.detected) {
           badge = `<span class="badge warn">Detected</span>`;
         }
+        const issueLine = isBroken && c.issue
+          ? `<div class="panel-note panel-note-tight">${escapeHtml(c.issue)}</div>`
+          : "";
         return `
           <label class="mcp-client-row">
             <input type="checkbox" class="mcp-client-cb" value="${escapeHtml(c.id)}" ${checked} ${disabled} />
             <span class="mcp-client-name">${escapeHtml(c.name)}</span>
             <span>${badge}</span>
             <span class="mcp-client-path mono" title="${escapeHtml(c.config_path)}">${escapeHtml(c.config_path)}</span>
+            ${issueLine}
           </label>
         `;
       })
@@ -2357,6 +2401,47 @@
     setActiveTab("settings");
     selectSettingsTab("pref-env");
     $("softwareUpdatesSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  $("btnSetupPythonEnv")?.addEventListener("click", async () => {
+    const btn = $("btnSetupPythonEnv");
+    const wrap = $("pythonSetupProgressWrap");
+    const label = $("pythonSetupProgressLabel");
+    const pct = $("pythonSetupProgressPct");
+    const fill = $("pythonSetupProgressFill");
+    if (btn) btn.disabled = true;
+    wrap?.classList.remove("hidden");
+    if (label) label.textContent = "Starting Python training environment setup…";
+    if (pct) pct.textContent = "0%";
+    if (fill) fill.style.width = "0%";
+    try {
+      const start = await api("/api/environment/setup-python", {
+        method: "POST",
+        body: JSON.stringify({ cuda: "auto", recreate: false }),
+      });
+      const jobId = start?.job_id;
+      if (!jobId) throw new Error("Server did not return a job_id");
+      for (let i = 0; i < 600; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const p = Math.round(Math.max(0, Math.min(1, Number(job.progress || 0))) * 100);
+        if (pct) pct.textContent = `${p}%`;
+        if (fill) fill.style.width = `${p}%`;
+        if (label && job.message) label.textContent = job.message;
+        if (job.status === "succeeded") {
+          showToast(job.message || "Python training environment ready.", "ok");
+          await checkHealth();
+          break;
+        }
+        if (job.status === "failed" || job.status === "cancelled") {
+          throw new Error(job.message || `Python setup ${job.status}`);
+        }
+      }
+    } catch (err) {
+      showToast(`Python setup failed: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   $("btnMcpConnectSelected")?.addEventListener("click", async () => {
@@ -7061,7 +7146,7 @@
               ${gateItem("Body dots extracted", `${withDots} video(s) with dot tables`, withDots > 0)}
               ${gateItem("Train labels", `${trainLabels} accepted/gold in train (${trClips} train clips)`, trainLabels > 0)}
               ${gateItem("Held-out test labels", `${testLabels} accepted/gold in test (${teClips} test clips)`, testLabels > 0)}
-              ${gateItem("Python training environment", pyReady ? "PyTorch virtual environment detected" : "Python venv or training scripts not ready on server", pyReady, "Setup needed")}
+              ${gateItem("Python training environment", pyReady ? "PyTorch virtual environment and motions_py ready" : (state.environment?.python_issue || "Missing Python training env"), pyReady, "Setup needed")}
             </div>
             ${!canTrain ? `
               <div class="ws-form-actions" style="margin-top:12px">
@@ -8275,6 +8360,28 @@
   $("btnCopyNextCommand")?.addEventListener("click", () => {
     const cmd = $("pipelineNextCommand")?.textContent || "";
     copyTextToClipboard(cmd, "Next CLI command copied.");
+  });
+  async function loadAgentGuideTopic() {
+    const pre = $("agentGuidePre");
+    const topic = $("agentGuideTopicSelect")?.value || "overview";
+    if (!pre) return;
+    pre.textContent = "Loading guide…";
+    try {
+      const data = await api(`/api/guide/${encodeURIComponent(topic)}`);
+      pre.textContent = data?.markdown || "No guide content returned.";
+    } catch (err) {
+      pre.textContent = `Could not load guide: ${err.message}`;
+    }
+  }
+  $("agentGuideDetails")?.addEventListener("toggle", (e) => {
+    if (e.target.open) loadAgentGuideTopic();
+  });
+  $("agentGuideTopicSelect")?.addEventListener("change", () => {
+    if ($("agentGuideDetails")?.open) loadAgentGuideTopic();
+  });
+  $("btnCopyAgentGuide")?.addEventListener("click", () => {
+    const text = $("agentGuidePre")?.textContent || "";
+    copyTextToClipboard(text, "Manual text copied.");
   });
   $("btnRunCalibration")?.addEventListener("click", runCalibrationFromDrawer);
 

@@ -159,7 +159,7 @@ pub fn render_service_file(
              \n\
              [Service]\n\
              Type=simple\n\
-             ExecStart={} {serve_prefix}--host 127.0.0.1 --port {port} --repo-root {} --data-dir {} --ui-dir {} --bundle-dir {}{no_auto_path_flag}\n\
+             ExecStart={} {serve_prefix}--host 127.0.0.1 --port {port} --port-fallback --repo-root {} --data-dir {} --ui-dir {} --bundle-dir {}{no_auto_path_flag}\n\
              Restart=on-failure\n\
              RestartSec=3\n\
              \n\
@@ -197,6 +197,7 @@ pub fn render_service_file(
                      <string>127.0.0.1</string>\n\
                      <string>--port</string>\n\
                      <string>{port}</string>\n\
+                     <string>--port-fallback</string>\n\
                      <string>--repo-root</string>\n\
                      <string>{}</string>\n\
                      <string>--data-dir</string>\n\
@@ -229,7 +230,7 @@ pub fn render_service_file(
         TargetOs::Windows => format!(
             "' Auto-starts motions local server hidden at Windows login (zero console window)\r\n\
              Set shell = CreateObject(\"WScript.Shell\")\r\n\
-             cmd = {} & \" {serve_prefix}--host 127.0.0.1 --port {port} --repo-root \" & {} & \" --data-dir \" & {} & \" --ui-dir \" & {} & \" --bundle-dir \" & {} & \"{no_auto_path_flag}\"\r\n\
+             cmd = {} & \" {serve_prefix}--host 127.0.0.1 --port {port} --port-fallback --repo-root \" & {} & \" --data-dir \" & {} & \" --ui-dir \" & {} & \" --bundle-dir \" & {} & \"{no_auto_path_flag}\"\r\n\
              shell.Run cmd, 0, False\r\n",
             vbs_string_literal_arg(&bin_str),
             vbs_string_literal_arg(&repo_str),
@@ -244,18 +245,26 @@ pub fn render_service_file(
 pub fn service_status(env: &PlatformEnv, opts: &ServiceOptions) -> ServiceStatus {
     let file = service_file_path(env);
     let installed = file.is_file();
-    let server_url = format!("http://127.0.0.1:{}", opts.port);
-    let running = is_workbench_healthy(&server_url);
     let bin = find_workbench_binary(opts.workbench_bin.as_deref());
-    let data_dir = bin.as_deref().map(|b| {
+    let data_dir_path = bin.as_deref().map(|b| {
         let cfg = AutostartConfig {
             workbench_bin: Some(b.to_path_buf()),
             repo_root: opts.repo_root.clone(),
             data_dir: opts.data_dir.clone(),
             ..AutostartConfig::default()
         };
-        resolve_launch_paths(b, &cfg).data_dir.display().to_string()
+        resolve_launch_paths(b, &cfg).data_dir
     });
+    let (server_url, running) = if let Some((rec, _)) =
+        crate::autostart::discover_running_server(data_dir_path.as_deref().or(opts.data_dir.as_deref()))
+    {
+        (rec.url, true)
+    } else {
+        let url = format!("http://127.0.0.1:{}", opts.port);
+        let ok = is_workbench_healthy(&url);
+        (url, ok)
+    };
+    let data_dir = data_dir_path.map(|p| p.display().to_string());
     let note = if installed && running {
         Some("Background auto-start is enabled and server is reachable.".to_string())
     } else if installed {

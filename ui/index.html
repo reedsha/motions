@@ -820,6 +820,27 @@
               <div class="pipeline-steps-list" id="pipelineStepsList" role="list" aria-label="Eight agent pipeline steps">
                 <p class="empty-inline padded-empty">Loading pipeline steps...</p>
               </div>
+              <details id="agentGuideDetails" class="pref-advanced mcp-manual-details">
+                <summary class="pref-advanced-summary">
+                  <span>Built-In Manual (Agent &amp; User Guide)</span>
+                  <svg class="icon details-chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                    <path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </summary>
+                <div class="pref-advanced-body">
+                  <div class="panel-head">
+                    <select id="agentGuideTopicSelect" class="mcp-transport-select" aria-label="Guide topic">
+                      <option value="overview">Overview &amp; Rules</option>
+                      <option value="quickstart">8-Step Quickstart &amp; Manifest</option>
+                      <option value="labeling">Rep Labeling &amp; Consensus</option>
+                      <option value="troubleshooting">Troubleshooting</option>
+                      <option value="all">Full Manual (All Topics)</option>
+                    </select>
+                    <button type="button" id="btnCopyAgentGuide" class="btn btn-secondary btn-sm">Copy Guide</button>
+                  </div>
+                  <pre id="agentGuidePre" class="bundle-pre">Open to load guide…</pre>
+                </div>
+              </details>
             </div>
           </aside>
 
@@ -1029,8 +1050,15 @@
                 <div class="pref-subblock">
                   <h3 class="pref-subhead">Local Machine Readiness</h3>
                   <dl class="env-list">
-                    <div class="env-row"><dt>Video tool (ffmpeg)</dt><dd id="envFfmpegState">--</dd></div>
-                    <div class="env-row"><dt>Python training env</dt><dd id="envPythonState">--</dd></div>
+                    <div class="env-row"><dt>Video tool (ffmpeg / ffprobe)</dt><dd id="envFfmpegState">--</dd></div>
+                    <div class="env-row">
+                      <dt>Python training env</dt>
+                      <dd class="env-python-dd">
+                        <span id="envPythonState">--</span>
+                        <button type="button" id="btnSetupPythonEnv" class="btn btn-secondary btn-sm">Set Up Python Env</button>
+                      </dd>
+                    </div>
+                    <div class="env-row" id="envGpuRow" hidden><dt>GPU accelerator</dt><dd id="envGpuState">--</dd></div>
                     <div class="env-row"><dt>Standalone CLI (optional)</dt><dd id="envCliPathState">--</dd></div>
                     <div class="env-row"><dt>ONNX bundle</dt><dd id="envBundleState">--</dd></div>
                     <div class="env-row"><dt>HTTP MCP endpoint</dt><dd class="mono" id="envMcpHttpUrl">--</dd></div>
@@ -1038,6 +1066,15 @@
                     <div class="env-row"><dt>Local data dir</dt><dd class="mono" id="envDataDir">--</dd></div>
                     <div class="env-row"><dt>Video uploads</dt><dd>Disabled (stays on device)</dd></div>
                   </dl>
+                  <div id="pythonSetupProgressWrap" class="download-progress-wrap hidden" aria-live="polite">
+                    <div class="download-progress-head">
+                      <span id="pythonSetupProgressLabel">Preparing Python training environment…</span>
+                      <span id="pythonSetupProgressPct" class="mono">0%</span>
+                    </div>
+                    <div class="progress-track">
+                      <div id="pythonSetupProgressFill" class="progress-fill"></div>
+                    </div>
+                  </div>
                 </div>
               </section>
 

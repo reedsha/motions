@@ -2743,6 +2743,14 @@ select:disabled {
   text-align: right;
 }
 
+.env-python-dd {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 /* ==================== TABLES & STATES ==================== */
 .table-wrap {
   overflow-x: auto;

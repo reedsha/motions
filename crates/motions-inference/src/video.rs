@@ -1,13 +1,180 @@
 //! Local `ffmpeg` / `ffprobe` video decoding preserving accurate timestamps,
 //! plus pure-Rust image resize/letterbox/crop helpers (no OpenCV dependency).
 
+use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use motions_core::BoundingBox;
 use serde::Deserialize;
+
+/// Suppresses console window popups when spawning helper binaries on Windows.
+pub fn configure_hidden_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn tool_exe_name(base_name: &str) -> String {
+    if cfg!(windows) {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    }
+}
+
+fn find_in_dir_exact_or_prefixed(dir: &Path, base_name: &str) -> Option<PathBuf> {
+    let exact = dir.join(tool_exe_name(base_name));
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let prefix = format!("{base_name}-");
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if candidate.is_file()
+            && let Some(name) = candidate.file_name().and_then(|n| n.to_str())
+            && name.starts_with(&prefix)
+            && (!cfg!(windows) || name.to_ascii_lowercase().ends_with(".exe"))
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn candidate_data_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = std::env::var_os("MOTIONS_DATA_DIR")
+        && !raw.is_empty()
+    {
+        dirs.push(PathBuf::from(raw).join("bin"));
+    }
+    let app_root: Option<PathBuf> = {
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+        }
+        #[cfg(windows)]
+        {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|h| PathBuf::from(h).join(".local").join("share"))
+                })
+        }
+    };
+    if let Some(root) = app_root {
+        for name in ["org.motions.lab", "org.motions.workbench", "motions"] {
+            dirs.push(root.join(name).join("bin"));
+        }
+    }
+    dirs
+}
+
+/// Pure, race-free helper for locating `ffmpeg` / `ffprobe` across explicit override,
+/// sibling/sidecar dirs, user `<data_dir>/bin`, and `PATH`.
+pub fn find_media_tool_in(
+    base_name: &str,
+    env_override: Option<&Path>,
+    exe_dirs: &[PathBuf],
+    data_bin_dirs: &[PathBuf],
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(p) = env_override
+        && !p.as_os_str().is_empty()
+        && p.is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+    for dir in exe_dirs {
+        if let Some(found) = find_in_dir_exact_or_prefixed(dir, base_name) {
+            return Some(found);
+        }
+        let origin_file = dir.join("motions-origin.txt");
+        if let Ok(origin_raw) = fs::read_to_string(&origin_file) {
+            let origin_dir = PathBuf::from(origin_raw.trim());
+            if !origin_raw.trim().is_empty()
+                && let Some(found) = find_in_dir_exact_or_prefixed(&origin_dir, base_name)
+            {
+                return Some(found);
+            }
+        }
+    }
+    for dir in data_bin_dirs {
+        let exact = dir.join(tool_exe_name(base_name));
+        if exact.is_file() {
+            return Some(exact);
+        }
+    }
+    if let Some(pv) = path_var {
+        let exe_name = tool_exe_name(base_name);
+        for dir in std::env::split_paths(pv) {
+            let candidate = dir.join(&exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_media_tool(env_var: &str, base_name: &str) -> Option<PathBuf> {
+    let env_override = std::env::var_os(env_var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut exe_dirs = Vec::new();
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(parent) = current_exe.parent() {
+            exe_dirs.push(parent.to_path_buf());
+        }
+        if let Ok(canon) = fs::canonicalize(&current_exe)
+            && let Some(parent) = canon.parent()
+            && !exe_dirs.iter().any(|d| d == parent)
+        {
+            exe_dirs.push(parent.to_path_buf());
+        }
+    }
+    let data_bin_dirs = candidate_data_bin_dirs();
+    let path_var = std::env::var_os("PATH");
+    find_media_tool_in(
+        base_name,
+        env_override.as_deref(),
+        &exe_dirs,
+        &data_bin_dirs,
+        path_var.as_deref(),
+    )
+}
+
+/// Locates `ffmpeg` (explicit `MOTIONS_FFMPEG`, bundled sibling/sidecar, `<data_dir>/bin`, or `PATH`).
+pub fn find_ffmpeg_binary() -> Option<PathBuf> {
+    find_media_tool("MOTIONS_FFMPEG", "ffmpeg")
+}
+
+/// Locates `ffprobe` (explicit `MOTIONS_FFPROBE`, bundled sibling/sidecar, `<data_dir>/bin`, or `PATH`).
+pub fn find_ffprobe_binary() -> Option<PathBuf> {
+    find_media_tool("MOTIONS_FFPROBE", "ffprobe")
+}
 
 /// Video stream metadata returned by `ffprobe`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,7 +243,10 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
     if !path.exists() {
         bail!("video file does not exist: {}", path.display());
     }
-    let output = Command::new("ffprobe")
+    let ffprobe_bin = find_ffprobe_binary().unwrap_or_else(|| PathBuf::from("ffprobe"));
+    let mut cmd = Command::new(ffprobe_bin);
+    configure_hidden_command(&mut cmd);
+    let output = cmd
         .args([
             "-v",
             "error",
@@ -166,7 +336,10 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
 /// Probes per-frame presentation timestamps (in milliseconds) using `ffprobe`.
 /// Falls back to an empty vector if packet timestamps are unavailable.
 pub fn probe_frame_timestamps_ms(path: &Path, max_frames: Option<usize>) -> Vec<u64> {
-    let Ok(output) = Command::new("ffprobe")
+    let ffprobe_bin = find_ffprobe_binary().unwrap_or_else(|| PathBuf::from("ffprobe"));
+    let mut cmd = Command::new(ffprobe_bin);
+    configure_hidden_command(&mut cmd);
+    let Ok(output) = cmd
         .args([
             "-v",
             "error",
@@ -221,7 +394,10 @@ pub fn read_video_frames(
         .and_then(|n| n.checked_mul(3))
         .context("frame byte size overflow")?;
 
-    let mut child = Command::new("ffmpeg")
+    let ffmpeg_bin = find_ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_command(&mut cmd);
+    let mut child = cmd
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
@@ -411,4 +587,78 @@ pub fn rgb_to_nchw_f32(rgb: &[u8], w: usize, h: usize) -> Vec<f32> {
         out[2 * plane + i] = rgb[base + 2] as f32 / 255.0;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_media_tool_respects_precedence_and_sidecar_names() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_media_tool_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let exe_dir = base.join("exe");
+        let origin_dir = base.join("origin");
+        let data_bin = base.join("data_bin");
+        let path_dir = base.join("path_dir");
+        for d in [&exe_dir, &origin_dir, &data_bin, &path_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let explicit = base.join("explicit-ffmpeg");
+        let sidecar = exe_dir.join(if cfg!(windows) {
+            "ffmpeg-x86_64-pc-windows-msvc.exe"
+        } else {
+            "ffmpeg-x86_64-unknown-linux-gnu"
+        });
+        let origin_tool = origin_dir.join(tool_exe_name("ffmpeg"));
+        let data_tool = data_bin.join(tool_exe_name("ffmpeg"));
+        let path_tool = path_dir.join(tool_exe_name("ffmpeg"));
+        for f in [&explicit, &sidecar, &origin_tool, &data_tool, &path_tool] {
+            fs::write(f, b"stub").unwrap();
+        }
+        fs::write(exe_dir.join("motions-origin.txt"), origin_dir.display().to_string()).unwrap();
+
+        let path_os = path_dir.as_os_str();
+        let exe_slice = std::slice::from_ref(&exe_dir);
+        let data_slice = std::slice::from_ref(&data_bin);
+        // 1. Explicit env override wins.
+        assert_eq!(
+            find_media_tool_in("ffmpeg", Some(&explicit), exe_slice, data_slice, Some(path_os)),
+            Some(explicit.clone())
+        );
+        // 2. Sibling/sidecar next to exe wins over data_bin and PATH.
+        assert_eq!(
+            find_media_tool_in("ffmpeg", None, exe_slice, data_slice, Some(path_os)),
+            Some(sidecar.clone())
+        );
+        // 3. motions-origin.txt directory wins when sidecar is removed from exe_dir.
+        fs::remove_file(&sidecar).unwrap();
+        assert_eq!(
+            find_media_tool_in("ffmpeg", None, exe_slice, data_slice, Some(path_os)),
+            Some(origin_tool.clone())
+        );
+        // 4. <data_dir>/bin wins over PATH.
+        fs::remove_file(&origin_tool).unwrap();
+        assert_eq!(
+            find_media_tool_in("ffmpeg", None, exe_slice, data_slice, Some(path_os)),
+            Some(data_tool.clone())
+        );
+        // 5. Falls back to PATH.
+        fs::remove_file(&data_tool).unwrap();
+        assert_eq!(
+            find_media_tool_in("ffmpeg", None, exe_slice, data_slice, Some(path_os)),
+            Some(path_tool)
+        );
+        // 6. None when absent everywhere.
+        assert_eq!(
+            find_media_tool_in("ffprobe", None, exe_slice, data_slice, Some(path_os)),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

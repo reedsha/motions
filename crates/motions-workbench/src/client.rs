@@ -188,21 +188,33 @@ pub fn encode_path_segment(raw: &str) -> String {
 /// Blocking HTTP client that always attaches `X-Motions-Actor`.
 pub struct Client {
     agent: ureq::Agent,
-    server: String,
+    server: std::sync::RwLock<String>,
     actor: String,
     autostart: Option<AutostartConfig>,
+    dynamic_discovery: bool,
 }
 
 impl Client {
     pub fn new(server: &str, actor: &str) -> Self {
-        Self::build(server, actor, None)
+        Self::build(server, actor, None, false)
     }
 
     pub fn with_autostart(server: &str, actor: &str, autostart: AutostartConfig) -> Self {
-        Self::build(server, actor, Some(autostart))
+        Self::build(server, actor, Some(autostart), false)
     }
 
-    fn build(server: &str, actor: &str, autostart: Option<AutostartConfig>) -> Self {
+    /// Creates a client that re-discovers `<data_dir>/server.json` (or starts a
+    /// server on a free loopback port) whenever the current URL is unreachable.
+    pub fn with_dynamic_autostart(server: &str, actor: &str, autostart: AutostartConfig) -> Self {
+        Self::build(server, actor, Some(autostart), true)
+    }
+
+    fn build(
+        server: &str,
+        actor: &str,
+        autostart: Option<AutostartConfig>,
+        dynamic_discovery: bool,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(10)))
@@ -211,9 +223,10 @@ impl Client {
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
-            server: server.trim().trim_end_matches('/').to_string(),
+            server: std::sync::RwLock::new(server.trim().trim_end_matches('/').to_string()),
             actor: actor.to_string(),
             autostart,
+            dynamic_discovery,
         }
     }
 
@@ -221,9 +234,29 @@ impl Client {
         self.autostart.as_ref().is_some_and(|c| c.enabled)
     }
 
+    fn set_server(&self, url: &str) {
+        if let Ok(mut guard) = self.server.write() {
+            *guard = url.trim().trim_end_matches('/').to_string();
+        }
+    }
+
     fn try_autostart(&self) -> Result<bool, String> {
         match &self.autostart {
-            Some(cfg) if cfg.enabled => ensure_workbench_running(&self.server, cfg),
+            Some(cfg) if self.dynamic_discovery => {
+                if let Some((rec, _)) =
+                    crate::autostart::discover_running_server(cfg.data_dir.as_deref())
+                {
+                    self.set_server(&rec.url);
+                    return Ok(true);
+                }
+                if !cfg.enabled {
+                    return Ok(false);
+                }
+                let (url, _started) = crate::autostart::ensure_default_server_running(8765, cfg)?;
+                self.set_server(&url);
+                Ok(true)
+            }
+            Some(cfg) if cfg.enabled => ensure_workbench_running(&self.server(), cfg),
             _ => Ok(false),
         }
     }
@@ -266,9 +299,12 @@ impl Client {
         &self.actor
     }
 
-    /// Configured workbench base URL.
-    pub fn server(&self) -> &str {
-        &self.server
+    /// Configured (or dynamically discovered) workbench base URL.
+    pub fn server(&self) -> String {
+        self.server
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Downloads raw (binary) bytes from a GET endpoint. Non-2xx returns `ClientError::Api`.
@@ -282,8 +318,8 @@ impl Client {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<Vec<u8>, ClientError> {
-        let url = format!("{}{}", self.server, path);
-        let send_once = || {
+        let send_once = |base: &str| {
+            let url = format!("{base}{path}");
             let mut req = self
                 .agent
                 .get(&url)
@@ -291,24 +327,28 @@ impl Client {
             for &(k, v) in query {
                 req = req.query(k, v);
             }
-            req.call()
+            (url, req.call())
         };
-        let resp = match send_once() {
+        let initial_server = self.server();
+        let (url, first_res) = send_once(&initial_server);
+        let resp = match first_res {
             Ok(r) => r,
             Err(err) => match self.try_autostart() {
-                Ok(true) => send_once().map_err(|retry_err| ClientError::Unreachable {
-                    message: format!("cannot reach workbench server at {}: {retry_err}", self.server),
-                })?,
+                Ok(true) => {
+                    let retry_server = self.server();
+                    send_once(&retry_server).1.map_err(|retry_err| ClientError::Unreachable {
+                        message: format!("cannot reach workbench server at {retry_server}: {retry_err}"),
+                    })?
+                }
                 Ok(false) => {
                     return Err(ClientError::Unreachable {
-                        message: format!("cannot reach workbench server at {}: {err}", self.server),
+                        message: format!("cannot reach workbench server at {initial_server}: {err}"),
                     });
                 }
                 Err(start_err) => {
                     return Err(ClientError::Unreachable {
                         message: format!(
-                            "cannot reach workbench server at {}: {err}; auto-start failed: {start_err}",
-                            self.server
+                            "cannot reach workbench server at {initial_server}: {err}; auto-start failed: {start_err}"
                         ),
                     });
                 }
@@ -340,29 +380,35 @@ impl Client {
         path: &str,
         out: &std::path::Path,
     ) -> Result<Value, ClientError> {
-        let url = format!("{}{}", self.server, path);
-        let send_once = || {
-            self.agent
+        let send_once = |base: &str| {
+            let url = format!("{base}{path}");
+            let res = self
+                .agent
                 .get(&url)
                 .header("X-Motions-Actor", self.actor.as_str())
-                .call()
+                .call();
+            (url, res)
         };
-        let resp = match send_once() {
+        let initial_server = self.server();
+        let (url, first_res) = send_once(&initial_server);
+        let resp = match first_res {
             Ok(r) => r,
             Err(err) => match self.try_autostart() {
-                Ok(true) => send_once().map_err(|retry_err| ClientError::Unreachable {
-                    message: format!("cannot reach workbench server at {}: {retry_err}", self.server),
-                })?,
+                Ok(true) => {
+                    let retry_server = self.server();
+                    send_once(&retry_server).1.map_err(|retry_err| ClientError::Unreachable {
+                        message: format!("cannot reach workbench server at {retry_server}: {retry_err}"),
+                    })?
+                }
                 Ok(false) => {
                     return Err(ClientError::Unreachable {
-                        message: format!("cannot reach workbench server at {}: {err}", self.server),
+                        message: format!("cannot reach workbench server at {initial_server}: {err}"),
                     });
                 }
                 Err(start_err) => {
                     return Err(ClientError::Unreachable {
                         message: format!(
-                            "cannot reach workbench server at {}: {err}; auto-start failed: {start_err}",
-                            self.server
+                            "cannot reach workbench server at {initial_server}: {err}; auto-start failed: {start_err}"
                         ),
                     });
                 }
@@ -412,93 +458,100 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
-        let url = format!("{}{}", self.server, path);
         let payload = match body {
             Some(v) => v.to_string(),
             None => "{}".to_string(),
         };
-        let send_once = || match method {
-            HttpMethod::Get => {
-                let mut req = self
-                    .agent
-                    .get(&url)
-                    .header("X-Motions-Actor", self.actor.as_str())
-                    .header("Accept", "application/json");
-                for &(k, v) in query {
-                    req = req.query(k, v);
-                }
-                req.call()
-            }
-            HttpMethod::Delete => {
-                let mut req = self
-                    .agent
-                    .delete(&url)
-                    .header("X-Motions-Actor", self.actor.as_str())
-                    .header("Accept", "application/json");
-                for &(k, v) in query {
-                    req = req.query(k, v);
-                }
-                req.call()
-            }
-            HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch => {
-                let bytes = payload.as_bytes();
-                match method {
-                    HttpMethod::Post => {
-                        let mut req = self
-                            .agent
-                            .post(&url)
-                            .header("X-Motions-Actor", self.actor.as_str())
-                            .header("Accept", "application/json")
-                            .header("Content-Type", "application/json");
-                        for &(k, v) in query {
-                            req = req.query(k, v);
-                        }
-                        req.send(bytes)
+        let send_once = |base: &str| {
+            let url = format!("{base}{path}");
+            let res = match method {
+                HttpMethod::Get => {
+                    let mut req = self
+                        .agent
+                        .get(&url)
+                        .header("X-Motions-Actor", self.actor.as_str())
+                        .header("Accept", "application/json");
+                    for &(k, v) in query {
+                        req = req.query(k, v);
                     }
-                    HttpMethod::Put => {
-                        let mut req = self
-                            .agent
-                            .put(&url)
-                            .header("X-Motions-Actor", self.actor.as_str())
-                            .header("Accept", "application/json")
-                            .header("Content-Type", "application/json");
-                        for &(k, v) in query {
-                            req = req.query(k, v);
-                        }
-                        req.send(bytes)
+                    req.call()
+                }
+                HttpMethod::Delete => {
+                    let mut req = self
+                        .agent
+                        .delete(&url)
+                        .header("X-Motions-Actor", self.actor.as_str())
+                        .header("Accept", "application/json");
+                    for &(k, v) in query {
+                        req = req.query(k, v);
                     }
-                    _ => {
-                        let mut req = self
-                            .agent
-                            .patch(&url)
-                            .header("X-Motions-Actor", self.actor.as_str())
-                            .header("Accept", "application/json")
-                            .header("Content-Type", "application/json");
-                        for &(k, v) in query {
-                            req = req.query(k, v);
+                    req.call()
+                }
+                HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch => {
+                    let bytes = payload.as_bytes();
+                    match method {
+                        HttpMethod::Post => {
+                            let mut req = self
+                                .agent
+                                .post(&url)
+                                .header("X-Motions-Actor", self.actor.as_str())
+                                .header("Accept", "application/json")
+                                .header("Content-Type", "application/json");
+                            for &(k, v) in query {
+                                req = req.query(k, v);
+                            }
+                            req.send(bytes)
                         }
-                        req.send(bytes)
+                        HttpMethod::Put => {
+                            let mut req = self
+                                .agent
+                                .put(&url)
+                                .header("X-Motions-Actor", self.actor.as_str())
+                                .header("Accept", "application/json")
+                                .header("Content-Type", "application/json");
+                            for &(k, v) in query {
+                                req = req.query(k, v);
+                            }
+                            req.send(bytes)
+                        }
+                        _ => {
+                            let mut req = self
+                                .agent
+                                .patch(&url)
+                                .header("X-Motions-Actor", self.actor.as_str())
+                                .header("Accept", "application/json")
+                                .header("Content-Type", "application/json");
+                            for &(k, v) in query {
+                                req = req.query(k, v);
+                            }
+                            req.send(bytes)
+                        }
                     }
                 }
-            }
+            };
+            (url, res)
         };
 
-        let mut resp = match send_once() {
+        let initial_server = self.server();
+        let (url, first_res) = send_once(&initial_server);
+        let mut resp = match first_res {
             Ok(r) => r,
             Err(err) => match self.try_autostart() {
-                Ok(true) => send_once().map_err(|retry_err| ClientError::Unreachable {
-                    message: format!("cannot reach workbench server at {}: {retry_err}", self.server),
-                })?,
+                Ok(true) => {
+                    let retry_server = self.server();
+                    send_once(&retry_server).1.map_err(|retry_err| ClientError::Unreachable {
+                        message: format!("cannot reach workbench server at {retry_server}: {retry_err}"),
+                    })?
+                }
                 Ok(false) => {
                     return Err(ClientError::Unreachable {
-                        message: format!("cannot reach workbench server at {}: {err}", self.server),
+                        message: format!("cannot reach workbench server at {initial_server}: {err}"),
                     });
                 }
                 Err(start_err) => {
                     return Err(ClientError::Unreachable {
                         message: format!(
-                            "cannot reach workbench server at {}: {err}; auto-start failed: {start_err}",
-                            self.server
+                            "cannot reach workbench server at {initial_server}: {err}; auto-start failed: {start_err}"
                         ),
                     });
                 }
@@ -509,7 +562,7 @@ impl Client {
             .body_mut()
             .read_to_string()
             .map_err(|err| ClientError::Unreachable {
-                message: format!("failed reading response from {}: {err}", self.server),
+                message: format!("failed reading response from {url}: {err}"),
             })?;
         let parsed = if text.trim().is_empty() {
             Value::Null

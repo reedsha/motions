@@ -293,13 +293,22 @@ impl InstallTarget {
     }
 
     pub fn stdio_args(&self, client: AgentClientId) -> Vec<String> {
-        vec![
-            "mcp".to_string(),
-            "--server".to_string(),
-            self.server_url.trim().trim_end_matches('/').to_string(),
-            "--actor".to_string(),
-            client.actor_name().to_string(),
-        ]
+        if crate::autostart::parse_loopback_host_port(&self.server_url).is_some() {
+            // Omit hardcoded loopback --server so stdio `motions mcp` auto-discovers server.json.
+            vec![
+                "mcp".to_string(),
+                "--actor".to_string(),
+                client.actor_name().to_string(),
+            ]
+        } else {
+            vec![
+                "mcp".to_string(),
+                "--server".to_string(),
+                self.server_url.trim().trim_end_matches('/').to_string(),
+                "--actor".to_string(),
+                client.actor_name().to_string(),
+            ]
+        }
     }
 }
 
@@ -363,7 +372,13 @@ pub struct AgentClientStatus {
     pub config_path: String,
     pub detected: bool,
     pub installed: bool,
+    /// `true` when not installed, or when installed config points to a reachable/existing target.
+    pub healthy: bool,
     pub configured_transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
     pub supports_http: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -405,10 +420,16 @@ fn read_json_object_or_empty(path: &Path) -> Result<Map<String, Value>> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InspectedEntry {
+    transport: String,
+    target: Option<String>,
+}
+
 fn inspect_json_entry(
     client: AgentClientId,
     root: &Map<String, Value>,
-) -> Option<String> {
+) -> Option<InspectedEntry> {
     let entry = match client {
         AgentClientId::Vscode => root
             .get("servers")
@@ -427,11 +448,28 @@ fn inspect_json_entry(
             .and_then(|m| m.get("motions")),
     }?;
     let obj = entry.as_object()?;
-    if obj.contains_key("url") || obj.contains_key("serverUrl") {
-        Some("http".to_string())
-    } else {
-        Some("stdio".to_string())
+    if let Some(url) = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .and_then(Value::as_str)
+    {
+        return Some(InspectedEntry {
+            transport: "http".to_string(),
+            target: Some(url.trim().to_string()),
+        });
     }
+    let cmd = obj.get("command").and_then(|v| {
+        v.as_str().map(str::to_string).or_else(|| {
+            v.as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+    });
+    Some(InspectedEntry {
+        transport: "stdio".to_string(),
+        target: cmd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    })
 }
 
 fn build_json_entry(
@@ -568,9 +606,21 @@ fn is_toml_table_header(line: &str) -> bool {
     t.starts_with('[') && t.ends_with(']')
 }
 
-fn inspect_codex_toml(raw: &str) -> Option<String> {
+fn parse_toml_basic_string(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner.replace("\\\\", "\\").replace("\\\"", "\""));
+    }
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_string());
+    }
+    None
+}
+
+fn inspect_codex_toml(raw: &str) -> Option<InspectedEntry> {
     let mut in_motions = false;
-    let mut saw_url = false;
+    let mut saw_url: Option<String> = None;
+    let mut saw_cmd: Option<String> = None;
     let mut found = false;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -583,16 +633,27 @@ fn inspect_codex_toml(raw: &str) -> Option<String> {
             }
             continue;
         }
-        if in_motions && trimmed.starts_with("url") && trimmed.contains('=') {
-            saw_url = true;
+        if in_motions && let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if key == "url" {
+                saw_url = parse_toml_basic_string(v);
+            } else if key == "command" {
+                saw_cmd = parse_toml_basic_string(v);
+            }
         }
     }
     if !found {
         None
-    } else if saw_url {
-        Some("http".to_string())
+    } else if let Some(url) = saw_url {
+        Some(InspectedEntry {
+            transport: "http".to_string(),
+            target: Some(url),
+        })
     } else {
-        Some("stdio".to_string())
+        Some(InspectedEntry {
+            transport: "stdio".to_string(),
+            target: saw_cmd,
+        })
     }
 }
 
@@ -648,31 +709,125 @@ fn render_codex_motions_block(target: &InstallTarget) -> String {
     }
 }
 
-/// Inspects detection & connection status for every supported AI agent.
+fn command_exists_on_path(cmd: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let with_exe = if cfg!(windows) && !cmd.to_ascii_lowercase().ends_with(".exe") {
+        Some(format!("{cmd}.exe"))
+    } else {
+        None
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(cmd).is_file() {
+            return true;
+        }
+        if let Some(ref exe) = with_exe
+            && dir.join(exe).is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_loopback_mcp_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    trimmed
+        .replacen("http://localhost:", "http://127.0.0.1:", 1)
+        .replacen("http://localhost/", "http://127.0.0.1/", 1)
+}
+
+fn validate_configured_entry(
+    entry: &InspectedEntry,
+    active_server_url: Option<&str>,
+) -> (bool, Option<String>) {
+    match entry.transport.as_str() {
+        "stdio" => {
+            let Some(cmd) = entry.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return (
+                    false,
+                    Some("Configured stdio MCP entry is missing a command path.".to_string()),
+                );
+            };
+            let is_explicit_path = cmd.contains('/') || cmd.contains('\\');
+            if is_explicit_path {
+                if Path::new(cmd).is_file() {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some(format!("Configured binary not found on disk: {cmd}")),
+                    )
+                }
+            } else if command_exists_on_path(cmd) {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some(format!("Configured command '{cmd}' was not found on PATH")),
+                )
+            }
+        }
+        "http" => {
+            let Some(url) = entry.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return (
+                    false,
+                    Some("Configured HTTP MCP entry is missing a URL.".to_string()),
+                );
+            };
+            if let Some(active) = active_server_url
+                && crate::autostart::parse_loopback_host_port(url).is_some()
+            {
+                let expected = format!("{}/mcp", active.trim().trim_end_matches('/'));
+                if normalize_loopback_mcp_url(url) != normalize_loopback_mcp_url(&expected) {
+                    return (
+                        false,
+                        Some(format!(
+                            "Configured HTTP URL ({url}) does not match running server ({expected})"
+                        )),
+                    );
+                }
+            }
+            (true, None)
+        }
+        _ => (true, None),
+    }
+}
+
+/// Inspects detection, connection, and health status for every supported AI agent.
 pub fn list_client_statuses(env: &PlatformEnv) -> Vec<AgentClientStatus> {
+    list_client_statuses_for_server(env, None)
+}
+
+/// Variant of [`list_client_statuses`] that also validates loopback HTTP MCP URLs
+/// against `active_server_url`.
+pub fn list_client_statuses_for_server(
+    env: &PlatformEnv,
+    active_server_url: Option<&str>,
+) -> Vec<AgentClientStatus> {
     AgentClientId::ALL
         .iter()
         .map(|&client| {
             let path = client.config_path(env);
             let detected = client.is_detected(env);
-            let (installed, configured_transport, error) = if !path.is_file() {
-                (false, None, None)
+            let (inspected, error) = if !path.is_file() {
+                (None, None)
             } else if client == AgentClientId::Codex {
                 match fs::read_to_string(&path) {
-                    Ok(raw) => {
-                        let t = inspect_codex_toml(&raw);
-                        (t.is_some(), t, None)
-                    }
-                    Err(e) => (false, None, Some(e.to_string())),
+                    Ok(raw) => (inspect_codex_toml(&raw), None),
+                    Err(e) => (None, Some(e.to_string())),
                 }
             } else {
                 match read_json_object_or_empty(&path) {
-                    Ok(root) => {
-                        let t = inspect_json_entry(client, &root);
-                        (t.is_some(), t, None)
-                    }
-                    Err(e) => (false, None, Some(e.to_string())),
+                    Ok(root) => (inspect_json_entry(client, &root), None),
+                    Err(e) => (None, Some(e.to_string())),
                 }
+            };
+            let installed = inspected.is_some();
+            let (healthy, issue) = match &inspected {
+                Some(entry) => validate_configured_entry(entry, active_server_url),
+                None => (true, None),
             };
             AgentClientStatus {
                 id: client.as_str().to_string(),
@@ -680,12 +835,51 @@ pub fn list_client_statuses(env: &PlatformEnv) -> Vec<AgentClientStatus> {
                 config_path: path.display().to_string(),
                 detected,
                 installed,
-                configured_transport,
+                healthy,
+                configured_transport: inspected.as_ref().map(|e| e.transport.clone()),
+                configured_target: inspected.and_then(|e| e.target),
+                issue,
                 supports_http: client.supports_http(),
                 error,
             }
         })
         .collect()
+}
+
+/// Updates already-registered **loopback HTTP** MCP entries across AI agents when
+/// the server starts on a different loopback port (never touches stdio or remote URLs).
+pub fn sync_installed_http_clients(
+    env: &PlatformEnv,
+    active_server_url: &str,
+) -> Vec<AgentActionResult> {
+    let expected = format!("{}/mcp", active_server_url.trim().trim_end_matches('/'));
+    let expected_norm = normalize_loopback_mcp_url(&expected);
+    let statuses = list_client_statuses_for_server(env, Some(active_server_url));
+    let target = InstallTarget {
+        motions_bin: resolve_motions_binary(),
+        server_url: active_server_url.trim().trim_end_matches('/').to_string(),
+        transport: McpTransport::Http,
+        cli_available: false,
+    };
+    let mut results = Vec::new();
+    for st in statuses {
+        if !st.installed || st.configured_transport.as_deref() != Some("http") {
+            continue;
+        }
+        let Some(url) = st.configured_target.as_deref() else {
+            continue;
+        };
+        if crate::autostart::parse_loopback_host_port(url).is_none() {
+            continue;
+        }
+        if normalize_loopback_mcp_url(url) == expected_norm {
+            continue;
+        }
+        if let Some(client_id) = AgentClientId::parse(&st.id) {
+            results.push(install_for_client(env, client_id, &target, false));
+        }
+    }
+    results
 }
 
 /// Installs/updates `motions` MCP config for one AI agent.
@@ -1364,6 +1558,111 @@ mod tests {
         let agy_stdio = install_for_client(&env, AgentClientId::Antigravity, &stdio_target, false);
         assert!(!agy_stdio.changed);
         assert!(agy_stdio.error.is_some());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn flags_missing_stdio_binary_as_unhealthy_and_repairs_to_http() {
+        let (base, env) = temp_env("broken_stdio", TargetOs::Linux);
+        let agy_path = AgentClientId::Antigravity.config_path(&env);
+        fs::create_dir_all(agy_path.parent().unwrap()).unwrap();
+        let missing_bin = base.join("motions Workbench").join("motions.exe");
+        fs::write(
+            &agy_path,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "motions": {
+                        "command": missing_bin.display().to_string(),
+                        "args": ["mcp"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let statuses = list_client_statuses_for_server(&env, Some("http://127.0.0.1:8765"));
+        let agy = statuses.iter().find(|s| s.id == "antigravity").unwrap();
+        assert!(agy.installed);
+        assert!(!agy.healthy);
+        assert!(agy.issue.as_deref().is_some_and(|i| i.contains("not found on disk")));
+
+        let target = InstallTarget {
+            motions_bin: "motions".to_string(),
+            server_url: "http://127.0.0.1:8765".to_string(),
+            transport: McpTransport::Http,
+            cli_available: false,
+        };
+        let res = install_for_client(&env, AgentClientId::Antigravity, &target, false);
+        assert!(res.error.is_none());
+        assert!(res.changed);
+
+        let after = list_client_statuses_for_server(&env, Some("http://127.0.0.1:8765"));
+        let agy_after = after.iter().find(|s| s.id == "antigravity").unwrap();
+        assert!(agy_after.installed);
+        assert!(agy_after.healthy);
+        assert!(agy_after.issue.is_none());
+        assert_eq!(agy_after.configured_transport.as_deref(), Some("http"));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stdio_args_omits_server_for_loopback_and_keeps_for_remote() {
+        let local = InstallTarget {
+            motions_bin: "motions".to_string(),
+            server_url: "http://127.0.0.1:8765".to_string(),
+            transport: McpTransport::Stdio,
+            cli_available: true,
+        };
+        let local_args = local.stdio_args(AgentClientId::Antigravity);
+        assert!(!local_args.iter().any(|a| a == "--server"));
+        assert_eq!(local_args, vec!["mcp", "--actor", "agent:antigravity"]);
+
+        let remote = InstallTarget {
+            server_url: "http://192.168.1.50:9000".to_string(),
+            ..local
+        };
+        let remote_args = remote.stdio_args(AgentClientId::Antigravity);
+        assert_eq!(
+            remote_args,
+            vec!["mcp", "--server", "http://192.168.1.50:9000", "--actor", "agent:antigravity"]
+        );
+    }
+
+    #[test]
+    fn sync_installed_http_clients_updates_only_loopback_http_entries() {
+        let (base, env) = temp_env("sync_http", TargetOs::Linux);
+        let agy_path = AgentClientId::Antigravity.config_path(&env);
+        let cursor_path = AgentClientId::Cursor.config_path(&env);
+        fs::create_dir_all(agy_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+
+        fs::write(
+            &agy_path,
+            r#"{"mcpServers":{"motions":{"url":"http://127.0.0.1:8765/mcp"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &cursor_path,
+            r#"{"mcpServers":{"motions":{"url":"http://192.168.1.20:8765/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let synced = sync_installed_http_clients(&env, "http://127.0.0.1:9123");
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].id, "antigravity");
+        assert!(synced[0].changed);
+
+        let agy_after: Value = serde_json::from_str(&fs::read_to_string(&agy_path).unwrap()).unwrap();
+        assert_eq!(agy_after["mcpServers"]["motions"]["url"], json!("http://127.0.0.1:9123/mcp"));
+        let cursor_after: Value =
+            serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert_eq!(
+            cursor_after["mcpServers"]["motions"]["url"],
+            json!("http://192.168.1.20:8765/mcp")
+        );
 
         let _ = fs::remove_dir_all(base);
     }
