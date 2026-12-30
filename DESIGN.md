@@ -1,6 +1,6 @@
 ---
 name: motions Local Workbench
-description: Dark-only native desktop clinical gait studio with burnt amber accents, a collapsible 224px/56px app rail, a three-view hierarchy (Testing, Training, Settings), trained-ONNX-first movement evaluation, downloadable Apache-2.0 seeing models, and a 4-tab Training Supervisor Hub (Overview with a 4-stage flowing pipeline strip & vertical-tick meters, Dataset ledger, Review labeling studio, and Models leaderboard).
+description: Dark-only native desktop clinical gait studio with burnt amber accents, a collapsible 224px/56px app rail, a three-view hierarchy (Testing, Training, Settings), trained-ONNX-first movement evaluation, downloadable Apache-2.0 seeing models, and a Hub + Drill-Down Training Supervisor Hub (Overview home with a 4-stage flowing pipeline strip & vertical-tick meters, drilling into Dataset, Review, and Models via `← Overview / [Dataset · Review · Models]`).
 colors:
   stage-charcoal: "#0c0b0a"
   stage-ink: "#eee9e2"
@@ -131,7 +131,7 @@ components:
 The `motions` workbench is a native-feeling desktop instrument for clinicians, researchers, and engineers inspecting physiotherapy and Pilates footage strictly on-device. The workbench is **dark-only**: a deep studio shell with docked split panes separated by crisp `1px` hairlines, a matte charcoal video stage, and a single warm burnt amber accent (`#8B4000` and its close shades). There are no floating rounded cards in the main workspaces — every tool, inspector, workflow step, and settings group belongs to a bounded split-pane surface.
 
 **Key Characteristics:**
-- Three-view navigation hierarchy: **Testing** (`#testing`, `Alt+1`) evaluates movement with the trained ONNX model by default, **Training** (`#training`, `Alt+2`; `#labeling` routes directly to Step 6 and `#training/<stepId>` deep-links any of the 8 steps) combines an agent-led 8-step pipeline with full-width step workspaces, direct run controls, MCP prompt handoff, and per-step human takeover, and **Settings** (`#settings`, `Alt+3`) owns preferences, MCP setup, and model registration.
+- Three-view navigation hierarchy: **Testing** (`#testing`, `Alt+1`) evaluates movement with the trained ONNX model by default, **Training** (`#training`, `Alt+2`; `#labeling` routes directly to Review and `#training/<stepId>` deep-links any step) opens on the **Overview** supervisor hub and drills into **Dataset**, **Review**, or **Models** via a two-tier `← Overview / [Dataset · Review · Models]` workspace bar, and **Settings** (`#settings`, `Alt+3`) owns preferences, MCP setup, and model registration.
 - Bounded `100dvh` desktop workstation at `>= 960px` (`html, body { height: 100%; overflow: hidden; margin: 0; }`) with graceful vertical scroll fallback below `960px`.
 - Dark-only chrome (`#121110` rail, `#171614` canvas/status bar, `#1e1c1a` docked panes/inputs, `#262421` wells/secondary buttons, `#302d29` hover); there is no theme toggle or alternate palette.
 - Collapsible left rail: full `224px` navigation at desktop widths, collapsing to a `56px` icon-only rail via `#btnToggleSidebar` or `Ctrl+B` / `Cmd+B` with persisted state.

@@ -214,6 +214,10 @@
     const goStep6 = name === "labeling";
     const allowed = new Set(["testing", "training", "settings"]);
     const target = goStep6 ? "training" : (allowed.has(name) ? name : "testing");
+    if (target === "training" && state.activeTab === "training" && updateHash && !goStep6 && state.trainingSubTab !== "overview") {
+      setTrainingSubTab("overview");
+      return;
+    }
     if (state.activeTab === "testing" && target !== "testing" && state.playing) stopPlayback();
     if (state.activeTab === "training" && target !== "training" && state.labelPlaying) stopLabelPlayback();
     state.activeTab = target;
@@ -4199,10 +4203,14 @@
 
   function renderTrainingTabs(computed) {
     const sub = state.trainingSubTab || "overview";
+    const isOverview = sub === "overview";
+    $("trWorkspaceNav")?.classList.toggle("hidden", isOverview);
+    $("trToolbarTitle")?.classList.toggle("sr-only", !isOverview);
     document.querySelectorAll("#trainingTabBar [data-tr-tab]").forEach((btn) => {
       const active = btn.dataset.trTab === sub;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", String(active));
+      btn.tabIndex = active ? 0 : -1;
     });
     document.querySelectorAll("#panel-training .tr-tab-panel").forEach((panel) => {
       const match = panel.dataset.trPanel === sub;
@@ -4499,7 +4507,7 @@
                 <button type="button" class="btn btn-secondary btn-sm" data-ws-action="close-ds-panel">Close</button>
               </div>
             </div>
-            ${buildStep2ImportForm(mode)}
+            ${buildImportFormHtml()}
           </div>`,
           after: null,
         };
@@ -4654,29 +4662,6 @@
           </div>
         </div>
         <div class="tr-ledger-frame">${tableHtml}</div>`);
-    }
-
-    // Bottom Next Action Bar
-    const nextBar = $("trDatasetNextBar");
-    if (nextBar) {
-      const msg = videos.length === 0
-        ? "Start by importing real exercise videos from at least 2 people."
-        : withDots < videos.length
-          ? `${videos.length - withDots} clip(s) still need body dots extracted.`
-          : !computed.splitHealthy
-            ? "Assign person-level Train / Val / Test splits next."
-            : computed.cards.length === 0
-              ? "Body dots and splits are ready — generate rep cards next."
-              : computed.disputed > 0
-                ? `Dataset checks pass. ${computed.disputed} disputed rep label(s) remain in Review.`
-                : "Dataset checks pass. Continue to Review to score or verify reps.";
-      const nSig = `${videos.length}|${withDots}|${computed.splitHealthy}|${computed.cards.length}|${computed.disputed}`;
-      renderIntoIfChanged(nextBar, nSig, `
-        <div class="tr-next-copy">
-          <span class="status-dot ${computed.disputed > 0 ? "warn" : (computed.cards.length > 0 && computed.splitHealthy ? "ok" : "accent")}"></span>
-          <span>${escapeHtml(msg)}</span>
-        </div>
-        <button type="button" class="btn btn-primary btn-sm" data-ws-action="goto-tr-tab" data-tr-tab-target="review">Go to Review${computed.disputed > 0 ? ` (${computed.disputed})` : ""} →</button>`);
     }
   }
 
@@ -8220,6 +8205,11 @@
     workspaceDelegationBound = true;
 
     root.addEventListener("click", (e) => {
+      if (e.target.closest("#trBackOverviewBtn")) {
+        e.preventDefault();
+        setTrainingSubTab("overview");
+        return;
+      }
       const tabBtn = e.target.closest("#trainingTabBar [data-tr-tab]");
       if (tabBtn && root.contains(tabBtn)) {
         e.preventDefault();
@@ -8276,6 +8266,25 @@
           state.selectedStageVideoId = vid;
         }
         renderTheater();
+      }
+    });
+
+    root.addEventListener("keydown", (e) => {
+      const tabBar = e.target.closest("#trainingTabBar");
+      if (!tabBar || !root.contains(tabBar)) return;
+      const tabs = Array.from(tabBar.querySelectorAll("[data-tr-tab]"));
+      const idx = tabs.indexOf(e.target.closest("[data-tr-tab]"));
+      if (idx < 0 || tabs.length === 0) return;
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const nextBtn = tabs[nextIdx];
+        setTrainingSubTab(nextBtn.dataset.trTab);
+        nextBtn.focus();
       }
     });
 

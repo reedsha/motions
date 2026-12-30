@@ -394,24 +394,30 @@
       >
         <div class="window-toolbar toolbar-training">
           <div class="toolbar-left tr-toolbar-left">
-            <h1>Training</h1>
-            <div class="tr-tab-bar" id="trainingTabBar" role="tablist" aria-label="Training workspaces">
-              <button type="button" class="tr-tab active" role="tab" id="trTabBtnOverview" data-tr-tab="overview" aria-selected="true" aria-controls="trViewOverview">
+            <h1 id="trToolbarTitle" class="tr-toolbar-title">Training</h1>
+            <div class="tr-workspace-nav hidden" id="trWorkspaceNav">
+              <button type="button" class="tr-back-btn" id="trBackOverviewBtn" title="Back to Training Overview">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M9.75 3.75 5.5 8l4.25 4.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
                 <span>Overview</span>
               </button>
-              <button type="button" class="tr-tab" role="tab" id="trTabBtnDataset" data-tr-tab="dataset" aria-selected="false" aria-controls="trViewDataset">
-                <span>Dataset</span>
-                <span class="tr-tab-num mono" id="trTabDatasetCount">0</span>
-              </button>
-              <button type="button" class="tr-tab" role="tab" id="trTabBtnReview" data-tr-tab="review" aria-selected="false" aria-controls="trViewReview">
-                <span class="status-dot warn hidden" id="trTabReviewDot" aria-hidden="true"></span>
-                <span>Review</span>
-                <span class="tr-tab-num mono" id="trTabReviewCount">0</span>
-              </button>
-              <button type="button" class="tr-tab" role="tab" id="trTabBtnModels" data-tr-tab="models" aria-selected="false" aria-controls="trViewModels">
-                <span>Models</span>
-                <span class="tr-tab-num mono" id="trTabModelsCount">0</span>
-              </button>
+              <span class="tr-nav-divider" aria-hidden="true">/</span>
+              <div class="tr-tab-bar" id="trainingTabBar" role="tablist" aria-label="Training workspaces">
+                <button type="button" class="tr-tab" role="tab" id="trTabBtnDataset" data-tr-tab="dataset" aria-selected="false" aria-controls="trViewDataset">
+                  <span>Dataset</span>
+                  <span class="tr-tab-num mono" id="trTabDatasetCount">0</span>
+                </button>
+                <button type="button" class="tr-tab" role="tab" id="trTabBtnReview" data-tr-tab="review" aria-selected="false" aria-controls="trViewReview">
+                  <span class="status-dot warn hidden" id="trTabReviewDot" aria-hidden="true"></span>
+                  <span>Review</span>
+                  <span class="tr-tab-num mono" id="trTabReviewCount">0</span>
+                </button>
+                <button type="button" class="tr-tab" role="tab" id="trTabBtnModels" data-tr-tab="models" aria-selected="false" aria-controls="trViewModels">
+                  <span>Models</span>
+                  <span class="tr-tab-num mono" id="trTabModelsCount">0</span>
+                </button>
+              </div>
             </div>
           </div>
           <div class="toolbar-actions">
@@ -436,7 +442,7 @@
           <div id="wsFeedbackRow" class="ws-feedback-row tr-feedback-row hidden" role="status"></div>
 
           <!-- TAB 1: Overview (4-Stage Flowing Pipeline + Agent Reports + Prompt Rail) -->
-          <div id="trViewOverview" class="tr-tab-panel active" role="tabpanel" aria-labelledby="trTabBtnOverview" data-tr-panel="overview">
+          <div id="trViewOverview" class="tr-tab-panel active" role="region" aria-label="Training overview" data-tr-panel="overview">
             <section class="tr-pipeline-strip" id="trPipelineStrip" aria-label="Training pipeline stages">
               <div class="tr-ps-header">
                 <div class="tr-ps-header-left">
@@ -518,7 +524,6 @@
               <div id="trDatasetPanelsMount" class="tr-dataset-panels"></div>
               <div id="trDatasetLedgerMount" class="tr-dataset-ledger-wrap"></div>
             </div>
-            <footer class="tr-next-bar" id="trDatasetNextBar"></footer>
           </div>
 
           <!-- TAB 3: Review (Full-Width Step 6 Labeling & Consensus Studio) -->
