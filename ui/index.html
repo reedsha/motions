@@ -33,7 +33,7 @@
         </button>
       </div>
 
-      <nav class="sidebar-nav" role="tablist" aria-orientation="vertical" aria-label="motions-lab views">
+      <nav class="sidebar-nav" aria-label="motions-lab views">
         <button
           type="button"
           class="tab active"
@@ -52,27 +52,45 @@
           <kbd class="nav-kbd">1</kbd>
         </button>
 
-        <button
-          type="button"
-          class="tab"
-          role="tab"
-          id="tab-btn-training"
-          data-tab="training"
-          aria-selected="false"
-          aria-controls="panel-training"
-          tabindex="-1"
-          title="Training Pipeline (Alt+2)"
-        >
-          <svg class="nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
-            <circle cx="4" cy="3.8" r="1.8" stroke="currentColor" stroke-width="1.4" />
-            <circle cx="12" cy="3.8" r="1.8" stroke="currentColor" stroke-width="1.4" />
-            <circle cx="8" cy="12.2" r="1.8" stroke="currentColor" stroke-width="1.4" />
-            <path d="M5.3 5.2 7 10.3M10.7 5.2 9 10.3M5.8 3.8h4.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-          </svg>
-          <span class="tab-label">Training</span>
-          <span class="nav-live-dot hidden" id="sidebarTrainingLiveDot" aria-label="Agent active" title="Agent active"></span>
-          <span class="nav-badge" id="sidebarTrainingBadge">0/8</span>
-        </button>
+        <div class="sidebar-nav-group" id="sidebarTrainingGroup">
+          <div class="sidebar-tab-row" id="sidebarTrainingRow">
+            <button
+              type="button"
+              class="tab"
+              role="tab"
+              id="tab-btn-training"
+              data-tab="training"
+              aria-selected="false"
+              aria-controls="panel-training"
+              tabindex="-1"
+              title="Training Overview (Alt+2)"
+            >
+              <svg class="nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                <circle cx="4" cy="3.8" r="1.8" stroke="currentColor" stroke-width="1.4" />
+                <circle cx="12" cy="3.8" r="1.8" stroke="currentColor" stroke-width="1.4" />
+                <circle cx="8" cy="12.2" r="1.8" stroke="currentColor" stroke-width="1.4" />
+                <path d="M5.3 5.2 7 10.3M10.7 5.2 9 10.3M5.8 3.8h4.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+              <span class="tab-label">Training</span>
+              <span class="nav-live-dot hidden" id="sidebarTrainingLiveDot" aria-label="Agent active" title="Agent active"></span>
+              <span class="nav-badge" id="sidebarTrainingBadge">0/8</span>
+            </button>
+            <button
+              type="button"
+              id="btnToggleTrainingSteps"
+              class="sidebar-chevron-btn"
+              aria-expanded="true"
+              aria-controls="sidebarTrainingSteps"
+              aria-label="Toggle 8 training steps"
+              title="Show or hide all 8 training steps"
+            >
+              <svg class="icon sidebar-chevron-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="m6 4 4 4-4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+          <div id="sidebarTrainingSteps" class="sidebar-subnav" role="list" aria-label="8 training pipeline steps"></div>
+        </div>
 
         <button
           type="button"
@@ -403,24 +421,23 @@
                 <span>Overview</span>
               </button>
               <span class="tr-nav-divider" aria-hidden="true">/</span>
-              <div class="tr-tab-bar" id="trainingTabBar" role="tablist" aria-label="Training workspaces">
-                <button type="button" class="tr-tab" role="tab" id="trTabBtnDataset" data-tr-tab="dataset" aria-selected="false" aria-controls="trViewDataset">
-                  <span>Dataset</span>
-                  <span class="tr-tab-num mono" id="trTabDatasetCount">0</span>
+              <div class="tr-step-crumb" id="trStepCrumb">
+                <span class="tr-step-crumb-stage mono" id="trCrumbStage">01 · Inputs</span>
+                <span class="tr-nav-divider" aria-hidden="true">·</span>
+                <span class="tr-step-crumb-title" id="trCrumbStep">Step 1 of 8 · Seeing Model</span>
+              </div>
+              <div class="tr-step-pager" role="group" aria-label="Step navigation">
+                <button type="button" class="tr-pager-btn" id="trPrevStepBtn" title="Previous step" aria-label="Previous step">
+                  <svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.75 3.75 5.5 8l4.25 4.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
                 </button>
-                <button type="button" class="tr-tab" role="tab" id="trTabBtnReview" data-tr-tab="review" aria-selected="false" aria-controls="trViewReview">
-                  <span class="status-dot warn hidden" id="trTabReviewDot" aria-hidden="true"></span>
-                  <span>Review</span>
-                  <span class="tr-tab-num mono" id="trTabReviewCount">0</span>
-                </button>
-                <button type="button" class="tr-tab" role="tab" id="trTabBtnModels" data-tr-tab="models" aria-selected="false" aria-controls="trViewModels">
-                  <span>Models</span>
-                  <span class="tr-tab-num mono" id="trTabModelsCount">0</span>
+                <button type="button" class="tr-pager-btn" id="trNextStepBtn" title="Next step" aria-label="Next step">
+                  <svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.25 3.75 10.5 8l-4.25 4.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
                 </button>
               </div>
             </div>
           </div>
           <div class="toolbar-actions">
+            <button type="button" id="wsTakeoverPill" class="badge accent hidden" title="Click to turn off manual takeover on all steps"></button>
             <button type="button" id="trAgentStatusBtn" class="btn btn-secondary btn-sm tr-agent-pill" title="View AI agent connection and tools">
               <span class="status-dot connecting" id="trAgentStatusDot" aria-hidden="true"></span>
               <span id="trAgentStatusText">Connecting…</span>
@@ -441,15 +458,15 @@
           <div id="stepJobStrip" class="step-job-strip hidden" aria-live="polite"></div>
           <div id="wsFeedbackRow" class="ws-feedback-row tr-feedback-row hidden" role="status"></div>
 
-          <!-- TAB 1: Overview (4-Stage Flowing Pipeline + Agent Reports + Prompt Rail) -->
+          <!-- OVERVIEW: 4-Stage Pipeline Strip mapping all 8 real steps inline + Agent Reports + Prompt Rail -->
           <div id="trViewOverview" class="tr-tab-panel active" role="region" aria-label="Training overview" data-tr-panel="overview">
-            <section class="tr-pipeline-strip" id="trPipelineStrip" aria-label="Training pipeline stages">
+            <section class="tr-pipeline-strip" id="trPipelineStrip" aria-label="Training pipeline stages and steps">
               <div class="tr-ps-header">
                 <div class="tr-ps-header-left">
-                  <span class="tr-ps-kicker">Training Pipeline</span>
-                  <span class="badge accent mono" id="trOverallPill">0% overall</span>
+                  <span class="tr-ps-kicker">Training Pipeline · 4 Stages · 8 Steps</span>
+                  <span class="badge accent mono" id="trOverallPill">0 / 8 steps · Stage 1 active</span>
                 </div>
-                <span class="tr-ps-hint">Click any stage to open its workspace</span>
+                <span class="tr-ps-hint">Click any stage or numbered step below, or jump from the left sidebar</span>
               </div>
               <div class="tr-pipeline-flow" id="trPipelineFlow"></div>
             </section>
@@ -503,42 +520,39 @@
                     <div class="tr-manual-row" id="trDirectActionsMount"></div>
                   </div>
                 </div>
-
-                <div class="tr-checks-wrap" id="trAllChecksWrap">
-                  <button type="button" id="btnTrToggleChecks" class="tr-checks-toggle" aria-expanded="false" aria-controls="trAllChecksList">
-                    <span>All 8 pipeline checks <span class="mono tr-checks-count" id="trAllChecksCount">(0/8)</span></span>
-                    <svg class="icon tr-checks-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="m6 4 4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                  </button>
-                  <div id="trAllChecksList" class="tr-checks-list hidden"></div>
-                </div>
               </aside>
             </div>
           </div>
 
-          <!-- TAB 2: Dataset (Tick Readiness Band + Collapsible Panels + Full-Width Ledger) -->
-          <div id="trViewDataset" class="tr-tab-panel" role="tabpanel" aria-labelledby="trTabBtnDataset" data-tr-panel="dataset" hidden>
-            <section class="tr-tick-band" id="trDatasetTickBand" aria-label="Dataset readiness meters"></section>
-            <div class="tr-panel-scroll" id="trDatasetScroll">
-              <div id="trDatasetPanelsMount" class="tr-dataset-panels"></div>
-              <div id="trDatasetLedgerMount" class="tr-dataset-ledger-wrap"></div>
-            </div>
-          </div>
+          <!-- STEP SCREEN: Dedicated workspace for any of the 8 real steps -->
+          <div id="trViewStep" class="tr-tab-panel" role="region" aria-label="Training step workspace" data-tr-panel="step" hidden>
+            <div id="pipelineStage" class="pipeline-stage-canvas" data-station="seeing_model">
+              <header class="step-ws-head">
+                <div class="step-ws-head-top">
+                  <div class="step-ws-title-block">
+                    <div class="step-ws-eyebrow-row">
+                      <span id="stageStepKicker" class="step-ws-kicker">STEP 1 OF 8 · 01 · INPUTS</span>
+                      <span id="outputNodePill" class="badge neutral">Not started</span>
+                    </div>
+                    <h2 id="outputNodeTitle">Choose a seeing model</h2>
+                  </div>
+                  <div id="theaterActions" class="inline-actions step-ws-actions"></div>
+                </div>
+                <p id="stageStepSub" class="step-ws-purpose"></p>
+                <div class="step-ws-status-row">
+                  <span id="wsStepStatusDot" class="status-dot hidden" aria-hidden="true"></span>
+                  <span id="wsStepStatusText" class="step-ws-status-text"></span>
+                  <span id="wsPrereqJump" class="step-ws-prereq-jump"></span>
+                </div>
+                <div id="agentHandoffPanel" class="agent-handoff-panel hidden"></div>
+              </header>
 
-          <!-- TAB 3: Review (Full-Width Step 6 Labeling & Consensus Studio) -->
-          <div id="trViewReview" class="tr-tab-panel" role="tabpanel" aria-labelledby="trTabBtnReview" data-tr-panel="review" hidden>
-            <header class="tr-review-head">
-              <div class="tr-review-head-copy">
-                <h2>Rep Labeling &amp; Consensus</h2>
-                <span id="trReviewStatusText" class="tr-review-status">AI reviewers score each rep against its exercise checklist while code checks measurements.</span>
-              </div>
-              <div class="inline-actions" id="trReviewActions"></div>
-            </header>
-            <div id="trReviewHandoffMount" class="agent-handoff-panel tr-review-handoff hidden"></div>
-            <div class="tr-panel-scroll" id="trReviewScroll">
-              <!-- Mounted Step 6 (Labels) full review studio — preserves all IDs verbatim -->
-              <div id="step6LabelingStage" class="step6-labeling-stage" aria-label="Rep labeling and consensus review">
+              <div id="stepManualBox" class="step-takeover-panel hidden"></div>
+
+              <div id="stepWorkspaceScroll" class="step-ws-scroll">
+                <div id="theaterBody" class="step-ws-body"></div>
+                <!-- Mounted Step 6 (Rep Labels) full review studio — preserves all IDs verbatim -->
+                <div id="step6LabelingStage" class="step6-labeling-stage hidden" aria-label="Rep labeling and consensus review">
                 <div id="step6QueueView">
                   <div class="step6-summary-band">
                     <div class="ws-kpi-cell">
@@ -720,20 +734,11 @@
                     </aside>
                   </div>
                 </div>
-                <div id="step6FooterNavMount" class="hidden"></div>
               </div>
+              <div id="step6FooterNavMount" class="hidden"></div>
             </div>
           </div>
-
-          <!-- TAB 4: Models (Active Champion Bundle + Leaderboard + Run History) -->
-          <div id="trViewModels" class="tr-tab-panel" role="tabpanel" aria-labelledby="trTabBtnModels" data-tr-panel="models" hidden>
-            <section class="tr-bundle-band" id="trModelsBundleBand" aria-label="Active trained bundle"></section>
-            <div class="tr-panel-scroll" id="trModelsScroll">
-              <div id="trModelsOptionsMount" class="tr-models-options"></div>
-              <div id="trModelsLeaderboardMount" class="tr-models-section"></div>
-              <div id="trModelsRunsMount" class="tr-models-section"></div>
-            </div>
-          </div>
+        </div>
 
           <!-- Polished slide-over Activity & Job Log drawer (self-contained, conflict-free with Agent Tools) -->
           <aside class="studio-drawer" id="activityDrawer" aria-label="Live agent activity and job log" aria-hidden="true">
@@ -873,6 +878,21 @@
               </label>
               <button type="button" id="btnRunCalibration" class="btn btn-primary btn-sm">Run Calibration</button>
             </div>
+          </aside>
+
+          <!-- Slide-over Clip & Skeleton Inspector drawer (opened from Step 2 Videos or Step 3 Body Dots) -->
+          <aside class="studio-drawer studio-drawer-wide" id="clipInspectorDrawer" aria-label="Clip and skeleton inspector" aria-hidden="true">
+            <div class="studio-drawer-head">
+              <div class="monitor-title-group">
+                <h2 id="clipInspectorTitle">Clip Preview</h2>
+                <span class="badge neutral" id="clipInspectorBadge">Video</span>
+              </div>
+              <button type="button" id="btnCloseClipInspector" class="icon-btn" title="Close inspector (Esc)" aria-label="Close inspector">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+              </button>
+            </div>
+            <div class="studio-drawer-scroll" id="clipInspectorBody"></div>
+            <div class="clip-inspector-footer hidden" id="clipInspectorFooter"></div>
           </aside>
         </div>
         <!-- Hidden legacy anchors kept clean for zero JS errors -->

@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::cmp::Ordering;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
@@ -51,15 +52,133 @@ fn is_workbench_healthy(server_url: &str) -> bool {
     fetch_health(server_url).is_some()
 }
 
-fn discover_running_server_url(data_dir: &Path) -> Option<String> {
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let stripped = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = stripped.split('+').next()?.trim();
+    if without_build.is_empty() {
+        return None;
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let prerelease = match pre {
+        Some(p) if !p.trim().is_empty() => p.split('.').map(ToOwned::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (Some(va), Some(vb)) = (parse_semver(a), parse_semver(b)) else {
+        return a.trim().cmp(b.trim());
+    };
+    match (va.major, va.minor, va.patch).cmp(&(vb.major, vb.minor, vb.patch)) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    match (va.prerelease.is_empty(), vb.prerelease.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (ia, ib) in va.prerelease.iter().zip(vb.prerelease.iter()) {
+                if ia == ib {
+                    continue;
+                }
+                match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => return na.cmp(&nb),
+                    (Ok(_), Err(_)) => return Ordering::Less,
+                    (Err(_), Ok(_)) => return Ordering::Greater,
+                    (Err(_), Err(_)) => return ia.cmp(ib),
+                }
+            }
+            va.prerelease.len().cmp(&vb.prerelease.len())
+        }
+    }
+}
+
+fn is_newer_version(current: &str, candidate: &str) -> bool {
+    compare_versions(candidate, current) == Ordering::Greater
+}
+
+fn should_restart_server_for_upgrade(health: &Value, app_version: &str) -> bool {
+    let active_jobs = health
+        .pointer("/counts/active_jobs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if active_jobs > 0 {
+        return false;
+    }
+    let server_ver = health.get("version").and_then(Value::as_str).unwrap_or("");
+    if !server_ver.is_empty() && is_newer_version(server_ver, app_version) {
+        return true;
+    }
+    let bin_path = health
+        .get("bin_path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !bin_path.is_empty()
+        && (bin_path.ends_with(" (deleted)") || !Path::new(bin_path).is_file())
+    {
+        return true;
+    }
+    false
+}
+
+fn try_restart_stale_server(url: &str, health: &Value, app_version: &str) -> Option<String> {
+    if !should_restart_server_for_upgrade(health, app_version) {
+        return Some(url.to_string());
+    }
+    let old_pid = health.get("pid").and_then(Value::as_u64);
+    let _ = request_graceful_shutdown(url);
+    let deadline = Instant::now() + Duration::from_millis(3500);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        match fetch_health(url) {
+            None => return None,
+            Some(new_h) => {
+                let new_pid = new_h.get("pid").and_then(Value::as_u64);
+                if new_pid != old_pid && !should_restart_server_for_upgrade(&new_h, app_version) {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    Some(url.to_string())
+}
+
+fn discover_running_server(data_dir: &Path) -> Option<(String, Value)> {
     let path = data_dir.join("server.json");
     let raw = fs::read_to_string(&path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let url = val.get("url").and_then(Value::as_str)?.trim().to_string();
-    if !url.is_empty() && is_workbench_healthy(&url) {
-        return Some(url);
+    if !url.is_empty()
+        && let Some(health) = fetch_health(&url)
+    {
+        return Some((url, health));
     }
-    // Stale server record from a crashed process — remove safely if PID matches.
+    // Stale server record from a crashed process — remove safely.
     let _ = fs::remove_file(&path);
     None
 }
@@ -278,11 +397,18 @@ fn main() {
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             let data_dir = resolve_shared_data_dir(raw_data_dir);
             let default_url = format!("http://127.0.0.1:{DEFAULT_PORT}");
-            let server_url = if let Some(discovered) = discover_running_server_url(&data_dir) {
-                discovered
-            } else if is_workbench_healthy(&default_url) {
-                default_url
+            let app_version = env!("CARGO_PKG_VERSION");
+            let reused_url = if let Some((discovered, health)) = discover_running_server(&data_dir) {
+                try_restart_stale_server(&discovered, &health, app_version)
+            } else if let Some(health) = fetch_health(&default_url) {
+                try_restart_stale_server(&default_url, &health, app_version)
             } else {
+                None
+            };
+            let server_url = if let Some(url) = reused_url {
+                url
+            } else {
+                let _ = fs::remove_file(data_dir.join("server.json"));
                 let port = pick_loopback_port(DEFAULT_PORT)
                     .map_err(|e| std::io::Error::other(e))?;
                 let workbench_bin = find_workbench_bin()

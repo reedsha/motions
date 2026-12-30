@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <!-- Close only motions-lab's own executables; never match generic ffmpeg.exe/ffprobe.exe by name. -->
+    <util:CloseApplication
+      Id="CloseMotionsDesktop"
+      Target="motions-desktop.exe"
+      CloseMessage="yes"
+      ElevatedCloseMessage="yes"
+      TerminateProcess="0"
+      RebootPrompt="no"
+      Timeout="3"
+      Sequence="1" />
+    <util:CloseApplication
+      Id="CloseMotionsWorkbench"
+      Target="motions-workbench.exe"
+      CloseMessage="yes"
+      ElevatedCloseMessage="yes"
+      TerminateProcess="0"
+      RebootPrompt="no"
+      Timeout="2"
+      Sequence="2" />
+
+    <!-- Anchor component so light.exe links this fragment and its CloseApplication rows. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="MotionsCloseAppsMarker" Guid="*">
+        <RegistryValue
+          Root="HKMU"
+          Key="Software\motions\motions-lab"
+          Name="CloseAppsHook"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

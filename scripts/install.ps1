@@ -12,6 +12,39 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Install-FileSafe {
+  param(
+    [string]$Src,
+    [string]$Dst
+  )
+  try {
+    Copy-Item $Src $Dst -Force -ErrorAction Stop
+  } catch {
+    $Old = "$Dst.old"
+    if (Test-Path $Old) {
+      Remove-Item $Old -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $Dst) {
+      Move-Item $Dst $Old -Force -ErrorAction Stop
+    }
+    Copy-Item $Src $Dst -Force -ErrorAction Stop
+  }
+}
+
+function Resolve-MotionsDataDir {
+  $Preferred = Join-Path $env:APPDATA "org.motions.lab"
+  if (Test-Path (Join-Path $Preferred "project_index.json")) {
+    return $Preferred
+  }
+  foreach ($LegacyName in @("org.motions.workbench", "motions")) {
+    $Legacy = Join-Path $env:APPDATA $LegacyName
+    if (Test-Path (Join-Path $Legacy "project_index.json")) {
+      return $Legacy
+    }
+  }
+  return $Preferred
+}
+
 $InstallDir = Join-Path $env:LOCALAPPDATA "motions\bin"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
@@ -19,9 +52,9 @@ if ($FromSource) {
   $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
   $RepoRoot = Split-Path -Parent $ScriptDir
   cargo build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --release -p motions-cli
-  Copy-Item (Join-Path $RepoRoot "target\release\motions.exe") (Join-Path $InstallDir "motions.exe") -Force
+  Install-FileSafe -Src (Join-Path $RepoRoot "target\release\motions.exe") -Dst (Join-Path $InstallDir "motions.exe")
   Get-ChildItem -Path (Join-Path $RepoRoot "target\release") -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
-    Copy-Item $_.FullName (Join-Path $InstallDir $_.Name) -Force
+    Install-FileSafe -Src $_.FullName -Dst (Join-Path $InstallDir $_.Name)
   }
 } else {
   $Repo = $env:MOTIONS_REPO
@@ -43,31 +76,34 @@ if ($FromSource) {
   }
 
   $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("motions-install-" + [System.Guid]::NewGuid().ToString("N"))
-  New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
+  $ExtractDir = Join-Path $TempDir "extract"
+  New-Item -ItemType Directory -Force -Path $TempDir, $ExtractDir | Out-Null
   try {
     $ZipPath = Join-Path $TempDir $Archive
     Write-Host "Downloading $Url..."
     Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
-    Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
-    $MotionsExe = Join-Path $TempDir "motions.exe"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $ExtractDir)
+    $MotionsExe = Join-Path $ExtractDir "motions.exe"
     if (-not (Test-Path $MotionsExe)) {
       throw "Release archive did not contain motions.exe."
     }
-    Copy-Item $MotionsExe (Join-Path $InstallDir "motions.exe") -Force
-    Get-ChildItem -Path $TempDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
-      Copy-Item $_.FullName (Join-Path $InstallDir $_.Name) -Force
+    Install-FileSafe -Src $MotionsExe -Dst (Join-Path $InstallDir "motions.exe")
+    Get-ChildItem -Path $ExtractDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | ForEach-Object {
+      Install-FileSafe -Src $_.FullName -Dst (Join-Path $InstallDir $_.Name)
     }
-    $WorkbenchExe = Join-Path $TempDir "motions-workbench.exe"
+    $WorkbenchExe = Join-Path $ExtractDir "motions-workbench.exe"
     if (Test-Path $WorkbenchExe) {
-      Copy-Item $WorkbenchExe (Join-Path $InstallDir "motions-workbench.exe") -Force
+      Install-FileSafe -Src $WorkbenchExe -Dst (Join-Path $InstallDir "motions-workbench.exe")
     }
     # Install bundled ffmpeg/ffprobe into shared user data bin/ so they never shadow system PATH.
-    $DataBinDir = Join-Path $env:APPDATA "org.motions.lab\bin"
+    $DataDir = Resolve-MotionsDataDir
+    $DataBinDir = Join-Path $DataDir "bin"
     foreach ($Tool in @("ffmpeg.exe", "ffprobe.exe")) {
-      $ToolSrc = Join-Path $TempDir $Tool
+      $ToolSrc = Join-Path $ExtractDir $Tool
       if (Test-Path $ToolSrc) {
         New-Item -ItemType Directory -Force -Path $DataBinDir | Out-Null
-        Copy-Item $ToolSrc (Join-Path $DataBinDir $Tool) -Force
+        Install-FileSafe -Src $ToolSrc -Dst (Join-Path $DataBinDir $Tool)
       }
     }
   } finally {

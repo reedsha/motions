@@ -34,14 +34,39 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+install_atomic() {
+  local src="$1"
+  local dst="$2"
+  local tmp="${dst}.tmp.$$"
+  cp "$src" "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+resolve_data_dir() {
+  local root="$1"
+  local preferred="${root}/org.motions.lab"
+  if [[ -f "${preferred}/project_index.json" ]]; then
+    echo "$preferred"
+    return
+  fi
+  local legacy
+  for legacy in org.motions.workbench motions; do
+    if [[ -f "${root}/${legacy}/project_index.json" ]]; then
+      echo "${root}/${legacy}"
+      return
+    fi
+  done
+  echo "$preferred"
+}
+
 mkdir -p "$INSTALL_DIR"
 
 if [[ "$FROM_SOURCE" -eq 1 ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
   cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p motions-cli
-  cp "$REPO_ROOT/target/release/motions" "$INSTALL_DIR/motions"
-  chmod +x "$INSTALL_DIR/motions"
+  install_atomic "$REPO_ROOT/target/release/motions" "$INSTALL_DIR/motions"
 else
   REPO="${MOTIONS_REPO:-}"
   if [[ -z "$REPO" ]] && command -v git >/dev/null 2>&1; then
@@ -95,23 +120,21 @@ else
     echo "Release archive did not contain a 'motions' binary." >&2
     exit 1
   fi
-  cp "${TMPDIR_INSTALL}/motions" "$INSTALL_DIR/motions"
-  chmod +x "$INSTALL_DIR/motions"
+  install_atomic "${TMPDIR_INSTALL}/motions" "$INSTALL_DIR/motions"
   if [[ -f "${TMPDIR_INSTALL}/motions-workbench" ]]; then
-    cp "${TMPDIR_INSTALL}/motions-workbench" "$INSTALL_DIR/motions-workbench"
-    chmod +x "$INSTALL_DIR/motions-workbench"
+    install_atomic "${TMPDIR_INSTALL}/motions-workbench" "$INSTALL_DIR/motions-workbench"
   fi
   # Install bundled ffmpeg/ffprobe into shared user data bin/ so they never shadow system PATH.
   if [[ "$OS" == "Darwin" ]]; then
-    DATA_BIN_DIR="${HOME}/Library/Application Support/org.motions.lab/bin"
+    DATA_ROOT="${HOME}/Library/Application Support"
   else
-    DATA_BIN_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/org.motions.lab/bin"
+    DATA_ROOT="${XDG_DATA_HOME:-${HOME}/.local/share}"
   fi
+  DATA_BIN_DIR="$(resolve_data_dir "$DATA_ROOT")/bin"
   for TOOL in ffmpeg ffprobe; do
     if [[ -f "${TMPDIR_INSTALL}/${TOOL}" ]]; then
       mkdir -p "$DATA_BIN_DIR"
-      cp "${TMPDIR_INSTALL}/${TOOL}" "${DATA_BIN_DIR}/${TOOL}"
-      chmod +x "${DATA_BIN_DIR}/${TOOL}"
+      install_atomic "${TMPDIR_INSTALL}/${TOOL}" "${DATA_BIN_DIR}/${TOOL}"
     fi
   done
 fi

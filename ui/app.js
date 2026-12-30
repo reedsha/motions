@@ -51,6 +51,7 @@
     activityConnected: false,
     activityReconnectTimer: null,
     activityReconnectDelayMs: 500,
+    updateRestartPending: false,
     activeJobs: {},
     watchedJobId: null,
     recentStepActivity: {},
@@ -89,6 +90,7 @@
     bundleVerifyBusy: false,
     bundleLoadBusy: false,
     trainingSubTab: "overview",
+    sidebarTrainingExpanded: true,
     trPromptPreset: null,
     trChecksExpanded: false,
     trDatasetPanel: null,
@@ -99,6 +101,11 @@
     trModelsEditMode: false,
     trReviewHandoffOpen: false,
     dotsPreview: { videoId: null, table: null, summary: null },
+    dotsSummariesByVideo: {},
+    clipInspector: { open: false, mode: "video", videoId: null },
+    autoSeekedForVideoId: null,
+    step2ExerciseFilter: "all",
+    step2SplitFilter: "all",
     confirmActionKey: null,
     confirmActionTimer: null,
     repGalleryFilter: "all",
@@ -155,6 +162,43 @@
   applySidebarCollapsed(readStoredSidebarCollapsed(), false);
   const btnToggleSidebar = $("btnToggleSidebar");
   if (btnToggleSidebar) btnToggleSidebar.addEventListener("click", toggleSidebar);
+
+  const SIDEBAR_TRAINING_STEPS_KEY = "motions-sidebar-training-steps";
+
+  function readStoredSidebarTrainingExpanded() {
+    try {
+      return localStorage.getItem(SIDEBAR_TRAINING_STEPS_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  }
+
+  function applySidebarTrainingExpanded(expanded, persist = false) {
+    const on = Boolean(expanded);
+    state.sidebarTrainingExpanded = on;
+    const list = $("sidebarTrainingSteps");
+    if (list) list.classList.toggle("hidden", !on);
+    const btn = $("btnToggleTrainingSteps");
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(on));
+      btn.title = on ? "Hide 8 training steps" : "Show all 8 training steps";
+      btn.setAttribute("aria-label", on ? "Collapse 8 training steps" : "Expand 8 training steps");
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(SIDEBAR_TRAINING_STEPS_KEY, String(on));
+      } catch {
+        // Ignore storage failures.
+      }
+    }
+  }
+
+  applySidebarTrainingExpanded(readStoredSidebarTrainingExpanded(), false);
+  $("btnToggleTrainingSteps")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    applySidebarTrainingExpanded(!state.sidebarTrainingExpanded, true);
+  });
 
   // ==================== TOASTS ====================
   function showToast(message, tone = "info") {
@@ -219,28 +263,35 @@
       return;
     }
     if (state.activeTab === "testing" && target !== "testing" && state.playing) stopPlayback();
-    if (state.activeTab === "training" && target !== "training" && state.labelPlaying) stopLabelPlayback();
+    if (state.activeTab === "training" && target !== "training") {
+      if (state.labelPlaying) stopLabelPlayback();
+      if (state.clipInspector?.open) setClipInspectorOpen(false);
+    }
     state.activeTab = target;
     const hashStep = normalizeTrainingStepFromHash(location.hash);
     if (goStep6) {
       state.followLiveStage = false;
       state.selectedStationId = "labels";
-      state.trainingSubTab = "review";
+      state.trainingSubTab = "step";
     } else if (target === "training" && hashStep && updateHash === false) {
       state.followLiveStage = false;
-      if (hashStep === "overview" || hashStep === "dataset" || hashStep === "models") {
-        state.trainingSubTab = hashStep;
+      if (hashStep === "overview") {
+        state.trainingSubTab = "overview";
+      } else if (hashStep === "dataset") {
+        const dsIds = ["seeing_model", "videos", "dots", "splits", "reps"];
+        const steps = getStepsForRender();
+        state.selectedStationId = dsIds.find((id) => !steps.find((s) => s.id === id)?.done) || "videos";
+        state.trainingSubTab = "step";
+      } else if (hashStep === "models") {
+        const runs = state.trainingRuns || [];
+        state.selectedStationId = runs.length > 0 && !state.bundleLoaded ? "bundle" : "trained";
+        state.trainingSubTab = "step";
       } else {
         state.selectedStationId = hashStep;
-        if (hashStep === "labels") state.trainingSubTab = "review";
-        else if (hashStep === "trained" || hashStep === "bundle") state.trainingSubTab = "models";
-        else {
-          state.trainingSubTab = "dataset";
-          if (hashStep === "seeing_model") state.trDatasetPanel = "model";
-          else if (hashStep === "videos") state.trDatasetPanel = "import";
-          else state.trDatasetPanel = "prep";
-        }
+        state.trainingSubTab = "step";
       }
+    } else if (target === "training" && updateHash) {
+      state.trainingSubTab = "overview";
     }
     const shell = $("appShell");
     if (shell) shell.dataset.view = target;
@@ -257,11 +308,12 @@
       panel.hidden = !isMatch;
     });
     if (updateHash) {
-      const hashTarget = target === "training" && state.trainingSubTab && state.trainingSubTab !== "overview"
-        ? `#training/${state.trainingSubTab}`
+      const hashTarget = target === "training" && state.trainingSubTab === "step" && state.selectedStationId
+        ? `#training/${state.selectedStationId}`
         : `#${target}`;
       if (location.hash !== hashTarget) history.replaceState(null, "", hashTarget);
     }
+    renderSidebarTrainingSteps();
     if (target === "training") {
       fetchPipelineStatus();
       fetchAgentLog();
@@ -1332,7 +1384,7 @@
       modelNameEl.textContent = activeModel ? activeModel.model_id : "None";
       modelNameEl.title = activeModel ? (activeModel.name || activeModel.model_id) : "No seeing model registered";
     }
-    if (trainingBadgeEl) trainingBadgeEl.textContent = pSteps.length > 0 ? `${pDone}/${pSteps.length}` : `${doneCount}/5`;
+    if (trainingBadgeEl) trainingBadgeEl.textContent = pSteps.length > 0 ? `${pDone}/${pSteps.length}` : `${doneCount}/${STEP_ORDER.length}`;
     if (labelBadgeEl) labelBadgeEl.textContent = String(labels.length);
 
     setStepVisual(1, step1Done, currentStep, step1Done ? activeModel.model_id : "Not registered");
@@ -3571,7 +3623,12 @@
 
   // ---------- Training: Agent-Operated Mode, Drawers & Inline Manual Mode ----------
   function syncStudioBackdrop() {
-    const anyOpen = Boolean(state.activityDrawerOpen || state.showTechDetails || state.calibrationDrawerOpen);
+    const anyOpen = Boolean(
+      state.activityDrawerOpen ||
+      state.showTechDetails ||
+      state.calibrationDrawerOpen ||
+      state.clipInspector?.open
+    );
     const backdrop = $("studioDrawerBackdrop");
     if (backdrop) {
       backdrop.classList.toggle("is-visible", anyOpen);
@@ -3586,6 +3643,7 @@
       applyTechDetailsToggle();
     }
     if (state.calibrationDrawerOpen) setCalibrationDrawerOpen(false);
+    if (state.clipInspector?.open) setClipInspectorOpen(false);
   }
 
   $("studioDrawerBackdrop")?.addEventListener("click", closeAllStudioDrawers);
@@ -3670,6 +3728,7 @@
         $("calibrationDrawer")?.classList.remove("is-open");
         $("calibrationDrawer")?.setAttribute("aria-hidden", "true");
       }
+      if (state.clipInspector?.open) setClipInspectorOpen(false);
     }
     syncStudioBackdrop();
     renderCalibration();
@@ -3706,6 +3765,7 @@
         $("calibrationDrawer")?.classList.remove("is-open");
         $("calibrationDrawer")?.setAttribute("aria-hidden", "true");
       }
+      if (state.clipInspector?.open) setClipInspectorOpen(false);
     }
     syncStudioBackdrop();
   }
@@ -3763,6 +3823,7 @@
         $("btnToggleTechDetails")?.setAttribute("aria-pressed", "false");
         $("btnToggleTechDetails")?.classList.remove("is-following");
       }
+      if (state.clipInspector?.open) setClipInspectorOpen(false);
       refreshCalibration();
     }
     syncStudioBackdrop();
@@ -3770,6 +3831,67 @@
 
   $("btnToggleCalibration")?.addEventListener("click", () => setCalibrationDrawerOpen(!state.calibrationDrawerOpen));
   $("btnCloseCalibration")?.addEventListener("click", () => setCalibrationDrawerOpen(false));
+  $("btnCloseClipInspector")?.addEventListener("click", () => setClipInspectorOpen(false));
+
+  function pauseClipInspectorMedia() {
+    ["inspectorVideo", "wsDotsVideo"].forEach((id) => {
+      const v = $(id);
+      if (v && typeof v.pause === "function") {
+        try { v.pause(); } catch {}
+      }
+    });
+  }
+
+  function setClipInspectorOpen(open) {
+    const next = Boolean(open);
+    if (!next) pauseClipInspectorMedia();
+    state.clipInspector.open = next;
+    const drawer = $("clipInspectorDrawer");
+    if (drawer) {
+      drawer.classList.toggle("is-open", next);
+      drawer.setAttribute("aria-hidden", String(!next));
+    }
+    if (next) {
+      if (state.activityDrawerOpen) {
+        state.activityDrawerOpen = false;
+        $("activityDrawer")?.classList.remove("is-open");
+        $("activityDrawer")?.setAttribute("aria-hidden", "true");
+        $("activityPillBtn")?.setAttribute("aria-expanded", "false");
+        $("activityPillBtn")?.classList.remove("is-open");
+      }
+      if (state.showTechDetails) {
+        state.showTechDetails = false;
+        $("panel-training")?.classList.remove("show-tech-details");
+        $("techDetailsPanel")?.classList.remove("is-open");
+        $("techDetailsPanel")?.setAttribute("aria-hidden", "true");
+        $("btnToggleTechDetails")?.setAttribute("aria-pressed", "false");
+        $("btnToggleTechDetails")?.classList.remove("is-following");
+      }
+      if (state.calibrationDrawerOpen) {
+        state.calibrationDrawerOpen = false;
+        $("calibrationDrawer")?.classList.remove("is-open");
+        $("calibrationDrawer")?.setAttribute("aria-hidden", "true");
+      }
+    }
+    syncStudioBackdrop();
+  }
+
+  function openClipInspector(videoId, mode = "video") {
+    if (!videoId) return;
+    const prevVid = state.clipInspector.videoId;
+    const prevMode = state.clipInspector.mode;
+    if (prevVid !== videoId || prevMode !== mode) pauseClipInspectorMedia();
+    state.clipInspector.mode = mode === "dots" ? "dots" : "video";
+    state.clipInspector.videoId = videoId;
+    if (state.clipInspector.mode === "dots") {
+      state.selectedDotsVideoId = videoId;
+      state.autoSeekedForVideoId = null;
+    } else {
+      state.selectedStageVideoId = videoId;
+    }
+    setClipInspectorOpen(true);
+    renderClipInspector();
+  }
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
@@ -3844,17 +3966,18 @@
     seeing_model: "Seeing Model",
     videos: "Videos",
     dots: "Body Dots",
-    splits: "Splits",
+    splits: "Person Splits",
     reps: "Rep Cards",
-    labels: "Labels",
-    trained: "Train",
-    bundle: "Bundle",
+    labels: "Rep Labels",
+    trained: "Train & Compare",
+    bundle: "Load Bundle",
   };
 
   const STEP_GROUPS = [
-    { label: "Inputs", ids: ["seeing_model", "videos"] },
-    { label: "Dataset & Labels", ids: ["dots", "splits", "reps", "labels"] },
-    { label: "Model & Export", ids: ["trained", "bundle"] },
+    { id: "inputs", num: "1", label: "01 · Inputs", range: "Steps 1–2", ids: ["seeing_model", "videos"] },
+    { id: "prep", num: "2", label: "02 · Prep", range: "Steps 3–5", ids: ["dots", "splits", "reps"] },
+    { id: "review", num: "3", label: "03 · Review", range: "Step 6", ids: ["labels"] },
+    { id: "model", num: "4", label: "04 · Model", range: "Steps 7–8", ids: ["trained", "bundle"] },
   ];
 
   function groupLabelForStep(stepId) {
@@ -4014,46 +4137,101 @@
 
   function selectPipelineStep(stepId, opts = {}) {
     if (!STEP_ORDER.includes(stepId)) return;
-    state.followLiveStage = Boolean(opts.followLive);
-    state.selectedStationId = stepId;
-    if (stepId === "labels") {
-      state.trainingSubTab = "review";
-    } else if (stepId === "trained" || stepId === "bundle") {
-      state.trainingSubTab = "models";
-      if (stepId === "bundle") state.trModelsOptionsOpen = true;
-    } else {
-      state.trainingSubTab = "dataset";
-      if (stepId === "seeing_model") state.trDatasetPanel = "model";
-      else if (stepId === "videos") state.trDatasetPanel = "import";
-      else state.trDatasetPanel = "prep";
-    }
-    if (state.activeTab === "training" && location.hash !== `#training/${state.trainingSubTab}`) {
-      history.replaceState(null, "", `#training/${state.trainingSubTab}`);
-    }
-    renderFlowBoard();
-    renderTheater();
-  }
-
-  function setTrainingSubTab(subTab, opts = {}) {
-    const allowed = new Set(["overview", "dataset", "review", "models"]);
-    const target = allowed.has(subTab) ? subTab : "overview";
-    if (state.trainingSubTab === "review" && target !== "review" && state.labelPlaying) {
+    if (state.selectedStationId === "labels" && stepId !== "labels" && state.labelPlaying) {
       stopLabelPlayback();
     }
-    state.trainingSubTab = target;
-    if (opts.panel !== undefined && target === "dataset") state.trDatasetPanel = opts.panel;
-    if (target === "review") {
-      state.selectedStationId = "labels";
-      state.followLiveStage = false;
-    } else if (target === "models") {
-      state.selectedStationId = state.bundleLoaded ? "bundle" : "trained";
-      state.followLiveStage = false;
+    if (state.clipInspector?.open && stepId !== "videos" && stepId !== "dots") {
+      setClipInspectorOpen(false);
     }
-    if (state.activeTab === "training") {
-      const hashTarget = target === "overview" ? "#training" : `#training/${target}`;
+    state.followLiveStage = Boolean(opts.followLive);
+    state.selectedStationId = stepId;
+    state.trainingSubTab = "step";
+    if (!state.sidebarTrainingExpanded) {
+      applySidebarTrainingExpanded(true, false);
+    }
+    if (state.activeTab !== "training") {
+      setActiveTab("training", false);
+    }
+    if (opts.updateHash !== false && state.activeTab === "training") {
+      const hashTarget = `#training/${stepId}`;
       if (location.hash !== hashTarget) history.replaceState(null, "", hashTarget);
     }
     renderTrainingWorkspace();
+  }
+
+  function setTrainingSubTab(subTab, opts = {}) {
+    if (subTab === "dataset") {
+      const dsIds = ["seeing_model", "videos", "dots", "splits", "reps"];
+      const panelMap = { model: "seeing_model", import: "videos", prep: "dots" };
+      const mapped = (opts.panel && panelMap[opts.panel])
+        || dsIds.find((id) => !getStepsForRender().find((s) => s.id === id)?.done)
+        || "videos";
+      selectPipelineStep(mapped, { followLive: false });
+      return;
+    }
+    if (subTab === "review" || subTab === "labels") {
+      selectPipelineStep("labels", { followLive: false });
+      return;
+    }
+    if (subTab === "models") {
+      const runs = state.trainingRuns || [];
+      selectPipelineStep(runs.length > 0 && !state.bundleLoaded ? "bundle" : "trained", { followLive: false });
+      return;
+    }
+    if (STEP_ORDER.includes(subTab)) {
+      selectPipelineStep(subTab, { followLive: false });
+      return;
+    }
+    if (state.labelPlaying) stopLabelPlayback();
+    if (state.clipInspector?.open) setClipInspectorOpen(false);
+    state.trainingSubTab = "overview";
+    if (state.activeTab === "training" && location.hash !== "#training") {
+      history.replaceState(null, "", "#training");
+    }
+    renderTrainingWorkspace();
+  }
+
+  function stepShortMeta(stepId, info) {
+    const videos = state.index?.videos || [];
+    const models = state.index?.models || [];
+    const withDots = videos.filter((v) => Boolean(v.dot_table_path)).length;
+    const cards = state.repCards || [];
+    const items = buildLabelBrowserItems();
+    const readyLabels = items.filter((it) => it.status === "accepted" || it.status === "gold").length;
+    const runs = state.trainingRuns || [];
+    if (info?.runningJob) {
+      const pct = Math.round(Math.max(0, Math.min(1, Number(info.runningJob.progress) || 0)) * 100);
+      return `${pct}%`;
+    }
+    switch (stepId) {
+      case "seeing_model":
+        if (!models.length) return "None";
+        return state.index?.active_pose_model_id ? "Active" : "Pick one";
+      case "videos":
+        return videos.length ? `${videos.length} clip${videos.length === 1 ? "" : "s"}` : "0 clips";
+      case "dots":
+        return videos.length ? `${withDots}/${videos.length}` : "Waiting";
+      case "splits": {
+        if (state.pipelineStatus?.split_health?.ok === false && videos.length > 0) return "Leak";
+        const recs = state.pipelineStatus?.split_health?.summary?.recordings_per_split || {};
+        const tr = Number(recs.train || 0);
+        const va = Number(recs.val || 0);
+        const te = Number(recs.test || 0);
+        return tr + va + te > 0 ? `${tr}/${va}/${te}` : "Unset";
+      }
+      case "reps":
+        if (cards.length > 0) return `${cards.length} card${cards.length === 1 ? "" : "s"}`;
+        return videos.some((v) => v.reps_proposed) ? "0 found" : "Pending";
+      case "labels":
+        if (info?.disputedCount > 0) return `${info.disputedCount} disp.`;
+        return items.length > 0 ? `${readyLabels}/${items.length}` : "Empty";
+      case "trained":
+        return runs.length > 0 ? `${runs.length} run${runs.length === 1 ? "" : "s"}` : "Not run";
+      case "bundle":
+        return state.bundleLoaded ? "Loaded" : "Not loaded";
+      default:
+        return "";
+    }
   }
 
   function computePipelineStages() {
@@ -4085,90 +4263,68 @@
         : 0;
     const s4 = state.bundleLoaded ? 100 : (runs.length > 0 ? 50 : 0);
 
-    const runningJobs = getRunningJobs();
-    const runningStepIds = new Set(runningJobs.map((j) => j.step_id).filter(Boolean));
     const hasSplitLeak = Boolean(videos.length > 0 && sh && sh.ok === false);
+    const allRenderedSteps = getStepsForRender();
+    const stepsDoneCount = allRenderedSteps.filter((s) => s.done).length;
 
-    const stages = [
-      {
-        id: "inputs",
-        num: "1",
-        label: "01 · Inputs",
-        tab: "dataset",
-        panel: hasModel ? "import" : "model",
-        pct: s1,
-        done: s1 === 100,
-        working: runningStepIds.has("seeing_model") || runningStepIds.has("videos"),
-        error: false,
-        warn: false,
-        sub: hasModel && videos.length
-          ? `${activeModelId} · ${videos.length} clip${videos.length === 1 ? "" : "s"}`
-          : hasModel
-            ? `${activeModelId} · No clips yet`
-            : videos.length
-              ? `No model · ${videos.length} clip${videos.length === 1 ? "" : "s"}`
-              : "Pick a seeing model & add clips",
-      },
-      {
-        id: "prep",
-        num: "2",
-        label: "02 · Prep",
-        tab: "dataset",
-        panel: "prep",
-        pct: s2,
-        done: s2 === 100 && !hasSplitLeak,
-        working: runningStepIds.has("dots") || runningStepIds.has("splits") || runningStepIds.has("reps"),
-        error: hasSplitLeak,
-        warn: false,
-        sub: hasSplitLeak
-          ? "Person overlap detected"
-          : videos.length === 0
-            ? "Waiting for videos"
-            : `${withDots}/${videos.length} dots · ${splitHealthy ? "Splits OK" : "No split"} · ${cards.length} reps`,
-      },
-      {
-        id: "review",
-        num: "3",
-        label: "03 · Review",
-        tab: "review",
-        panel: null,
-        pct: s3,
-        done: s3 === 100,
-        working: runningStepIds.has("labels") || Object.keys(state.activeLeasesByRep).length > 0,
-        error: false,
-        warn: disputed > 0,
-        sub: disputed > 0
-          ? `${readyLabels} accepted · ${disputed} disputed`
-          : items.length > 0
-            ? `${readyLabels} of ${items.length} ready`
-            : "Queue empty",
-        disputed,
-      },
-      {
-        id: "model",
-        num: "4",
-        label: "04 · Model",
-        tab: "models",
-        panel: null,
-        pct: s4,
-        done: s4 === 100,
-        working: runningStepIds.has("trained") || runningStepIds.has("bundle"),
-        error: false,
-        warn: false,
-        sub: state.bundleLoaded
-          ? "Verified & live in Testing"
-          : runs.length > 0
-            ? `${runs.length} run${runs.length === 1 ? "" : "s"} saved · Load bundle`
-            : "Not trained · Angle Rules live",
-      },
-    ];
+    const buildStageSteps = (ids) => ids.map((id) => {
+      const idx = STEP_ORDER.indexOf(id);
+      const info = computeStepStatus(id);
+      const isWarn = id === "labels" && info.disputedCount > 0;
+      const nodeContent = info.done
+        ? `<svg class="icon" style="width:10px;height:10px" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.5 8.2 3 3 6-6.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+        : info.isWorking
+          ? `<span class="mini-spinner" aria-hidden="true"></span>`
+          : info.isError
+            ? "!"
+            : String(idx + 1);
+      return {
+        id,
+        num: idx + 1,
+        title: SPINE_SHORT_TITLES[id],
+        meta: stepShortMeta(id, info),
+        done: info.done,
+        isWorking: info.isWorking,
+        isError: info.isError,
+        isWarn,
+        isTarget: info.isTarget,
+        nodeContent,
+      };
+    });
+
+    const pctByGroup = { inputs: s1, prep: s2, review: s3, model: s4 };
+    const stages = STEP_GROUPS.map((grp) => {
+      const stageSteps = buildStageSteps(grp.ids);
+      const targetStepId = (stageSteps.find((st) => st.isTarget && !st.done)?.id)
+        || (stageSteps.find((st) => !st.done)?.id)
+        || grp.ids[0];
+      const pct = pctByGroup[grp.id] ?? 0;
+      const error = grp.id === "prep" ? hasSplitLeak : stageSteps.some((st) => st.isError);
+      const warn = grp.id === "review" ? disputed > 0 : false;
+      const working = stageSteps.some((st) => st.isWorking);
+      const done = grp.id === "prep" ? (pct === 100 && !hasSplitLeak) : pct === 100;
+      return {
+        id: grp.id,
+        num: grp.num,
+        label: grp.label,
+        range: grp.range,
+        pct,
+        done,
+        working,
+        error,
+        warn,
+        targetStepId,
+        steps: stageSteps,
+        note: grp.id === "review" ? "Accept or resolve disputed reps before Step 7." : "",
+      };
+    });
 
     let activeIdx = stages.findIndex((s) => s.working);
     if (activeIdx < 0) activeIdx = stages.findIndex((s) => !s.done);
     if (activeIdx < 0) activeIdx = 3;
 
     const overallPct = Math.round((s1 + s2 + s3 + s4) / 4);
-    return { stages, activeIdx, overallPct, disputed, readyLabels, totalLabels: items.length, withDots, videos, splitHealthy, cards, runs };
+    return { stages, activeIdx, overallPct, stepsDoneCount, disputed, readyLabels, totalLabels: items.length, withDots, videos, splitHealthy, cards, runs };
   }
 
   function getPromptPresetText(presetKey) {
@@ -4194,35 +4350,99 @@
   }
 
   function trStageLabelForStep(stepId) {
-    if (stepId === "seeing_model" || stepId === "videos") return "01 · Inputs";
-    if (stepId === "dots" || stepId === "splits" || stepId === "reps") return "02 · Prep";
-    if (stepId === "labels") return "03 · Review";
-    if (stepId === "trained" || stepId === "bundle") return "04 · Model";
-    return "System";
+    return groupLabelForStep(stepId);
+  }
+
+  function renderSidebarTrainingSteps() {
+    const listEl = $("sidebarTrainingSteps");
+    const trainingBtn = $("tab-btn-training");
+    const isTraining = state.activeTab === "training";
+    const isStepView = isTraining && state.trainingSubTab === "step";
+    const activeStepId = isStepView ? getTheaterStationId() : null;
+
+    if (trainingBtn) {
+      trainingBtn.classList.toggle("active", isTraining && !isStepView);
+      trainingBtn.classList.toggle("has-active-child", isStepView);
+      trainingBtn.setAttribute("aria-selected", String(isTraining && !isStepView));
+    }
+
+    if (!listEl) return;
+    const items = STEP_ORDER.map((id, idx) => {
+      const info = computeStepStatus(id);
+      const isActive = activeStepId === id;
+      const isWarn = id === "labels" && info.disputedCount > 0;
+      const takeover = isStepTakenOver(id);
+      return { id, num: idx + 1, title: SPINE_SHORT_TITLES[id], info, isActive, isWarn, takeover };
+    });
+    const sig = items.map((it) => `${it.id}:${it.isActive}:${it.info.done}:${it.info.isWorking}:${it.info.isError}:${it.isWarn}:${it.info.isTarget}:${it.takeover}`).join("|");
+    renderIntoIfChanged(listEl, sig, items.map(({ id, num, title, info, isActive, isWarn, takeover }) => {
+      const cls = [
+        "sidebar-step-btn",
+        info.done ? "is-done" : "",
+        info.isWorking ? "is-working" : "",
+        info.isError ? "is-error" : "",
+        isWarn ? "is-warn" : "",
+        info.isTarget && !info.done ? "is-target" : "",
+        isActive ? "is-active" : "",
+      ].filter(Boolean).join(" ");
+      const nodeHtml = info.isWorking
+        ? `<span class="mini-spinner" aria-hidden="true"></span>`
+        : info.done
+          ? `<svg class="icon" style="width:10px;height:10px" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.5 8.2 3 3 6-6.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+          : info.isError
+            ? "!"
+            : String(num);
+      const trailingHtml = takeover
+        ? `<span class="sidebar-step-dot accent" title="Manual takeover active" aria-label="Manual takeover active"></span>`
+        : info.isError
+          ? `<span class="sidebar-step-dot error" title="Needs attention" aria-label="Needs attention"></span>`
+          : isWarn
+            ? `<span class="sidebar-step-dot warn" title="Disputed labels need review" aria-label="Disputed labels"></span>`
+            : (info.isTarget && !info.done && !info.isWorking)
+              ? `<span class="sidebar-step-tag">Next</span>`
+              : "";
+      return `<button type="button" role="listitem" class="${cls}" data-sidebar-step="${id}" aria-current="${isActive ? "step" : "false"}" title="Step ${num} of ${STEP_ORDER.length}: ${escapeHtml(title)} — ${escapeHtml(info.badgeText)}">
+        <span class="sidebar-step-node">${nodeHtml}</span>
+        <span class="sidebar-step-title">${escapeHtml(title)}</span>
+        ${trailingHtml}
+      </button>`;
+    }).join(""));
   }
 
   function renderTrainingTabs(computed) {
     const sub = state.trainingSubTab || "overview";
     const isOverview = sub === "overview";
+    const stationId = getTheaterStationId();
+    const stepIdx = Math.max(0, STEP_ORDER.indexOf(stationId));
+
     $("trWorkspaceNav")?.classList.toggle("hidden", isOverview);
     $("trToolbarTitle")?.classList.toggle("sr-only", !isOverview);
-    document.querySelectorAll("#trainingTabBar [data-tr-tab]").forEach((btn) => {
-      const active = btn.dataset.trTab === sub;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-selected", String(active));
-      btn.tabIndex = active ? 0 : -1;
-    });
-    document.querySelectorAll("#panel-training .tr-tab-panel").forEach((panel) => {
-      const match = panel.dataset.trPanel === sub;
-      panel.classList.toggle("active", match);
-      panel.hidden = !match;
-    });
 
-    setText($("trTabDatasetCount"), String(computed.videos.length));
-    setText($("trTabReviewCount"), String(computed.disputed > 0 ? computed.disputed : computed.totalLabels));
-    const reviewDot = $("trTabReviewDot");
-    if (reviewDot) reviewDot.classList.toggle("hidden", computed.disputed === 0);
-    setText($("trTabModelsCount"), String(computed.runs.length));
+    if (!isOverview) {
+      setText($("trCrumbStage"), trStageLabelForStep(stationId));
+      setText($("trCrumbStep"), `Step ${stepIdx + 1} of ${STEP_ORDER.length} · ${SPINE_SHORT_TITLES[stationId]}`);
+      const prevBtn = $("trPrevStepBtn");
+      if (prevBtn) {
+        prevBtn.disabled = stepIdx <= 0;
+        prevBtn.title = stepIdx > 0 ? `Previous: Step ${stepIdx} · ${SPINE_SHORT_TITLES[STEP_ORDER[stepIdx - 1]]}` : "First step";
+      }
+      const nextBtn = $("trNextStepBtn");
+      if (nextBtn) {
+        nextBtn.disabled = stepIdx >= STEP_ORDER.length - 1;
+        nextBtn.title = stepIdx < STEP_ORDER.length - 1 ? `Next: Step ${stepIdx + 2} · ${SPINE_SHORT_TITLES[STEP_ORDER[stepIdx + 1]]}` : "Last step";
+      }
+    }
+
+    const ovPanel = $("trViewOverview");
+    if (ovPanel) {
+      ovPanel.classList.toggle("active", isOverview);
+      ovPanel.hidden = !isOverview;
+    }
+    const stepPanel = $("trViewStep");
+    if (stepPanel) {
+      stepPanel.classList.toggle("active", !isOverview);
+      stepPanel.hidden = isOverview;
+    }
 
     const agentBtn = $("trAgentStatusBtn");
     const agentDot = $("trAgentStatusDot");
@@ -4246,15 +4466,19 @@
     const overallPill = $("trOverallPill");
     if (overallPill) {
       const activeNum = computed.activeIdx + 1;
-      setText(overallPill, computed.overallPct === 100
-        ? "100% complete · Ready in Testing"
-        : `${computed.overallPct}% overall · Stage ${activeNum} active`);
-      overallPill.className = computed.overallPct === 100 ? "badge ok mono" : "badge accent mono";
+      const doneAll = computed.stepsDoneCount === STEP_ORDER.length;
+      setText(overallPill, doneAll
+        ? `${STEP_ORDER.length} / ${STEP_ORDER.length} steps done · Ready in Testing`
+        : `${computed.stepsDoneCount} / ${STEP_ORDER.length} steps · Stage ${activeNum} active`);
+      overallPill.className = doneAll ? "badge ok mono" : "badge accent mono";
     }
 
     const flowEl = $("trPipelineFlow");
     if (flowEl) {
-      const sig = computed.stages.map((s, i) => `${s.id}:${s.pct}:${s.done}:${s.working}:${s.error}:${s.warn}:${i === computed.activeIdx}:${s.sub}`).join("|");
+      const sig = computed.stages.map((s, i) => {
+        const stepsSig = s.steps.map((st) => `${st.id}:${st.done}:${st.isWorking}:${st.isError}:${st.isWarn}:${st.isTarget}:${st.meta}`).join(",");
+        return `${s.id}:${s.pct}:${s.done}:${s.working}:${s.error}:${s.warn}:${i === computed.activeIdx}:${stepsSig}`;
+      }).join("|");
       renderIntoIfChanged(flowEl, sig, computed.stages.map((s, i) => {
         const isActive = i === computed.activeIdx && !s.done;
         const cardCls = `tr-stage-card${s.error ? " is-error" : s.done ? " is-done" : isActive ? " is-active" : ""}`;
@@ -4265,21 +4489,38 @@
           : s.working
             ? `<span class="mini-spinner" aria-hidden="true"></span>`
             : s.num;
-        const cardHtml = `
-          <button type="button" class="${cardCls}" data-tr-stage-tab="${s.tab}"${s.panel ? ` data-tr-stage-panel="${s.panel}"` : ""}>
-            <div class="tr-sc-top">
-              <div class="tr-sc-title-group">
-                <span class="tr-sc-node">${nodeContent}</span>
-                <span class="tr-sc-name">${escapeHtml(s.label)}</span>
-                ${isActive ? `<span class="tr-sc-active-pill">Active</span>` : ""}
-              </div>
-              <span class="${pctCls}">${s.pct}%</span>
-            </div>
-            <div class="tr-tick-meter" aria-hidden="true"><div class="${fillCls}" style="transform:scaleX(${(Math.max(0, Math.min(100, s.pct)) / 100).toFixed(3)})"></div></div>
-            <div class="tr-sc-foot">${s.disputed > 0 ? `${computed.readyLabels} accepted · <span class="tr-sc-foot-warn">${s.disputed} disputed</span>` : escapeHtml(s.sub)}</div>
+        const stepsHtml = s.steps.map((st) => {
+          const btnCls = `tr-stage-step-btn${st.done ? " is-done" : st.isError ? " is-error" : st.isWarn ? " is-warn" : st.isTarget ? " is-target" : ""}`;
+          return `<button type="button" class="${btnCls}" data-ws-action="goto-step" data-step="${st.id}" title="Open Step ${st.num}: ${escapeHtml(st.title)}">
+            <span class="tr-stage-step-num">${st.nodeContent}</span>
+            <span class="tr-stage-step-name">${escapeHtml(st.title)}</span>
+            <span class="tr-stage-step-meta mono">${escapeHtml(st.meta)}</span>
           </button>`;
+        }).join("");
+        const noteHtml = s.note ? `<p class="tr-stage-note">${escapeHtml(s.note)}</p>` : "";
+        const cardHtml = `
+          <div class="${cardCls}">
+            <button type="button" class="tr-stage-head-btn" data-ws-action="goto-step" data-step="${s.targetStepId}" title="Open ${escapeHtml(s.label)} (${escapeHtml(s.range)})">
+              <div class="tr-sc-top">
+                <div class="tr-sc-title-group">
+                  <span class="tr-sc-node">${nodeContent}</span>
+                  <div class="tr-sc-title-stack">
+                    <span class="tr-sc-name">${escapeHtml(s.label)}</span>
+                    <span class="tr-sc-range mono">${escapeHtml(s.range)}</span>
+                  </div>
+                </div>
+                <span class="${pctCls}">${s.pct}%</span>
+              </div>
+              <div class="tr-tick-meter" aria-hidden="true"><div class="${fillCls}" style="transform:scaleX(${(Math.max(0, Math.min(100, s.pct)) / 100).toFixed(3)})"></div></div>
+            </button>
+            <div class="tr-stage-steps">
+              ${stepsHtml}
+              ${noteHtml}
+            </div>
+          </div>`;
         if (i === computed.stages.length - 1) return cardHtml;
-        const arrowCls = s.done ? (i + 1 === computed.activeIdx ? " is-active" : " is-pass") : "";
+        const nextStage = computed.stages[i + 1];
+        const arrowCls = s.done ? (i + 1 === computed.activeIdx && nextStage && !nextStage.done ? " is-active" : " is-pass") : "";
         const dashAttr = s.done ? "" : ` stroke-dasharray="3 3"`;
         return `${cardHtml}
           <div class="tr-flow-arrow${arrowCls}" aria-hidden="true">
@@ -4291,7 +4532,7 @@
       }).join(""));
     }
 
-    // Agent Reports (2 calm status cards)
+    // Agent Reports (2 calm status cards pointing straight to the exact numbered step)
     const reportsMount = $("trAgentReportsMount");
     if (reportsMount) {
       const sh = state.pipelineStatus?.split_health;
@@ -4302,32 +4543,34 @@
 
       let card1;
       if (splitLeak) {
-        card1 = { cls: "is-alert", kicker: "Split leakage detected", text: sh?.error || "A person appears in more than one split.", btn: "Fix in Dataset →", action: "goto-tr-tab", tab: "dataset", panel: "prep" };
+        card1 = { cls: "is-alert", kicker: "Split leakage detected", text: sh?.error || "A person appears in more than one split.", btn: "Step 4 · Fix Person Splits →", action: "goto-step", step: "splits" };
       } else if (computed.disputed > 0) {
-        card1 = { cls: "is-warn", kicker: "Needs your decision", text: `${computed.disputed} disputed rep label${computed.disputed === 1 ? "" : "s"} need your call before training.`, btn: `Review ${computed.disputed} dispute${computed.disputed === 1 ? "" : "s"} →`, action: "review-disputed" };
+        card1 = { cls: "is-warn", kicker: "Needs your decision", text: `${computed.disputed} disputed rep label${computed.disputed === 1 ? "" : "s"} need your call before training.`, btn: `Step 6 · Review ${computed.disputed} dispute${computed.disputed === 1 ? "" : "s"} →`, action: "review-disputed" };
       } else if (models.length === 0) {
-        card1 = { cls: "is-accent", kicker: "Step 1 · Setup", text: "Choose a commercially clean Apache-2.0 seeing model to begin.", btn: "Choose seeing model →", action: "goto-tr-tab", tab: "dataset", panel: "model" };
+        card1 = { cls: "is-accent", kicker: "Next · Step 1 of 8", text: "Choose a commercially clean Apache-2.0 seeing model to begin.", btn: "Step 1 · Choose Seeing Model →", action: "goto-step", step: "seeing_model" };
       } else if (computed.videos.length === 0) {
-        card1 = { cls: "is-accent", kicker: "Next step · Import", text: "No training clips imported yet. Upload videos or paste a local path.", btn: "Add videos →", action: "goto-tr-tab", tab: "dataset", panel: "import" };
+        card1 = { cls: "is-accent", kicker: "Next · Step 2 of 8", text: "No training clips imported yet. Upload videos or paste a local path.", btn: "Step 2 · Import Videos →", action: "goto-step", step: "videos" };
       } else if (computed.withDots < computed.videos.length) {
         const rem = computed.videos.length - computed.withDots;
-        card1 = { cls: "is-accent", kicker: "Next step · Prep", text: `${rem} clip${rem === 1 ? "" : "s"} still need body dots extracted before splitting and labeling.`, btn: "Open Dataset & Prep →", action: "goto-tr-tab", tab: "dataset", panel: "prep" };
+        card1 = { cls: "is-accent", kicker: "Next · Step 3 of 8", text: `${rem} clip${rem === 1 ? "" : "s"} still need body dots extracted before splitting and labeling.`, btn: "Step 3 · Extract Body Dots →", action: "goto-step", step: "dots" };
       } else if (!computed.splitHealthy) {
-        card1 = { cls: "is-accent", kicker: "Next step · Splits", text: "Assign person-level Train / Val / Test splits so people never leak across partitions.", btn: "Assign person splits →", action: "goto-tr-tab", tab: "dataset", panel: "prep" };
+        card1 = { cls: "is-accent", kicker: "Next · Step 4 of 8", text: "Assign person-level Train / Val / Test splits so people never leak across partitions.", btn: "Step 4 · Person Splits →", action: "goto-step", step: "splits" };
       } else if (computed.cards.length === 0) {
-        card1 = { cls: "is-accent", kicker: "Next step · Rep cards", text: "Generate rep evidence cards from your extracted body dots for review.", btn: "Generate rep cards →", action: "goto-tr-tab", tab: "dataset", panel: "prep" };
+        card1 = { cls: "is-accent", kicker: "Next · Step 5 of 8", text: "Generate rep evidence cards from your extracted body dots for review.", btn: "Step 5 · Generate Rep Cards →", action: "goto-step", step: "reps" };
       } else if (!canTrain) {
-        card1 = { cls: "is-accent", kicker: "Next step · Review", text: "Score reps in Review so both Train and Test splits have accepted or gold labels.", btn: "Open Review →", action: "goto-tr-tab", tab: "review" };
+        card1 = { cls: "is-accent", kicker: "Next · Step 6 of 8", text: "Score reps so both Train and Test splits have accepted or gold labels.", btn: "Step 6 · Rep Labels →", action: "goto-step", step: "labels" };
+      } else if (computed.runs.length === 0) {
+        card1 = { cls: "is-accent", kicker: "Next · Step 7 of 8", text: "All data and label checks pass. Train and benchmark models on locked splits.", btn: "Step 7 · Train & Compare →", action: "goto-step", step: "trained" };
       } else if (!state.bundleLoaded) {
-        card1 = { cls: "is-accent", kicker: "Ready to train", text: "All data and label checks pass. Train and benchmark models on locked splits.", btn: "Open Models →", action: "goto-tr-tab", tab: "models" };
+        card1 = { cls: "is-accent", kicker: "Next · Step 8 of 8", text: "Verify checksums and load your trained bundle into Testing.", btn: "Step 8 · Load Bundle →", action: "goto-step", step: "bundle" };
       } else {
-        card1 = { cls: "is-ok", kicker: "Model ready", text: "A verified ONNX model bundle is loaded and ready for human Testing.", btn: "Open Testing →", action: "open-testing" };
+        card1 = { cls: "is-ok", kicker: "All 8 steps ready", text: "A verified ONNX model bundle is loaded and ready for human Testing.", btn: "Open Testing →", action: "open-testing" };
       }
 
       const card2 = computed.videos.length > 0 && computed.splitHealthy && !splitLeak
-        ? { cls: "is-ok", kicker: "Data & splits clean", text: `${computed.withDots}/${computed.videos.length} body dots extracted with zero person leakage across splits.`, btn: "Open Dataset →", action: "goto-tr-tab", tab: "dataset", panel: "" }
+        ? { cls: "is-ok", kicker: "Data & splits clean", text: `${computed.withDots}/${computed.videos.length} body dots extracted with zero person leakage across splits.`, btn: "Step 4 · View Person Splits →", action: "goto-step", step: "splits" }
         : models.length > 0
-          ? { cls: "is-ok", kicker: "Seeing model ready", text: `${state.index?.active_pose_model_id || models[0].model_id} is installed and ready to extract body dots.`, btn: "View Dataset →", action: "goto-tr-tab", tab: "dataset", panel: "model" }
+          ? { cls: "is-ok", kicker: "Seeing model ready", text: `${state.index?.active_pose_model_id || models[0].model_id} is installed and ready to extract body dots.`, btn: "Step 1 · Seeing Model →", action: "goto-step", step: "seeing_model" }
           : { cls: "is-neutral", kicker: "On-device only", text: "Videos, dot tables, and trained bundles stay strictly on this computer.", btn: "Connect AI agent →", action: "open-settings", pref: "pref-env" };
 
       const rSig = `${card1.kicker}|${card1.text}|${card2.kicker}|${card2.text}`;
@@ -4335,7 +4578,7 @@
         <div class="tr-report-card ${c.cls}">
           <span class="tr-rc-kicker">${escapeHtml(c.kicker)}</span>
           <p class="tr-rc-text">${escapeHtml(c.text)}</p>
-          <button type="button" class="tr-rc-btn" data-ws-action="${c.action}"${c.tab ? ` data-tr-tab-target="${c.tab}"` : ""}${c.panel ? ` data-tr-panel-target="${c.panel}"` : ""}${c.pref ? ` data-pref="${c.pref}"` : ""}>${escapeHtml(c.btn)}</button>
+          <button type="button" class="tr-rc-btn" data-ws-action="${c.action}"${c.step ? ` data-step="${c.step}"` : ""}${c.pref ? ` data-pref="${c.pref}"` : ""}>${escapeHtml(c.btn)}</button>
         </div>`).join(""));
     }
 
@@ -4346,12 +4589,12 @@
     if (actMount) {
       const aSig = recentEntries.map((e) => `${e.ts_ms || e.ts}:${e.summary}:${e.status}:${e.step_id}`).join("|");
       const aHtml = recentEntries.length === 0
-        ? `<div class="tr-ledger-empty"><strong>No activity yet</strong><p>Connect an AI agent over MCP or start importing videos in Dataset — live actions will stream here.</p></div>`
+        ? `<div class="tr-ledger-empty"><strong>No activity yet</strong><p>Connect an AI agent over MCP or open Step 2 (Videos) in the left sidebar — live actions will stream here.</p></div>`
         : `<table class="tr-ledger-table">
             <thead>
               <tr>
                 <th>Action</th>
-                <th>Stage</th>
+                <th>Stage / Step</th>
                 <th>Result</th>
                 <th style="text-align:right">When</th>
               </tr>
@@ -4361,9 +4604,11 @@
                 const status = Number(e.status || 200);
                 const ok = status < 400;
                 const ts = e.ts_ms ? formatClockTime(e.ts_ms) : (e.ts ? String(e.ts).slice(11, 16) : "—");
-                return `<tr class="is-clickable" data-ws-action="goto-step" data-step="${escapeHtml(e.step_id || "videos")}">
+                const sid = e.step_id && STEP_ORDER.includes(e.step_id) ? e.step_id : "";
+                const stageStep = sid ? `${trStageLabelForStep(sid)} · ${SPINE_SHORT_TITLES[sid]}` : "System";
+                return `<tr class="is-clickable" data-ws-action="goto-step" data-step="${escapeHtml(sid || "videos")}">
                   <td>${escapeHtml(e.summary || e.path || "Pipeline action")}</td>
-                  <td class="mono" style="font-size:12px;color:var(--color-ink-secondary)">${escapeHtml(trStageLabelForStep(e.step_id))}</td>
+                  <td class="mono" style="font-size:12px;color:var(--color-ink-secondary)">${escapeHtml(stageStep)}</td>
                   <td><span class="badge ${ok ? "ok" : "error"}">${ok ? "OK" : `HTTP ${status}`}</span></td>
                   <td class="tr-num" style="color:var(--color-ink-secondary)">${escapeHtml(ts)}</td>
                 </tr>`;
@@ -4384,513 +4629,27 @@
     if (directMount) {
       const dSig = `${computed.disputed > 0}|${computed.videos.length > 0}|${computed.withDots < computed.videos.length}`;
       renderIntoIfChanged(directMount, dSig, `
-        <button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-tr-tab" data-tr-tab-target="dataset" data-tr-panel-target="import">Add Videos</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="videos">2. Videos</button>
         ${computed.disputed > 0
-          ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="review-disputed">Review Disputes</button>`
+          ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="review-disputed">6. Disputes</button>`
           : computed.withDots < computed.videos.length
-            ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-tr-tab" data-tr-tab-target="dataset" data-tr-panel-target="prep">Extract Dots</button>`
-            : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-tr-tab" data-tr-tab-target="models">Open Models</button>`}`);
-    }
-
-    // Collapsed 8-step checks accordion
-    const steps = getStepsForRender();
-    const doneCount = steps.filter((s) => s.done).length;
-    setText($("trAllChecksCount"), `(${doneCount}/${steps.length})`);
-    const toggleBtn = $("btnTrToggleChecks");
-    const checksList = $("trAllChecksList");
-    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(state.trChecksExpanded));
-    if (checksList) {
-      checksList.classList.toggle("hidden", !state.trChecksExpanded);
-      if (state.trChecksExpanded) {
-        const cSig = STEP_ORDER.map((id) => {
-          const info = computeStepStatus(id);
-          return `${id}:${info.done}:${info.badgeText}:${info.disputedCount}`;
-        }).join("|");
-        renderIntoIfChanged(checksList, cSig, STEP_ORDER.map((id, idx) => {
-          const info = computeStepStatus(id);
-          const rowCls = info.isError ? " is-error" : (info.disputedCount > 0 && id === "labels") ? " is-warn" : "";
-          const stateCls = info.done ? " is-ok" : info.isError ? " is-error" : (info.disputedCount > 0 && id === "labels") ? " is-warn" : "";
-          const stateText = info.done ? "Done" : (id === "labels" && info.disputedCount > 0) ? `${info.disputedCount} disputed` : info.badgeText;
-          return `<button type="button" class="tr-check-row${rowCls}" data-ws-action="goto-step" data-step="${id}">
-            <span class="tr-check-left"><span class="tr-check-idx">${idx + 1}</span><span>${escapeHtml(SPINE_SHORT_TITLES[id])}</span></span>
-            <span class="tr-check-state${stateCls}">${escapeHtml(stateText)}</span>
-          </button>`;
-        }).join(""));
-      }
-    }
-  }
-
-  function renderTrainingDataset(computed) {
-    const videos = computed.videos;
-    const withDots = computed.withDots;
-    const dotsPct = videos.length ? Math.round((withDots / videos.length) * 100) : 0;
-    const sh = state.pipelineStatus?.split_health;
-    const recs = sh?.summary?.recordings_per_split || {};
-    const tr = Number(recs.train || 0);
-    const va = Number(recs.val || 0);
-    const te = Number(recs.test || 0);
-    const splitPct = computed.splitHealthy ? 100 : (videos.length > 0 && (tr + va + te) > 0 ? 50 : 0);
-    const processedReps = videos.filter((v) => v.reps_proposed).length;
-    const repsPct = computed.cards.length > 0 ? 100 : (videos.length > 0 && processedReps > 0 ? 50 : 0);
-    const activeModelId = state.index?.active_pose_model_id || "None";
-
-    const tickBand = $("trDatasetTickBand");
-    if (tickBand) {
-      const tbSig = `${dotsPct}|${withDots}|${videos.length}|${activeModelId}|${splitPct}|${tr}|${va}|${te}|${sh?.ok}|${repsPct}|${computed.cards.length}`;
-      renderIntoIfChanged(tickBand, tbSig, `
-        <div class="tr-tick-cell">
-          <div class="tr-tick-head">
-            <span class="tr-tick-title">Body Dots</span>
-            <span class="tr-tick-metric${dotsPct === 100 ? " is-pass" : ""}">${dotsPct}%</span>
-          </div>
-          <div class="tr-tick-meter" aria-hidden="true"><div class="tr-tick-fill" style="transform:scaleX(${(dotsPct / 100).toFixed(3)})"></div></div>
-          <div class="tr-tick-foot">
-            <span>${withDots} / ${videos.length} clips extracted</span>
-            <button type="button" class="tr-inline-link mono" data-ws-action="toggle-ds-panel" data-panel="model">${escapeHtml(activeModelId)} ▾</button>
-          </div>
-        </div>
-        <div class="tr-tick-cell">
-          <div class="tr-tick-head">
-            <span class="tr-tick-title">Person Splits</span>
-            <span class="tr-tick-metric${computed.splitHealthy ? " is-pass" : splitPct > 0 ? " is-warn" : ""}">${splitPct}%</span>
-          </div>
-          <div class="tr-tick-meter" aria-hidden="true"><div class="tr-tick-fill${computed.splitHealthy ? "" : " is-warn"}" style="transform:scaleX(${(splitPct / 100).toFixed(3)})"></div></div>
-          <div class="tr-tick-foot">
-            <span>${sh?.ok === false && videos.length ? "Overlap detected" : computed.splitHealthy ? "Healthy · 0 leakage" : "Needs Train & Test"}</span>
-            <span class="mono">${tr} / ${va} / ${te}</span>
-          </div>
-        </div>
-        <div class="tr-tick-cell">
-          <div class="tr-tick-head">
-            <span class="tr-tick-title">Rep Cards</span>
-            <span class="tr-tick-metric${computed.cards.length > 0 ? " is-pass" : ""}">${repsPct}%</span>
-          </div>
-          <div class="tr-tick-meter" aria-hidden="true"><div class="tr-tick-fill" style="transform:scaleX(${(repsPct / 100).toFixed(3)})"></div></div>
-          <div class="tr-tick-foot">
-            <span>${computed.cards.length} card${computed.cards.length === 1 ? "" : "s"} generated</span>
-            <button type="button" class="tr-inline-link" data-ws-action="toggle-ds-panel" data-panel="prep">Configure ▾</button>
-          </div>
-        </div>`);
-    }
-
-    // Collapsible inline workspace panel (model / import / prep)
-    const panelsMount = $("trDatasetPanelsMount");
-    if (panelsMount) {
-      const p = state.trDatasetPanel;
-      let built = { sig: "none", html: "", after: null };
-      if (p === "model") {
-        const inner = buildStep1Body("seeing_model");
-        built = {
-          sig: `model|${inner.sig}`,
-          html: `<div class="tr-drawer-panel">
-            <div class="tr-drawer-panel-head">
-              <h3>Seeing Model &amp; Custom ONNX Registration</h3>
-              <div class="inline-actions">
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="open-settings" data-pref="pref-models">Model Settings</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="close-ds-panel">Close</button>
-              </div>
-            </div>
-            ${inner.html}
-          </div>`,
-          after: inner.after,
-        };
-      } else if (p === "import") {
-        const mode = state.step2ImportMode || "upload";
-        built = {
-          sig: `import|${mode}|${state.lastImportPerson || ""}|${state.lastImportExercise || ""}|${state.lastImportLicence || ""}`,
-          html: `<div class="tr-drawer-panel">
-            <div class="tr-drawer-panel-head">
-              <h3>Add Training Videos</h3>
-              <div class="inline-actions">
-                <button type="button" class="btn btn-sm ${mode === "upload" ? "btn-primary" : "btn-secondary"}" data-ws-action="step2-import-mode" data-mode="upload">Upload File</button>
-                <button type="button" class="btn btn-sm ${mode === "path" ? "btn-primary" : "btn-secondary"}" data-ws-action="step2-import-mode" data-mode="path">Local Path</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="close-ds-panel">Close</button>
-              </div>
-            </div>
-            ${buildImportFormHtml()}
-          </div>`,
-          after: null,
-        };
-      } else if (p === "prep") {
-        const trRatio = Number(state.settings?.split_train_ratio ?? 0.7).toFixed(2).replace(/\.?0+$/, "") || "0.7";
-        const vaRatio = Number(state.settings?.split_val_ratio ?? 0.15).toFixed(2).replace(/\.?0+$/, "") || "0.15";
-        const seed = state.settings?.split_seed ?? 42;
-        const locked = Boolean(state.pipelineStatus?.test_split_locked);
-        built = {
-          sig: `prep|${videos.length}|${withDots}|${locked}|${trRatio}|${vaRatio}|${seed}`,
-          html: `<div class="tr-drawer-panel">
-            <div class="tr-drawer-panel-head">
-              <h3>Prep Controls — Body Dots, Person Splits &amp; Rep Cards</h3>
-              <button type="button" class="btn btn-secondary btn-sm" data-ws-action="close-ds-panel">Close</button>
-            </div>
-            <div class="ws-form-grid">
-              <div class="ws-col-4">
-                <div class="ws-inline-note" style="margin-bottom:8px"><strong>1. Body Dots</strong> — Extract COCO keypoints with active model.</div>
-                <label class="ws-check-label" style="margin-bottom:8px"><input type="checkbox" id="wsExtractSkipExisting" checked /> Skip clips that already have dots</label>
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="extract-all" ${videos.length ? "" : "disabled"}>Extract Body Dots</button>
-              </div>
-              <div class="ws-col-4">
-                <div class="ws-inline-note" style="margin-bottom:8px"><strong>2. Person Splits</strong> — Keep every person in one split only.</div>
-                <form id="wsSplitOptionsForm" class="inline-actions" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
-                  <input type="number" id="wsSplitTrainRatio" step="0.05" min="0.1" max="0.9" value="${trRatio}" style="width:68px" aria-label="Train ratio" title="Train share" />
-                  <input type="number" id="wsSplitValRatio" step="0.05" min="0" max="0.5" value="${vaRatio}" style="width:68px" aria-label="Val ratio" title="Val share" />
-                  <input type="number" id="wsSplitSeed" step="1" value="${seed}" style="width:64px" aria-label="Random seed" title="Seed" />
-                  <button type="submit" class="btn btn-secondary btn-sm" ${videos.length ? "" : "disabled"}>Auto-Split</button>
-                </form>
-                ${!locked ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="lock-splits" ${trClipsReady(state) && teClipsReady(state) ? "" : "disabled"}>Lock Test Split</button>` : `<span class="badge ok">Test split locked</span>`}
-              </div>
-              <div class="ws-col-4">
-                <div class="ws-inline-note" style="margin-bottom:8px"><strong>3. Rep Cards</strong> — Detect reps and render picture grids.</div>
-                <form id="wsRepOptionsForm" class="inline-actions" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
-                  <input type="number" id="wsRepKeyframes" min="4" max="16" value="9" style="width:64px" aria-label="Keyframes" title="Keyframes per card" />
-                  <label class="ws-check-label"><input type="checkbox" id="wsRepOverwrite" /> Overwrite</label>
-                  <button type="submit" class="btn btn-secondary btn-sm" ${withDots ? "" : "disabled"}>Generate Rep Cards</button>
-                </form>
-              </div>
-            </div>
-          </div>`,
-          after: null,
-        };
-      }
-      renderIntoIfChanged(panelsMount, built.sig, built.html, built.after);
-    }
-
-    // Dataset Ledger table
-    const ledgerMount = $("trDatasetLedgerMount");
-    if (ledgerMount) {
-      const exFilter = state.trDatasetExerciseFilter || "all";
-      const spFilter = state.trDatasetSplitFilter || "all";
-      const editOn = Boolean(state.trDatasetEditMode);
-      const filtered = videos.filter((v) => {
-        if (exFilter !== "all" && v.exercise_id !== exFilter) return false;
-        if (spFilter !== "all" && (v.split || "unassigned") !== spFilter) return false;
-        return true;
-      });
-      const repCounts = {};
-      for (const c of computed.cards) {
-        if (c.video_id) repCounts[c.video_id] = (repCounts[c.video_id] || 0) + 1;
-      }
-      const lSig = [
-        editOn, exFilter, spFilter, filtered.length,
-        filtered.map((v) => `${v.video_id}:${v.person_id}:${v.exercise_id}:${v.split}:${Boolean(v.dot_table_path)}:${repCounts[v.video_id] || 0}:${v.licence || ""}`).join(","),
-      ].join("|");
-
-      const tableHtml = filtered.length === 0
-        ? `<div class="tr-ledger-empty">
-            <strong>${videos.length ? "No clips match these filters" : "No training clips yet"}</strong>
-            <p>${videos.length ? "Clear the exercise or split filter to see your imported dataset." : "Upload exercise videos from this computer or import a local folder path. Training clips stay strictly isolated from Testing uploads."}</p>
-            ${videos.length ? "" : `<button type="button" class="btn btn-primary btn-sm" data-ws-action="toggle-ds-panel" data-panel="import">+ Add Videos</button>`}
-          </div>`
-        : `<table class="tr-ledger-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Clip</th>
-                <th>Person</th>
-                <th>Exercise</th>
-                <th>Dots</th>
-                <th>Split</th>
-                <th style="text-align:right">Reps</th>
-                <th>Licence</th>
-                ${editOn ? `<th style="text-align:right">Edit</th>` : ""}
-              </tr>
-            </thead>
-            <tbody>
-              ${filtered.map((v, i) => {
-                const split = v.split || "unassigned";
-                const splitBadge = split === "test" ? "warn" : split === "val" ? "accent" : "neutral";
-                const repsN = repCounts[v.video_id] || 0;
-                const dotScore = v.dot_table_path ? `<span class="badge ok">Extracted</span>` : `<span class="badge neutral">Pending</span>`;
-                return `<tr>
-                  <td class="tr-idx-col">${String(i + 1).padStart(2, "0")}</td>
-                  <td>
-                    <div class="tr-clip-stack">
-                      <span class="tr-clip-primary">${escapeHtml(v.filename || v.video_id)}</span>
-                      <span class="tr-clip-meta">${escapeHtml(v.camera_view || "unspecified")} view${v.dataset ? ` · ${escapeHtml(v.dataset)}` : ""}</span>
-                    </div>
-                  </td>
-                  <td class="mono">${editOn
-                    ? `<input type="text" data-video-id="${escapeHtml(v.video_id)}" data-video-field="person_id" value="${escapeHtml(v.person_id || "")}" style="width:110px" />`
-                    : escapeHtml(v.person_id || "—")}</td>
-                  <td>${editOn
-                    ? `<select data-video-id="${escapeHtml(v.video_id)}" data-video-field="exercise_id">
-                        <option value="squat"${v.exercise_id === "squat" ? " selected" : ""}>Squat</option>
-                        <option value="glute_bridge"${v.exercise_id === "glute_bridge" ? " selected" : ""}>Glute Bridge</option>
-                        <option value="bird_dog"${v.exercise_id === "bird_dog" ? " selected" : ""}>Bird-Dog</option>
-                      </select>`
-                    : escapeHtml(formatExercise(v.exercise_id || "squat"))}</td>
-                  <td>${dotScore}</td>
-                  <td>${editOn
-                    ? `<select data-video-id="${escapeHtml(v.video_id)}" data-video-field="split">
-                        <option value=""${!v.split ? " selected" : ""}>Unassigned</option>
-                        <option value="train"${v.split === "train" ? " selected" : ""}>Train</option>
-                        <option value="val"${v.split === "val" ? " selected" : ""}>Val</option>
-                        <option value="test"${v.split === "test" ? " selected" : ""}>Test</option>
-                      </select>`
-                    : `<span class="badge ${splitBadge}">${escapeHtml(split.charAt(0).toUpperCase() + split.slice(1))}</span>`}</td>
-                  <td class="tr-num">${repsN}</td>
-                  <td><span class="badge neutral">${escapeHtml(v.licence || "None")}</span></td>
-                  ${editOn ? `<td class="tr-row-actions"><button type="button" class="btn btn-secondary btn-sm" data-ws-action="delete-video" data-video-id="${escapeHtml(v.video_id)}">Delete</button></td>` : ""}
-                </tr>`;
-              }).join("")}
-            </tbody>
-          </table>`;
-
-      renderIntoIfChanged(ledgerMount, lSig, `
-        <div class="tr-ledger-toolbar">
-          <div class="tr-ledger-title-group">
-            <h2>Dataset Ledger</h2>
-            <select class="tr-ledger-select" id="trDsExFilter" aria-label="Filter by exercise">
-              <option value="all"${exFilter === "all" ? " selected" : ""}>All exercises</option>
-              <option value="squat"${exFilter === "squat" ? " selected" : ""}>Squat</option>
-              <option value="glute_bridge"${exFilter === "glute_bridge" ? " selected" : ""}>Glute Bridge</option>
-              <option value="bird_dog"${exFilter === "bird_dog" ? " selected" : ""}>Bird-Dog</option>
-            </select>
-            <select class="tr-ledger-select" id="trDsSpFilter" aria-label="Filter by split">
-              <option value="all"${spFilter === "all" ? " selected" : ""}>All splits</option>
-              <option value="train"${spFilter === "train" ? " selected" : ""}>Train</option>
-              <option value="val"${spFilter === "val" ? " selected" : ""}>Val</option>
-              <option value="test"${spFilter === "test" ? " selected" : ""}>Test</option>
-              <option value="unassigned"${spFilter === "unassigned" ? " selected" : ""}>Unassigned</option>
-            </select>
-          </div>
-          <div class="inline-actions">
-            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-ds-edit" aria-pressed="${editOn}">${editOn ? "Done Editing" : "Edit"}</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-ds-panel" data-panel="prep">Configure Prep</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="run-smart-prep" ${videos.length ? "" : "disabled"}>Run Prep</button>
-            <button type="button" class="btn btn-primary btn-sm" data-ws-action="toggle-ds-panel" data-panel="import">+ Add Videos</button>
-          </div>
-        </div>
-        <div class="tr-ledger-frame">${tableHtml}</div>`);
-    }
-  }
-
-  function renderTrainingReview(computed) {
-    setText($("trReviewStatusText"), computed.totalLabels
-      ? `${computed.readyLabels} of ${computed.totalLabels} reps ready for training${computed.disputed ? ` · ${computed.disputed} disputed need a human decision` : ""}.`
-      : "AI reviewers score each rep against its exercise checklist while code checks measurements.");
-
-    const actionsEl = $("trReviewActions");
-    if (actionsEl) {
-      const sig = `${computed.disputed}|${state.step6AutolabelOpen}|${state.trReviewHandoffOpen}|${state.step6ManualClipOpen}`;
-      renderIntoIfChanged(actionsEl, sig, `
-        ${computed.disputed > 0
-          ? `<button type="button" class="btn btn-primary btn-sm" data-ws-action="review-disputed">Review Disputed (${computed.disputed})</button>`
-          : `<button type="button" class="btn btn-primary btn-sm" data-ws-action="toggle-autolabel" aria-pressed="${state.step6AutolabelOpen}">${state.step6AutolabelOpen ? "Hide Auto-Label" : "Auto-Label Reps"}</button>`}
-        <button type="button" class="btn btn-secondary btn-sm" data-ws-action="open-calibration">Calibration</button>
-        <button type="button" class="btn btn-secondary btn-sm" data-ws-action="open-manual-labeler">Mark Clip</button>
-        <button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-review-handoff" aria-expanded="${state.trReviewHandoffOpen}">Ask AI Agent</button>`);
-    }
-
-    const handoffEl = $("trReviewHandoffMount");
-    if (handoffEl) {
-      handoffEl.classList.toggle("hidden", !state.trReviewHandoffOpen);
-      if (state.trReviewHandoffOpen) {
-        renderIntoIfChanged(handoffEl, "labels-handoff", `
-          <div class="agent-handoff-head">
-            <span class="agent-handoff-title">Copy this prompt to review reps with your MCP-connected AI agent</span>
-            <div class="inline-actions">
-              <button type="button" class="btn btn-primary btn-sm" data-ws-action="copy-label-prompt">Copy prompt</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-review-handoff">Close</button>
-            </div>
-          </div>
-          <pre class="agent-handoff-prompt mono">${escapeHtml(STEP_WORKSPACE_META.labels.prompt)}</pre>`);
-      }
-    }
-
-    renderStep6Extras();
-    syncStep6ManualView();
-    renderLabelBrowser();
-  }
-
-  function renderTrainingModels(computed) {
-    const runs = computed.runs;
-    const activeRun = runs.find((r) => r.run_id === state.activeRunId) || runs[0] || null;
-    const lc = state.pipelineStatus?.label_counts || {};
-    const canTrain = computed.withDots > 0 && Number(lc.accepted_train || 0) > 0 && Number(lc.accepted_test || 0) > 0;
-    const info = state.bundleInfo;
-
-    const bandEl = $("trModelsBundleBand");
-    if (bandEl) {
-      const bSig = `${state.bundleLoaded}|${activeRun?.run_id || ""}|${canTrain}|${state.bundleVerifyBusy}|${state.bundleLoadBusy}|${state.trModelsOptionsOpen}|${info?.bundle_version || ""}`;
-      const titleText = state.bundleLoaded
-        ? `${activeRun?.run_id ? `${activeRun.run_id} · ` : ""}Trained Model Bundle`
-        : activeRun
-          ? `${activeRun.run_id} · Ready to Load`
-          : "No Trained Model Yet";
-      const badgesHtml = state.bundleLoaded
-        ? `<span class="badge ok">Loaded in Testing</span>${info?.bundle_version ? `<span class="badge neutral mono">v${escapeHtml(info.bundle_version)}</span>` : ""}`
-        : activeRun
-          ? `<span class="badge accent">Saved snapshot</span>`
-          : `<span class="badge neutral">Angle Rules live in Testing</span>`;
-      const metaHtml = state.bundleLoaded
-        ? `<span>Skeleton: ${escapeHtml(info?.skeleton_id || "coco17")}</span><span>·</span><span>Pose model: ${escapeHtml(info?.pose_model_id || state.index?.active_pose_model_id || "—")}</span>`
-        : canTrain
-          ? `<span>Ready to train on ${Number(lc.accepted_train || 0)} train &amp; ${Number(lc.accepted_test || 0)} test accepted/gold labels</span>`
-          : `<span>Training gate: needs dots + accepted/gold labels in both train (${Number(lc.accepted_train || 0)}) and test (${Number(lc.accepted_test || 0)})</span>`;
-
-      renderIntoIfChanged(bandEl, bSig, `
-        <div class="tr-bundle-left">
-          <div class="tr-bundle-title-row">
-            <span class="tr-bundle-title">${escapeHtml(titleText)}</span>
-            ${badgesHtml}
-          </div>
-          <div class="tr-bundle-meta-row">${metaHtml}</div>
-        </div>
-        <div class="tr-bundle-actions">
-          <button type="button" class="btn btn-secondary btn-sm" data-ws-action="verify-bundle" ${state.bundleVerifyBusy ? "disabled" : ""}>${state.bundleVerifyBusy ? "Verifying…" : "Verify Bundle"}</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-models-options" aria-expanded="${state.trModelsOptionsOpen}">Options ▾</button>
-          <button type="button" class="btn ${state.bundleLoaded ? "btn-secondary" : "btn-primary"} btn-sm" data-ws-action="train-model" ${canTrain ? "" : "disabled"} title="${canTrain ? "Train and benchmark on locked person splits" : "Needs dots and accepted/gold labels in both train and test splits"}">${runs.length ? "Train New Run" : "Train &amp; Benchmark"}</button>
-          ${state.bundleLoaded
-            ? `<button type="button" class="btn btn-primary btn-sm" data-ws-action="open-testing">Test This Model →</button>`
-            : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="load-bundle" ${state.bundleLoadBusy ? "disabled" : ""}>${state.bundleLoadBusy ? "Loading…" : "Load Bundle"}</button>`}
-        </div>`);
-    }
-
-    const optsMount = $("trModelsOptionsMount");
-    if (optsMount) {
-      const oSig = `${state.trModelsOptionsOpen}|${state.bundleVerifyError || ""}|${Boolean(state.bundleVerifyResult)}`;
-      if (!state.trModelsOptionsOpen && !state.bundleVerifyError && !state.bundleVerifyResult) {
-        renderIntoIfChanged(optsMount, oSig, "");
-      } else {
-        const epochs = state.settings?.default_train_epochs ?? 12;
-        renderIntoIfChanged(optsMount, oSig, `
-          <div class="tr-drawer-panel">
-            <div class="tr-drawer-panel-head">
-              <h3>Training &amp; Bundle Options</h3>
-              <button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-models-options">Close</button>
-            </div>
-            <div class="ws-form-grid">
-              <form id="wsTrainOptionsForm" class="ws-col-6 inline-actions" style="flex-wrap:wrap;gap:10px">
-                <label class="field-inline"><span>Epochs</span><input type="number" id="wsTrainEpochs" min="1" max="200" value="${epochs}" style="width:74px" /></label>
-                <label class="ws-check-label"><input type="checkbox" id="wsTrainForcePromote" /> Force promote over champion</label>
-              </form>
-              <div class="ws-col-6 inline-actions" style="flex-wrap:wrap;gap:8px">
-                <input type="text" id="wsBundleCustomDir" class="input-mono" placeholder="Custom bundle directory (optional)" style="flex:1;min-width:200px" />
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="verify-bundle">Verify Dir</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="load-bundle">Load Dir</button>
-              </div>
-            </div>
-            <div id="wsBundleReportMount"></div>
-          </div>`, () => renderBundleReportMount());
-        renderBundleReportMount();
-      }
-    }
-
-    // Model Benchmark Leaderboard
-    const lbMount = $("trModelsLeaderboardMount");
-    if (lbMount) {
-      const rows = Array.isArray(state.benchmarkRows) ? state.benchmarkRows : [];
-      const sorted = rows.slice().sort((a, b) => Number(b.combined_score || 0) - Number(a.combined_score || 0));
-      const bestScore = sorted.length ? Math.max(...sorted.map((r) => Number(r.combined_score || 0))) : 0;
-      const bestRep = sorted.length ? Math.max(...sorted.map((r) => Number(r.rep_f1 || 0))) : 0;
-      const bestFault = sorted.length ? Math.max(...sorted.map((r) => Number(r.fault_f1 || 0))) : 0;
-      const lbSig = `${sorted.length}|${sorted.map((r) => `${r.model}:${r.combined_score}:${r.rep_f1}:${r.fault_f1}`).join(",")}`;
-
-      const bodyHtml = sorted.length === 0
-        ? `<table class="tr-ledger-table">
-            <thead><tr><th>Model</th><th>Type</th><th>Role</th><th>Status</th></tr></thead>
-            <tbody>
-              <tr><td><span class="tr-model-name">Rust Angle Rules</span></td><td class="mono">baseline_1</td><td>Simple rule threshold baseline</td><td><span class="badge neutral">Available in Testing</span></td></tr>
-              <tr><td><span class="tr-model-name">Supervised TCN</span></td><td class="mono">baseline_2</td><td>Small supervised sequence model</td><td><span class="badge neutral">Not trained</span></td></tr>
-              <tr><td><span class="tr-model-name">Skeleton JEPA (SIGReg)</span></td><td class="mono">candidate_3a</td><td>Self-supervised embedding model</td><td><span class="badge neutral">Not trained</span></td></tr>
-              <tr><td><span class="tr-model-name">Skeleton MAE</span></td><td class="mono">candidate_3b</td><td>Masked autoencoder candidate</td><td><span class="badge neutral">Not trained</span></td></tr>
-            </tbody>
-          </table>`
-        : `<table class="tr-ledger-table">
-            <thead>
-              <tr>
-                <th>Rank</th>
-                <th>Model</th>
-                <th>Combined Score</th>
-                <th style="text-align:right">Rep F1</th>
-                <th style="text-align:right">Fault F1</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${sorted.map((r, i) => {
-                const score = Number(r.combined_score || 0);
-                const rep = Number(r.rep_f1 || 0);
-                const fault = Number(r.fault_f1 || 0);
-                const isChamp = i === 0 && score > 0;
-                return `<tr class="${isChamp ? "is-champion" : ""}">
-                  <td class="tr-idx-col">${isChamp ? `<span class="tr-rank-champ"><span class="status-dot ok"></span>01</span>` : String(i + 1).padStart(2, "0")}</td>
-                  <td><div class="tr-clip-stack"><span class="tr-model-name">${escapeHtml(formatModelName(r.model))}</span><span class="tr-clip-meta">${escapeHtml(r.model)}</span></div></td>
-                  <td><div class="tr-score-cell"><span class="tr-score-val${isChamp ? " is-best" : ""}">${score.toFixed(2)}</span><div class="tr-conf-track"><div class="tr-conf-fill${isChamp ? "" : (score < 0.75 ? " is-muted" : " is-warn")}" style="transform:scaleX(${Math.max(0, Math.min(1, score)).toFixed(3)})"></div></div></div></td>
-                  <td class="tr-num${rep === bestRep && bestRep > 0 ? " is-best" : ""}">${rep.toFixed(2)}</td>
-                  <td class="tr-num${fault === bestFault && bestFault > 0 ? " is-best" : ""}">${fault.toFixed(2)}</td>
-                  <td><span class="badge ${isChamp ? "ok" : "neutral"}">${isChamp ? "Champion" : "Evaluated"}</span></td>
-                </tr>`;
-              }).join("")}
-            </tbody>
-          </table>`;
-
-      renderIntoIfChanged(lbMount, lbSig, `
-        <div class="tr-ov-head">
-          <h2>Model Benchmark Leaderboard</h2>
-          <span class="tr-ov-meta">Locked person-level test split · All models evaluated on identical recordings</span>
-        </div>
-        <div class="tr-ledger-frame">${bodyHtml}</div>`);
-    }
-
-    // Run History
-    const runsMount = $("trModelsRunsMount");
-    if (runsMount) {
-      const editOn = Boolean(state.trModelsEditMode);
-      const rSig = `${editOn}|${state.activeRunId || ""}|${state.promotingRunId || ""}|${runs.map((r) => `${r.run_id}:${r.status}:${r.metrics?.combined_score || ""}`).join(",")}`;
-      const bodyHtml = runs.length === 0
-        ? `<div class="tr-ledger-empty"><strong>No saved training runs yet</strong><p>When you run Train &amp; Benchmark, each run saves an isolated snapshot folder here for safe champion/challenger promotion and rollback.</p></div>`
-        : `<table class="tr-ledger-table">
-            <thead>
-              <tr>
-                <th>Run</th>
-                <th>Details</th>
-                <th style="text-align:right">Score</th>
-                <th>Status</th>
-                <th style="text-align:right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${runs.map((r) => {
-                const isActive = r.run_id === state.activeRunId;
-                const score = r.metrics?.combined_score;
-                return `<tr>
-                  <td class="mono" style="font-weight:600">${escapeHtml(r.run_id)}</td>
-                  <td class="mono" style="font-size:12px;color:var(--color-ink-secondary)">${escapeHtml(r.created_at ? String(r.created_at).slice(0, 16).replace("T", " ") : "—")}${r.git_commit ? ` · ${escapeHtml(r.git_commit)}` : ""}</td>
-                  <td class="tr-num${isActive ? " is-best" : ""}">${score != null ? Number(score).toFixed(2) : "—"}</td>
-                  <td><span class="badge ${isActive ? "ok" : "neutral"}">${isActive ? "Active Champion" : escapeHtml(r.status || "Archived")}</span></td>
-                  <td class="tr-row-actions">
-                    ${isActive ? `<span class="tr-ov-meta">In use</span>` : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="promote-run" data-run-id="${escapeHtml(r.run_id)}" ${state.promotingRunId ? "disabled" : ""}>Promote</button>`}
-                    ${!isActive && editOn ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="delete-run" data-run-id="${escapeHtml(r.run_id)}">Delete</button>` : ""}
-                  </td>
-                </tr>`;
-              }).join("")}
-            </tbody>
-          </table>`;
-
-      renderIntoIfChanged(runsMount, rSig, `
-        <div class="tr-ov-head">
-          <h2>Run History</h2>
-          <div class="inline-actions">
-            <span class="tr-ov-meta">Folder-based snapshots for instant rollback</span>
-            ${runs.length ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-models-edit" aria-pressed="${editOn}">${editOn ? "Done" : "Manage"}</button>` : ""}
-          </div>
-        </div>
-        <div class="tr-ledger-frame">${bodyHtml}</div>`);
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="dots">3. Body Dots</button>`
+            : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="trained">7. Train</button>`}`);
     }
   }
 
   function renderTrainingWorkspace() {
-    if (!$("trainingTabBar")) return;
+    if (!$("trViewOverview") || !$("trViewStep")) return;
     const computed = computePipelineStages();
     renderTrainingTabs(computed);
+    renderSidebarTrainingSteps();
     renderStepFeedbackBanner();
     syncStepJobStrip();
-    if (state.trainingSubTab === "overview") renderTrainingOverview(computed);
-    else if (state.trainingSubTab === "dataset") renderTrainingDataset(computed);
-    else if (state.trainingSubTab === "review") renderTrainingReview(computed);
-    else if (state.trainingSubTab === "models") renderTrainingModels(computed);
+    if ((state.trainingSubTab || "overview") === "overview") {
+      renderTrainingOverview(computed);
+    } else {
+      renderStepWorkspace();
+    }
   }
 
   function getLatestJobForStep(stepId) {
@@ -4997,7 +4756,7 @@
     switch (stepId) {
       case "seeing_model":
         statusText = activeModel
-          ? `Active: ${activeModel.name} · skeleton ${activeModel.skeleton_id || "coco17"} · licence ${activeModel.licence || "unlisted"}.`
+          ? "Switching applies to future extractions — re-extract clips in Step 3 so all dot tables match."
           : "No seeing model is active yet. Download an Apache-2.0 MoveNet model below or register a local ONNX file.";
         break;
       case "videos":
@@ -5178,7 +4937,7 @@
   }
 
   function renderFlowBoard() {
-    renderTrainingWorkspace();
+    renderSidebarTrainingSteps();
     const followBtn = $("btnFollowLive");
     if (followBtn) {
       followBtn.setAttribute("aria-pressed", String(state.followLiveStage));
@@ -5457,6 +5216,12 @@
   function renderStepFeedbackBanner() {
     const row = $("wsFeedbackRow");
     if (!row) return;
+    if ((state.trainingSubTab || "overview") === "overview") {
+      row.classList.add("hidden");
+      row.innerHTML = "";
+      row.dataset.sig = "";
+      return;
+    }
     const stationId = getTheaterStationId();
     const fb = state.stepFeedback[stationId];
     if (!fb || !fb.message) {
@@ -5483,9 +5248,12 @@
   function syncStepJobStrip() {
     const strip = $("stepJobStrip");
     if (!strip) return;
+    const isOverview = (state.trainingSubTab || "overview") === "overview";
     const stationId = getTheaterStationId();
-    const runningJob = getRunningJobForStep(stationId);
-    const latestJob = runningJob || getLatestJobForStep(stationId);
+    const runningJob = isOverview
+      ? (getRunningJobs().sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))[0] || null)
+      : getRunningJobForStep(stationId);
+    const latestJob = runningJob || (isOverview ? null : getLatestJobForStep(stationId));
     const showFailed = !runningJob && latestJob && latestJob.status === "failed";
 
     if (!runningJob && !showFailed) {
@@ -5570,15 +5338,11 @@
           const dl = state.downloadingModelId;
           return [
             { action: "download-model", modelId: "movenet_thunder", label: dl ? "Downloading model…" : "Download MoveNet Thunder", primary: true, noJob: true, extraDisabled: Boolean(dl) },
-            { action: "open-settings", pref: "pref-models", label: "Register Custom ONNX" },
           ];
         }
-        return [
-          info.done
-            ? { action: "goto-step", step: "videos", label: "Next: Import Videos", primary: true }
-            : { action: "download-model", modelId: "movenet_lightning", label: state.downloadingModelId ? "Downloading…" : "Get Faster Model (Lightning)", primary: false, noJob: true, extraDisabled: Boolean(state.downloadingModelId) },
-          { action: "open-settings", pref: "pref-models", label: "Model Settings" },
-        ];
+        return info.done
+          ? [{ action: "goto-step", step: "videos", label: "Next: Import Videos", primary: true }]
+          : [{ action: "download-model", modelId: "movenet_lightning", label: state.downloadingModelId ? "Downloading…" : "Get Faster Model (Lightning)", primary: true, noJob: true, extraDisabled: Boolean(state.downloadingModelId) }];
       case "videos":
         return [{ action: "focus-import", label: videos.length ? "Add Another Video" : "Import Video", primary: true }];
       case "dots":
@@ -5879,67 +5643,88 @@
     const catalog = state.downloadableModels || [];
     const activeId = idx?.active_pose_model_id || "";
     const active = models.find((m) => m.model_id === activeId) || null;
-    const installedIds = new Set(models.map((m) => m.model_id));
+    const installedById = new Map(models.map((m) => [m.model_id, m]));
     const skelDots = active?.skeleton_id === "halpe26" ? "26" : "17";
+
+    // Unified list: each catalog or installed custom model appears exactly once.
+    const unified = [];
+    const seen = new Set();
+    for (const c of catalog) {
+      const inst = installedById.get(c.model_id) || null;
+      seen.add(c.model_id);
+      unified.push({
+        model_id: c.model_id,
+        name: inst?.name || c.name || c.model_id,
+        description: c.description || inst?.notes || "",
+        licence: inst?.licence || c.licence || "Apache-2.0",
+        commercial_ok: inst ? Boolean(inst.commercial_ok) : true,
+        skeleton_id: inst?.skeleton_id || c.skeleton_id || "coco17",
+        input_size: inst?.input_size || c.input_size,
+        size_bytes: c.size_bytes || null,
+        sha256: inst?.sha256 || "",
+        installed: Boolean(inst),
+        custom: false,
+      });
+    }
+    for (const m of models) {
+      if (seen.has(m.model_id)) continue;
+      unified.push({
+        model_id: m.model_id,
+        name: m.name || m.model_id,
+        description: m.notes || "Registered local ONNX pose model.",
+        licence: m.licence || "licence?",
+        commercial_ok: Boolean(m.commercial_ok),
+        skeleton_id: m.skeleton_id || "coco17",
+        input_size: m.input_size,
+        size_bytes: null,
+        sha256: m.sha256 || "",
+        installed: true,
+        custom: true,
+      });
+    }
+    unified.sort((a, b) => {
+      if (a.model_id === activeId) return -1;
+      if (b.model_id === activeId) return 1;
+      if (a.installed !== b.installed) return a.installed ? -1 : 1;
+      return 0;
+    });
 
     const sig = [
       stationId, activeId,
-      models.map((m) => `${m.model_id}:${m.status}:${m.licence}:${m.commercial_ok}:${m.sha256 || ""}`).join(","),
-      catalog.map((c) => c.model_id).join(","),
+      unified.map((u) => `${u.model_id}:${u.installed}:${u.licence}:${u.commercial_ok}:${u.sha256}`).join(","),
       state.downloadingModelId || "",
     ].join("|");
 
-    const installedHtml = models.length
-      ? `<div class="ws-model-grid">${models.map((m) => {
-          const isActive = m.model_id === activeId;
+    const cardsHtml = unified.length
+      ? `<div class="ws-model-grid">${unified.map((m) => {
+          const isActive = m.installed && m.model_id === activeId;
+          const thisDl = state.downloadingModelId === m.model_id;
+          const anyDl = Boolean(state.downloadingModelId);
+          const sizeMb = m.size_bytes ? `${(Number(m.size_bytes) / 1_000_000).toFixed(1)} MB` : "";
+          const action = isActive
+            ? `<span class="badge accent">Active</span>`
+            : m.installed
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="use-model" data-model-id="${escapeHtml(m.model_id)}">Use</button>`
+              : `<button type="button" class="btn btn-primary btn-sm" data-ws-action="download-model" data-model-id="${escapeHtml(m.model_id)}" ${anyDl ? "disabled" : ""}>${thisDl ? "Downloading…" : "Download"}</button>`;
           return `
             <div class="ws-model-option${isActive ? " is-active" : ""}">
               <div class="ws-model-top">
-                <span class="ws-model-name">${escapeHtml(m.name || m.model_id)}</span>
-                ${isActive ? `<span class="badge accent">Active</span>` : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="use-model" data-model-id="${escapeHtml(m.model_id)}">Use</button>`}
-              </div>
-              ${m.notes ? `<p class="ws-model-desc">${escapeHtml(m.notes)}</p>` : ""}
-              <div class="ws-badge-row">
-                <span class="badge neutral">${escapeHtml(m.skeleton_id || "coco17")}</span>
-                <span class="badge ${m.commercial_ok ? "ok" : "warn"}">${escapeHtml(m.licence || "licence?")}</span>
-                <span class="badge neutral mono">${escapeHtml(modelInputLabel(m.input_size))}</span>
-              </div>
-              <div class="ws-model-foot">
-                <span class="ws-sha" title="SHA-256 ${escapeHtml(m.sha256 || "")}">sha256: ${escapeHtml(String(m.sha256 || "").slice(0, 12) || "--")}…</span>
-              </div>
-            </div>
-          `;
-        }).join("")}</div>`
-      : `<p class="ws-inline-note">No seeing models installed yet. Download one of the Apache-2.0 MoveNet models below — it is verified by SHA-256 before use.</p>`;
-
-    const catalogHtml = catalog.length
-      ? `<div class="ws-model-grid">${catalog.map((c) => {
-          const installed = installedIds.has(c.model_id);
-          const thisDl = state.downloadingModelId === c.model_id;
-          const anyDl = Boolean(state.downloadingModelId);
-          const sizeMb = c.size_bytes ? `${(Number(c.size_bytes) / 1_000_000).toFixed(1)} MB` : "--";
-          let action = `<button type="button" class="btn btn-primary btn-sm" data-ws-action="download-model" data-model-id="${escapeHtml(c.model_id)}" ${anyDl ? "disabled" : ""}>${thisDl ? "Downloading…" : "Download"}</button>`;
-          if (installed) {
-            const isActive = c.model_id === activeId;
-            action = isActive
-              ? `<span class="badge accent">Active</span>`
-              : `<span class="badge ok">Installed</span><button type="button" class="btn btn-secondary btn-sm" data-ws-action="use-model" data-model-id="${escapeHtml(c.model_id)}">Use</button>`;
-          }
-          return `
-            <div class="ws-model-option${installed && c.model_id === activeId ? " is-active" : ""}">
-              <div class="ws-model-top">
-                <span class="ws-model-name">${escapeHtml(c.name)}</span>
-                <span class="badge ok">${escapeHtml(c.licence || "Apache-2.0")}</span>
-              </div>
-              <p class="ws-model-desc">${escapeHtml(c.description || "")}</p>
-              <div class="ws-model-foot">
-                <span class="ws-badge-row"><span class="badge neutral mono">${sizeMb}</span><span class="badge neutral mono">${escapeHtml(modelInputLabel(c.input_size))}</span></span>
+                <span class="ws-model-name">${escapeHtml(m.name)}</span>
                 <div class="ws-badge-row">${action}</div>
               </div>
+              ${m.description ? `<p class="ws-model-desc">${escapeHtml(m.description)}</p>` : ""}
+              <div class="ws-badge-row">
+                <span class="badge neutral">${escapeHtml(m.skeleton_id)}</span>
+                <span class="badge ${m.commercial_ok ? "ok" : "warn"}">${escapeHtml(m.licence)}</span>
+                <span class="badge neutral mono">${escapeHtml(modelInputLabel(m.input_size))}</span>
+                ${sizeMb ? `<span class="badge neutral mono">${sizeMb}</span>` : ""}
+                ${m.custom ? `<span class="badge neutral">Custom</span>` : ""}
+              </div>
+              ${m.installed ? `<div class="ws-model-foot"><span class="ws-sha" title="SHA-256 ${escapeHtml(m.sha256)}">sha256: ${escapeHtml(String(m.sha256 || "").slice(0, 12) || "--")}…</span></div>` : ""}
             </div>
           `;
         }).join("")}</div>`
-      : `<p class="ws-inline-note">Model catalog unavailable — check server connection.</p>`;
+      : `<p class="ws-inline-note">No seeing models available yet — check server connection or register a local ONNX file.</p>`;
 
     return {
       sig,
@@ -5948,7 +5733,7 @@
           <div class="ws-kpi-cell">
             <span class="ws-kpi-label">Active seeing model</span>
             <span class="ws-kpi-value text-val wrap">${escapeHtml(active ? (active.name || active.model_id) : "None")}</span>
-            <span class="ws-kpi-sub">${escapeHtml(activeId || "Download one below to begin")}</span>
+            <span class="ws-kpi-sub">${escapeHtml(activeId || "Download or register one below")}</span>
           </div>
           <div class="ws-kpi-cell">
             <span class="ws-kpi-label">Keypoints per frame</span>
@@ -5970,31 +5755,12 @@
         <div class="ws-section">
           <div class="ws-section-head">
             <div>
-              <h3>Installed seeing models</h3>
-              <p class="ws-section-sub">Switching changes which model extracts future dot tables. Re-extract existing videos after switching so every dot table comes from the same seeing model.</p>
+              <h3>Seeing models</h3>
+              <p class="ws-section-sub">Recommended Apache-2.0 MoveNet models download directly with SHA-256 verification. <strong>Thunder</strong> is best for slow stretches and lying-down poses; <strong>Lightning</strong> is fastest.</p>
             </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="enable-takeover-focus" data-focus="reg_ws_model_id">Register Custom ONNX</button>
           </div>
-          ${installedHtml}
-        </div>
-
-        <div class="ws-section">
-          <div class="ws-section-head">
-            <div>
-              <h3>Download recommended models (Apache-2.0)</h3>
-              <p class="ws-section-sub">Downloaded directly to this machine with SHA-256 verification. <strong>Lightning</strong> is fastest; <strong>Thunder</strong> is more accurate on slow stretches and lying-down poses.</p>
-            </div>
-          </div>
-          ${catalogHtml}
-        </div>
-
-        <div class="ws-section">
-          <div class="ws-section-head">
-            <div>
-              <h3>Have your own ONNX pose model?</h3>
-              <p class="ws-section-sub">Register a local <code>.onnx</code> file to fingerprint its SHA-256 checksum. Check its training-data licence before commercial use — code licence and dataset licence can differ.</p>
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="enable-takeover-focus" data-focus="reg_ws_model_id">Register ONNX Manually</button>
-          </div>
+          ${cardsHtml}
         </div>
       `,
     };
@@ -6093,93 +5859,87 @@
     const licenceTagged = videos.filter((v) => Boolean(v.licence)).length;
     const takeover = isStepTakenOver("videos");
     const importOpen = step2ImportIsOpen(videos);
-    const selectedVid = videos.find((v) => v.video_id === state.selectedStageVideoId) || videos[videos.length - 1] || null;
+    const exFilter = state.step2ExerciseFilter || "all";
+    const spFilter = state.step2SplitFilter || "all";
+    const filtered = videos.filter((v) => {
+      if (exFilter !== "all" && v.exercise_id !== exFilter) return false;
+      if (spFilter !== "all" && (v.split || "unassigned") !== spFilter) return false;
+      return true;
+    });
+    const inspectedId = state.clipInspector?.open && state.clipInspector.mode === "video" ? state.clipInspector.videoId : null;
 
     const exCounts = {};
     videos.forEach((v) => { exCounts[v.exercise_id] = (exCounts[v.exercise_id] || 0) + 1; });
     const exSummary = Object.entries(exCounts).map(([k, n]) => `${formatExercise(k)} ${n}`).join(" · ");
 
     const sig = [
-      stationId, importOpen, state.step2ImportMode, takeover,
-      selectedVid?.video_id || "none",
+      stationId, importOpen, state.step2ImportMode, takeover, exFilter, spFilter, inspectedId || "",
       videos.map((v) => [v.video_id, v.person_id, v.exercise_id, v.split, v.dot_table_path ? "1" : "0", v.licence || "", v.commercial_ok, v.camera_view || ""].join(":")).join("|"),
     ].join("|");
 
     let libraryHtml = "";
-    if (videos.length > 0 && selectedVid) {
-      const camLabel = { side: "Side view", front: "Front view", other: "Other angle" }[selectedVid.camera_view] || "Not recorded";
-      const rows = videos.map((v) => {
-        const dur = formatDurationSec(v.duration_ms);
-        return `
-          <tr class="${v.video_id === selectedVid.video_id ? "ws-row-selected" : ""}${takeover ? "" : " ws-clickable-row"}" data-ws-select-kind="stage" data-ws-select-video="${escapeHtml(v.video_id)}">
-            <td>
-              <span class="ws-table-name">${escapeHtml(v.filename || v.video_id)}</span>
-              <span class="ws-table-sub">${escapeHtml(v.video_id)}</span>
-            </td>
-            <td>${takeover
-              ? `<input type="text" class="ws-cell-input input-mono" data-video-field="person_id" data-video-id="${escapeHtml(v.video_id)}" value="${escapeHtml(v.person_id)}" aria-label="Person ID for ${escapeHtml(v.filename)}" />`
-              : `<span class="mono">${escapeHtml(v.person_id)}</span>`}</td>
-            <td>${takeover
-              ? `<select class="ws-cell-select" data-video-field="exercise_id" data-video-id="${escapeHtml(v.video_id)}" aria-label="Exercise for ${escapeHtml(v.filename)}">${exerciseOptionsHtml(v.exercise_id)}</select>`
-              : escapeHtml(formatExercise(v.exercise_id))}</td>
-            <td>${takeover
-              ? `<select class="ws-cell-select" data-video-field="split" data-video-id="${escapeHtml(v.video_id)}" aria-label="Split for ${escapeHtml(v.filename)}">${splitOptionsHtml(v.split || "train")}</select>`
-              : splitBadgeHtml(v.split)}</td>
-            <td><span class="badge ${v.licence ? "neutral" : "warn"}" title="${escapeHtml(v.licence || "No licence recorded")}">${v.licence ? escapeHtml(v.licence) : "Missing"}</span></td>
-            <td>${v.dot_table_path ? `<span class="badge ok">Dots</span>` : `<span class="badge neutral">Raw</span>`}</td>
-            <td class="num mono">${dur}</td>
-            ${takeover ? `<td class="num"><button type="button" class="btn btn-secondary btn-sm" data-ws-action="delete-video" data-video-id="${escapeHtml(v.video_id)}">Delete</button></td>` : ""}
-          </tr>
-        `;
-      }).join("");
+    if (videos.length > 0) {
+      const rows = filtered.length
+        ? filtered.map((v) => {
+            const dur = formatDurationSec(v.duration_ms);
+            const camLabel = { side: "Side view", front: "Front view", other: "Other angle" }[v.camera_view] || "Unspecified view";
+            return `
+              <tr class="${v.video_id === inspectedId ? "ws-row-selected" : ""}${takeover ? "" : " ws-clickable-row"}" data-ws-select-kind="stage" data-ws-select-video="${escapeHtml(v.video_id)}">
+                <td>
+                  <span class="ws-table-name">${escapeHtml(v.filename || v.video_id)}</span>
+                  <span class="ws-table-sub">${escapeHtml(camLabel)}${v.dataset ? ` · ${escapeHtml(v.dataset)}` : ""}</span>
+                </td>
+                <td>${takeover
+                  ? `<input type="text" class="ws-cell-input input-mono" data-video-field="person_id" data-video-id="${escapeHtml(v.video_id)}" value="${escapeHtml(v.person_id)}" aria-label="Person ID for ${escapeHtml(v.filename)}" />`
+                  : `<span class="mono">${escapeHtml(v.person_id)}</span>`}</td>
+                <td>${takeover
+                  ? `<select class="ws-cell-select" data-video-field="exercise_id" data-video-id="${escapeHtml(v.video_id)}" aria-label="Exercise for ${escapeHtml(v.filename)}">${exerciseOptionsHtml(v.exercise_id)}</select>`
+                  : escapeHtml(formatExercise(v.exercise_id))}</td>
+                <td>${takeover
+                  ? `<select class="ws-cell-select" data-video-field="split" data-video-id="${escapeHtml(v.video_id)}" aria-label="Split for ${escapeHtml(v.filename)}">${splitOptionsHtml(v.split || "train")}</select>`
+                  : splitBadgeHtml(v.split)}</td>
+                <td><span class="badge ${v.licence ? "neutral" : "warn"}" title="${escapeHtml(v.licence || "No licence recorded")}">${v.licence ? escapeHtml(v.licence) : "Missing"}</span></td>
+                <td>${v.dot_table_path ? `<span class="badge ok">Dots</span>` : `<span class="badge neutral">Raw</span>`}</td>
+                <td class="num mono">${dur}</td>
+                <td class="num">
+                  <div class="ws-row-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" data-ws-action="inspect-video" data-video-id="${escapeHtml(v.video_id)}">Preview</button>
+                    ${takeover ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="delete-video" data-video-id="${escapeHtml(v.video_id)}">Delete</button>` : ""}
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join("")
+        : `<tr><td colspan="8" class="empty-cell">No clips match these filters — clear the exercise or split filter to show all ${videos.length} clips.</td></tr>`;
 
       libraryHtml = `
-        <div class="ws-section">
-          <div class="ws-split-preview">
-            <div>
-              <div class="ws-video-bar-pair">
-                <div class="ws-video-frame">
-                  <video src="/api/videos/${encodeURIComponent(selectedVid.video_id)}/stream" muted playsinline controls preload="metadata"></video>
-                </div>
-                <div class="ws-video-meta-bar">
-                  <span><strong>${escapeHtml(formatExercise(selectedVid.exercise_id))}</strong> · ${escapeHtml(selectedVid.filename)}</span>
-                  <span class="mono">${escapeHtml(selectedVid.person_id)} · ${escapeHtml(formatSplitName(selectedVid.split))}</span>
-                </div>
-              </div>
-            </div>
-            <div class="ws-panel">
-              <div class="ws-badge-row" style="margin-bottom:10px">
-                ${splitBadgeHtml(selectedVid.split)}
-                ${selectedVid.dot_table_path ? `<span class="badge ok">Dots extracted</span>` : `<span class="badge neutral">Raw clip</span>`}
-                <span class="badge ${selectedVid.licence ? "neutral" : "warn"}">${escapeHtml(selectedVid.licence || "No licence tag")}</span>
-              </div>
-              <p class="ws-model-desc" style="margin-bottom:10px">Person <strong class="mono">${escapeHtml(selectedVid.person_id)}</strong> · Camera: ${escapeHtml(camLabel)}${selectedVid.dataset ? ` · Source: ${escapeHtml(selectedVid.dataset)}` : ""}.</p>
-              <div class="ws-verify-grid">
-                <div class="ws-verify-item"><span>Resolution</span><span class="mono">${selectedVid.width || "--"}×${selectedVid.height || "--"}</span></div>
-                <div class="ws-verify-item"><span>Frame rate</span><span class="mono">${selectedVid.fps ? `${Number(selectedVid.fps).toFixed(1)} fps` : "--"}</span></div>
-                <div class="ws-verify-item"><span>Duration</span><span class="mono">${formatDurationSec(selectedVid.duration_ms)}</span></div>
-                <div class="ws-verify-item"><span>Commercial OK</span><span>${selectedVid.commercial_ok == null ? "--" : selectedVid.commercial_ok ? "Yes" : "No"}</span></div>
-              </div>
-              <div class="ws-form-actions" style="margin-top:12px">
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="extract-one" data-video-id="${escapeHtml(selectedVid.video_id)}">${selectedVid.dot_table_path ? "Re-extract Dots" : "Extract Dots Now"}</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="dots">Open Body Dots</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
         <div class="ws-section flush">
           <div class="ws-section-head">
             <div>
-              <h3>Imported clips <span class="count-tag">${videos.length}</span></h3>
-              <p class="ws-section-sub">${takeover ? "Takeover is on — click any field in Person, Exercise, or Split to edit and save. Test-split clips cannot move once locked." : "Click any row to preview it. Turn on Do this step myself to edit person IDs, splits, or delete clips."}</p>
+              <h3>Imported clips <span class="count-tag">${filtered.length}${filtered.length !== videos.length ? ` / ${videos.length}` : ""}</span></h3>
+              <p class="ws-section-sub">${takeover ? "Takeover is on — edit Person, Exercise, or Split inline. Click Preview to watch any clip in the side inspector." : "Click any row or Preview to open the video player and metadata drawer without crowding the table."}</p>
+            </div>
+            <div class="ws-table-filters">
+              <select class="tr-ledger-select" id="wsStep2ExFilter" aria-label="Filter clips by exercise">
+                <option value="all"${exFilter === "all" ? " selected" : ""}>All exercises</option>
+                <option value="squat"${exFilter === "squat" ? " selected" : ""}>Squat</option>
+                <option value="glute_bridge"${exFilter === "glute_bridge" ? " selected" : ""}>Glute Bridge</option>
+                <option value="bird_dog"${exFilter === "bird_dog" ? " selected" : ""}>Bird-Dog</option>
+              </select>
+              <select class="tr-ledger-select" id="wsStep2SpFilter" aria-label="Filter clips by split">
+                <option value="all"${spFilter === "all" ? " selected" : ""}>All splits</option>
+                <option value="train"${spFilter === "train" ? " selected" : ""}>Train</option>
+                <option value="val"${spFilter === "val" ? " selected" : ""}>Val</option>
+                <option value="test"${spFilter === "test" ? " selected" : ""}>Test</option>
+                <option value="unassigned"${spFilter === "unassigned" ? " selected" : ""}>Unassigned</option>
+              </select>
             </div>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Clip</th><th>Person</th><th>Exercise</th><th>Split</th><th>Licence</th><th>Body dots</th><th class="num">Length</th>${takeover ? `<th class="num">Action</th>` : ""}
+                  <th>Clip</th><th>Person</th><th>Exercise</th><th>Split</th><th>Licence</th><th>Body dots</th><th class="num">Length</th><th class="num">Action</th>
                 </tr>
               </thead>
               <tbody>${rows}</tbody>
@@ -6248,20 +6008,56 @@
     };
   }
 
+  function ensureDotsSummariesForVideos() {
+    const videos = state.index?.videos || [];
+    videos.forEach((v) => {
+      if (!v.dot_table_path) {
+        if (state.dotsSummariesByVideo[v.video_id]) delete state.dotsSummariesByVideo[v.video_id];
+        return;
+      }
+      const cur = state.dotsSummariesByVideo[v.video_id];
+      if (cur && cur.path === v.dot_table_path && !cur.stale) return;
+      if (cur && cur.loading && cur.path === v.dot_table_path) return;
+      state.dotsSummariesByVideo[v.video_id] = { path: v.dot_table_path, loading: true, data: null, error: null };
+      api(`/api/videos/${encodeURIComponent(v.video_id)}/dots/summary`)
+        .then((data) => {
+          const entry = state.dotsSummariesByVideo[v.video_id];
+          if (!entry || entry.path !== v.dot_table_path) return;
+          state.dotsSummariesByVideo[v.video_id] = { path: v.dot_table_path, loading: false, data, error: null };
+          if (state.activeTab === "training" && state.trainingSubTab === "step" && getTheaterStationId() === "dots") {
+            renderStepWorkspace();
+          }
+          if (state.clipInspector?.open && state.clipInspector.videoId === v.video_id && state.clipInspector.mode === "dots") {
+            renderDotsSummaryMount();
+          }
+        })
+        .catch((err) => {
+          const entry = state.dotsSummariesByVideo[v.video_id];
+          if (!entry || entry.path !== v.dot_table_path) return;
+          state.dotsSummariesByVideo[v.video_id] = { path: v.dot_table_path, loading: false, data: null, error: err.message };
+          if (state.activeTab === "training" && state.trainingSubTab === "step" && getTheaterStationId() === "dots") {
+            renderStepWorkspace();
+          }
+        });
+    });
+  }
+
   function buildStep3Body(stationId) {
     const videos = state.index?.videos || [];
     const withDots = videos.filter((v) => Boolean(v.dot_table_path)).length;
     const activeModelId = state.index?.active_pose_model_id || "None";
+    const activeModel = (state.index?.models || []).find((m) => m.model_id === activeModelId) || null;
+    const activeSha = activeModel?.sha256 || "";
     const takeover = isStepTakenOver("dots");
-    if (videos.length > 0 && !videos.some((v) => v.video_id === state.selectedDotsVideoId)) {
-      const firstWithDots = videos.find((v) => v.dot_table_path) || videos[0];
-      state.selectedDotsVideoId = firstWithDots.video_id;
-    }
-    const selVideo = videos.find((v) => v.video_id === state.selectedDotsVideoId) || null;
+    const inspectedId = state.clipInspector?.open && state.clipInspector.mode === "dots" ? state.clipInspector.videoId : null;
+
+    const sumSig = videos.map((v) => {
+      const e = state.dotsSummariesByVideo[v.video_id];
+      return `${v.video_id}:${v.dot_table_path || ""}:${e ? (e.loading ? "L" : e.data ? `${e.data.frame_count}:${e.data.mean_keypoint_score}:${e.data.low_confidence_frame_fraction}:${e.data.pose_model_sha256 || ""}` : "E") : "N"}`;
+    }).join(",");
 
     const sig = [
-      stationId, videos.length === 0, selVideo?.video_id || "none", activeModelId, takeover,
-      videos.map((v) => v.video_id).join(","),
+      stationId, videos.length === 0, activeModelId, activeSha, takeover, inspectedId || "", sumSig,
     ].join("|");
 
     if (videos.length === 0) {
@@ -6275,7 +6071,7 @@
               </div>
               <div>
                 <h3>Import videos in Step 2 first</h3>
-                <p>Body-dot tables are extracted from real imported videos. Once you add clips, this step runs the seeing model over every frame and shows the skeleton overlay right here.</p>
+                <p>Body-dot tables are extracted from real imported videos. Once you add clips, this table tracks extraction health and lets you inspect any clip's skeleton and confidence timeline.</p>
               </div>
             </div>
             <div class="ws-prereq-actions">
@@ -6311,18 +6107,66 @@
       };
     }
 
-    const listHtml = videos.map((v) => `
-      <div class="ws-extract-row${v.video_id === selVideo?.video_id ? " is-selected" : ""}">
-        <div class="ws-extract-copy" data-ws-select-kind="dots" data-ws-select-video="${escapeHtml(v.video_id)}" role="button" tabindex="0">
-          <span class="ws-extract-title">${escapeHtml(v.filename || v.video_id)}</span>
-          <span class="ws-extract-meta">${escapeHtml(v.person_id)} · <span data-dot-status="${escapeHtml(v.video_id)}">${v.dot_table_path ? "Extracted" : "Pending"}</span></span>
-        </div>
-        <div class="ws-badge-row">
-          <span class="badge ${v.dot_table_path ? "ok" : "neutral"}" data-dot-badge="${escapeHtml(v.video_id)}">${v.dot_table_path ? "Ready" : "Pending"}</span>
-          <button type="button" class="btn btn-secondary btn-sm" data-ws-action="extract-one" data-video-id="${escapeHtml(v.video_id)}" data-dot-extract-btn="${escapeHtml(v.video_id)}">${v.dot_table_path ? "Redo" : "Extract"}</button>
-        </div>
-      </div>
-    `).join("");
+    let loadedMeanSum = 0;
+    let loadedMeanCount = 0;
+    let mismatchCount = 0;
+    videos.forEach((v) => {
+      const s = state.dotsSummariesByVideo[v.video_id]?.data;
+      if (s && s.mean_keypoint_score != null) {
+        loadedMeanSum += Number(s.mean_keypoint_score);
+        loadedMeanCount += 1;
+      }
+      if (s && activeSha && s.pose_model_sha256 && s.pose_model_sha256 !== activeSha) {
+        mismatchCount += 1;
+      }
+    });
+    const avgMean = loadedMeanCount > 0 ? loadedMeanSum / loadedMeanCount : null;
+    const avgMeanPct = avgMean != null ? Math.round(avgMean * 100) : null;
+    const covPct = videos.length ? withDots / videos.length : 0;
+
+    const rowsHtml = videos.map((v) => {
+      const entry = state.dotsSummariesByVideo[v.video_id];
+      const s = entry?.data || null;
+      const hasDots = Boolean(v.dot_table_path);
+      const mismatch = Boolean(s && activeSha && s.pose_model_sha256 && s.pose_model_sha256 !== activeSha);
+      const badgeCls = !hasDots ? "neutral" : mismatch ? "warn" : "ok";
+      const badgeText = !hasDots ? "Pending" : mismatch ? "Model mismatch" : "Ready";
+      const framesText = s ? String(s.frame_count ?? "—") : (hasDots && entry?.loading ? "…" : "—");
+      let meanHtml = `<span class="ws-inline-note">${hasDots ? (entry?.loading ? "Loading…" : "—") : "—"}</span>`;
+      if (s && s.mean_keypoint_score != null) {
+        const score = Math.max(0, Math.min(1, Number(s.mean_keypoint_score)));
+        const pct = Math.round(score * 100);
+        const tone = score >= 0.6 ? "" : score >= 0.35 ? " is-warn" : " is-alert";
+        meanHtml = `<div class="ws-conf-meter"><span class="mono ws-conf-pct${tone}">${pct}%</span><div class="tr-conf-track" aria-hidden="true"><div class="tr-conf-fill${tone}" style="transform:scaleX(${score.toFixed(3)})"></div></div></div>`;
+      }
+      let lowHtml = `<span class="ws-inline-note">—</span>`;
+      if (s && s.low_confidence_frame_fraction != null) {
+        const frac = Number(s.low_confidence_frame_fraction);
+        const pctText = `${(frac * 100).toFixed(1)}%`;
+        const cls = frac >= 0.2 ? "ws-low-warn" : frac < 0.1 ? "ws-low-ok" : "";
+        lowHtml = `<span class="mono ${cls}">${pctText}</span>`;
+      }
+      const camLabel = { side: "Side", front: "Front", other: "Other" }[v.camera_view] || "Unspecified";
+      return `
+        <tr class="${v.video_id === inspectedId ? "ws-row-selected" : ""}${hasDots ? " ws-clickable-row" : ""}"${hasDots ? ` data-ws-select-kind="dots" data-ws-select-video="${escapeHtml(v.video_id)}"` : ""}>
+          <td>
+            <span class="ws-table-name">${escapeHtml(v.filename || v.video_id)}</span>
+            <span class="ws-table-sub">${escapeHtml(formatExercise(v.exercise_id))} · ${escapeHtml(camLabel)} view</span>
+          </td>
+          <td class="mono">${escapeHtml(v.person_id)}</td>
+          <td><span class="badge ${badgeCls}" data-dot-badge="${escapeHtml(v.video_id)}">${badgeText}</span></td>
+          <td class="num mono">${escapeHtml(framesText)}</td>
+          <td>${meanHtml}</td>
+          <td class="num">${lowHtml}</td>
+          <td class="num">
+            <div class="ws-row-actions">
+              ${hasDots ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="inspect-dots" data-video-id="${escapeHtml(v.video_id)}">Inspect</button>` : ""}
+              <button type="button" class="btn btn-secondary btn-sm" data-ws-action="extract-one" data-video-id="${escapeHtml(v.video_id)}" data-dot-extract-btn="${escapeHtml(v.video_id)}">${hasDots ? "Redo" : "Extract"}</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join("");
 
     return {
       sig,
@@ -6339,67 +6183,302 @@
             <span class="ws-kpi-sub">Still need extraction</span>
           </div>
           <div class="ws-kpi-cell">
-            <span class="ws-kpi-label">Batch coverage</span>
-            <span class="ws-kpi-value" id="wsDotsPctKpi">${videos.length ? Math.round((withDots / videos.length) * 100) : 0}%</span>
-            <div class="progress-track" aria-hidden="true"><div class="progress-fill" id="wsDotsPctBar" style="transform:scaleX(${videos.length ? withDots / videos.length : 0})"></div></div>
+            <span class="ws-kpi-label">${avgMeanPct != null ? "Avg joint confidence" : "Batch coverage"}</span>
+            <span class="ws-kpi-value" id="wsDotsPctKpi">${avgMeanPct != null ? `${avgMeanPct}%` : `${Math.round(covPct * 100)}%`}</span>
+            <div class="progress-track" aria-hidden="true"><div class="progress-fill" id="wsDotsPctBar" style="transform:scaleX(${(avgMean != null ? avgMean : covPct).toFixed(3)})"></div></div>
           </div>
           <div class="ws-kpi-cell">
             <span class="ws-kpi-label">Active pose model</span>
             <span class="ws-kpi-value text-val">${escapeHtml(activeModelId)}</span>
-            <span class="ws-kpi-sub">Used for all new extractions</span>
+            <span class="ws-kpi-sub">${mismatchCount > 0 ? `${mismatchCount} clip${mismatchCount === 1 ? "" : "s"} extracted with another model` : "All dot tables checked against active SHA-256"}</span>
           </div>
         </div>
 
-        <div class="ws-split-60">
-          <div class="ws-split-col">
-            <div class="ws-section-head">
-              <div>
-                <h3>Skeleton overlay preview</h3>
-                <p class="ws-section-sub">${selVideo ? `${escapeHtml(selVideo.filename)} · ${escapeHtml(selVideo.person_id)}` : "Select a clip on the right"}</p>
-              </div>
-              <span class="badge ${selVideo?.dot_table_path ? "ok" : "neutral"}" id="wsDotsPreviewBadge">${selVideo?.dot_table_path ? "Dots on disk" : "Not extracted yet"}</span>
-            </div>
-            ${selVideo ? `
-              <div class="ws-video-bar-pair" id="wsDotsVideoWrap" data-video="${escapeHtml(selVideo.video_id)}">
-                <div class="ws-video-frame">
-                  <video id="wsDotsVideo" src="/api/videos/${encodeURIComponent(selVideo.video_id)}/stream" muted playsinline controls preload="metadata"></video>
-                  <canvas id="wsDotsCanvas"></canvas>
-                </div>
-                <div class="ws-video-meta-bar">
-                  <label class="ws-check-label" for="wsDotsOverlayChk">
-                    <input type="checkbox" id="wsDotsOverlayChk" checked /> Draw skeleton
-                  </label>
-                  <span class="mono" id="wsDotsFrameStats">${selVideo.dot_table_path ? "Play or scrub to inspect keypoints" : "Extract dots to draw this skeleton"}</span>
-                </div>
-              </div>
-            ` : ""}
-          </div>
-          <div class="ws-split-col">
-            <div class="ws-section-head">
-              <div>
-                <h3>Batch queue</h3>
-                <p class="ws-section-sub">Click a clip to inspect its skeleton.</p>
-              </div>
-              <button type="button" id="wsDotsBatchSideBtn" class="btn btn-secondary btn-sm" data-ws-action="extract-all" ${getRunningJobForStep("dots") ? "disabled" : ""}>${videos.length - withDots > 0 ? "Extract Pending" : "Re-extract All"}</button>
-            </div>
-            <div class="ws-extract-list">${listHtml}</div>
-          </div>
-        </div>
-
-        <div class="ws-section">
+        <div class="ws-section flush">
           <div class="ws-section-head">
             <div>
-              <h3>Dot-table quality summary</h3>
-              <p class="ws-section-sub">Solid dots = confident joints (&gt;30%) · hollow rings = low-confidence estimates · measured from the saved dot table.</p>
+              <h3>Body dots quality <span class="count-tag">${videos.length}</span></h3>
+              <p class="ws-section-sub">Click any extracted row or <strong>Inspect</strong> to open the skeleton overlay, frame-confidence timeline, and jump straight to the best or worst frame.</p>
             </div>
           </div>
-          <div id="wsDotsSummaryMount">
-            <p class="ws-inline-note">${selVideo?.dot_table_path ? "Loading summary…" : "No dot table for this clip yet. Click Extract to generate it."}</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Clip</th><th>Person</th><th>Status</th><th class="num">Frames</th><th>Mean conf.</th><th class="num">Low-conf frames</th><th class="num">Actions</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
           </div>
         </div>
       `,
-      afterRender: bindDotsPreviewVideo,
+      afterRender: ensureDotsSummariesForVideos,
     };
+  }
+
+  function renderClipInspector() {
+    const drawer = $("clipInspectorDrawer");
+    const titleEl = $("clipInspectorTitle");
+    const badgeEl = $("clipInspectorBadge");
+    const bodyEl = $("clipInspectorBody");
+    const footerEl = $("clipInspectorFooter");
+    if (!drawer || !bodyEl || !state.clipInspector?.open) return;
+
+    const { videoId, mode } = state.clipInspector;
+    const v = (state.index?.videos || []).find((x) => x.video_id === videoId);
+    if (!v) {
+      setClipInspectorOpen(false);
+      return;
+    }
+
+    setText(titleEl, v.filename || v.video_id);
+    if (mode === "dots") {
+      const activeModel = (state.index?.models || []).find((m) => m.model_id === state.index?.active_pose_model_id) || null;
+      const summary = state.dotsSummariesByVideo[v.video_id]?.data || (state.dotsPreview.videoId === v.video_id ? state.dotsPreview.summary : null);
+      const mismatch = Boolean(summary && activeModel?.sha256 && summary.pose_model_sha256 && summary.pose_model_sha256 !== activeModel.sha256);
+      if (badgeEl) {
+        badgeEl.className = `badge ${!v.dot_table_path ? "neutral" : mismatch ? "warn" : "ok"}`;
+        badgeEl.id = "wsDotsPreviewBadge";
+        setText(badgeEl, !v.dot_table_path ? "Not extracted" : mismatch ? "Model mismatch" : "Dots on disk");
+      }
+      const sig = `dots|${v.video_id}|${v.dot_table_path || ""}`;
+      renderIntoIfChanged(bodyEl, sig, `
+        <div class="ws-video-bar-pair" id="wsDotsVideoWrap" data-video="${escapeHtml(v.video_id)}">
+          <div class="ws-video-frame">
+            <video id="wsDotsVideo" src="/api/videos/${encodeURIComponent(v.video_id)}/stream" muted playsinline controls preload="metadata"></video>
+            <canvas id="wsDotsCanvas"></canvas>
+          </div>
+          <div class="ws-video-meta-bar">
+            <label class="ws-check-label" for="wsDotsOverlayChk">
+              <input type="checkbox" id="wsDotsOverlayChk" checked /> Draw skeleton
+            </label>
+            <span class="mono" id="wsDotsFrameStats">${v.dot_table_path ? "Loading dot table…" : "Extract dots to draw this skeleton"}</span>
+          </div>
+        </div>
+        ${v.dot_table_path ? `
+          <div class="dots-conf-panel">
+            <div class="dots-conf-head">
+              <div class="dots-conf-title-group">
+                <span class="dots-conf-label">Frame confidence timeline</span>
+                <span class="dots-conf-legend">
+                  <span><i class="dots-conf-swatch is-ok"></i>Good</span>
+                  <span><i class="dots-conf-swatch is-warn"></i>Low</span>
+                  <span><i class="dots-conf-swatch is-miss"></i>None</span>
+                </span>
+              </div>
+              <div class="dots-conf-actions">
+                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="dots-jump-best">Best frame</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="dots-jump-worst">Worst frame</button>
+              </div>
+            </div>
+            <canvas id="wsDotsConfCanvas" class="dots-conf-canvas" width="480" height="26" aria-label="Clickable frame confidence timeline"></canvas>
+          </div>
+        ` : ""}
+        <div class="ws-inspector-section">
+          <h3>Dot-table quality summary</h3>
+          <div id="wsDotsSummaryMount">
+            <p class="ws-inline-note">${v.dot_table_path ? "Loading summary…" : "No dot table saved for this clip yet."}</p>
+          </div>
+        </div>
+      `, () => {
+        bindDotsPreviewVideo();
+        bindDotsConfCanvas();
+      });
+      bindDotsPreviewVideo();
+      bindDotsConfCanvas();
+      renderDotsSummaryMount();
+      drawDotsConfidenceTimeline();
+      if (footerEl) {
+        footerEl.classList.remove("hidden");
+        renderIntoIfChanged(footerEl, `dots-f|${v.video_id}|${Boolean(v.dot_table_path)}`, `
+          <button type="button" class="btn btn-secondary btn-sm" data-ws-action="inspect-video" data-video-id="${escapeHtml(v.video_id)}">Video Details</button>
+          <button type="button" class="btn btn-primary btn-sm" data-ws-action="extract-one" data-video-id="${escapeHtml(v.video_id)}">${v.dot_table_path ? "Redo Extraction" : "Extract Body Dots"}</button>
+        `);
+      }
+    } else {
+      const camLabel = { side: "Side view", front: "Front view", other: "Other angle" }[v.camera_view] || "Not recorded";
+      if (badgeEl) {
+        const sp = v.split || "unassigned";
+        badgeEl.className = `badge ${sp === "test" ? "warn" : sp === "val" ? "accent" : "neutral"}`;
+        badgeEl.id = "clipInspectorBadge";
+        setText(badgeEl, formatSplitName(v.split));
+      }
+      const sig = `video|${v.video_id}|${v.split}|${v.dot_table_path || ""}|${v.licence || ""}|${v.commercial_ok}`;
+      renderIntoIfChanged(bodyEl, sig, `
+        <div class="ws-video-bar-pair">
+          <div class="ws-video-frame">
+            <video id="inspectorVideo" src="/api/videos/${encodeURIComponent(v.video_id)}/stream" muted playsinline controls preload="metadata"></video>
+          </div>
+          <div class="ws-video-meta-bar">
+            <span><strong>${escapeHtml(formatExercise(v.exercise_id))}</strong> · ${escapeHtml(v.filename || v.video_id)}</span>
+            <span class="mono">${escapeHtml(v.person_id)}</span>
+          </div>
+        </div>
+        <div class="ws-badge-row" style="margin-top:12px">
+          ${splitBadgeHtml(v.split)}
+          ${v.dot_table_path ? `<span class="badge ok">Dots extracted</span>` : `<span class="badge neutral">Raw clip</span>`}
+          <span class="badge ${v.licence ? "neutral" : "warn"}">${escapeHtml(v.licence || "No licence tag")}</span>
+        </div>
+        <div class="ws-inspector-section">
+          <h3>Clip details</h3>
+          <div class="ws-verify-grid">
+            <div class="ws-verify-item"><span>Person ID</span><span class="mono">${escapeHtml(v.person_id)}</span></div>
+            <div class="ws-verify-item"><span>Camera view</span><span>${escapeHtml(camLabel)}</span></div>
+            <div class="ws-verify-item"><span>Resolution</span><span class="mono">${v.width || "--"}×${v.height || "--"}</span></div>
+            <div class="ws-verify-item"><span>Frame rate</span><span class="mono">${v.fps ? `${Number(v.fps).toFixed(1)} fps` : "--"}</span></div>
+            <div class="ws-verify-item"><span>Duration</span><span class="mono">${formatDurationSec(v.duration_ms)}</span></div>
+            <div class="ws-verify-item"><span>Commercial OK</span><span>${v.commercial_ok == null ? "--" : v.commercial_ok ? "Yes" : "No"}</span></div>
+            ${v.dataset ? `<div class="ws-verify-item" style="grid-column:1 / -1"><span>Dataset source</span><span class="mono">${escapeHtml(v.dataset)}</span></div>` : ""}
+          </div>
+        </div>
+      `);
+      if (footerEl) {
+        footerEl.classList.remove("hidden");
+        renderIntoIfChanged(footerEl, `vid-f|${v.video_id}|${Boolean(v.dot_table_path)}`, `
+          <button type="button" class="btn btn-secondary btn-sm" data-ws-action="extract-one" data-video-id="${escapeHtml(v.video_id)}">${v.dot_table_path ? "Re-extract Dots" : "Extract Dots"}</button>
+          ${v.dot_table_path
+            ? `<button type="button" class="btn btn-primary btn-sm" data-ws-action="inspect-dots" data-video-id="${escapeHtml(v.video_id)}">Inspect Skeleton →</button>`
+            : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="dots">Open Body Dots</button>`}
+        `);
+      }
+    }
+  }
+
+  function frameConfidenceMetrics(frame) {
+    const kps = Array.isArray(frame?.keypoints) ? frame.keypoints : [];
+    if (!kps.length) return { tracked: 0, confident: 0, mean: 0 };
+    let tracked = 0;
+    let confident = 0;
+    let sum = 0;
+    for (const kp of kps) {
+      const sc = Number(kp.score) || 0;
+      if (sc > 0) tracked += 1;
+      if (sc > 0.3) confident += 1;
+      sum += sc;
+    }
+    return { tracked, confident, mean: sum / kps.length };
+  }
+
+  function findBestAndWorstDotFrames(frames) {
+    if (!Array.isArray(frames) || frames.length === 0) return { bestIdx: 0, worstIdx: 0, firstGoodIdx: 0 };
+    let bestIdx = 0;
+    let bestMean = -1;
+    let worstIdx = 0;
+    let worstMean = Infinity;
+    let firstGoodIdx = -1;
+    for (let i = 0; i < frames.length; i += 1) {
+      const m = frameConfidenceMetrics(frames[i]);
+      if (m.mean > bestMean) { bestMean = m.mean; bestIdx = i; }
+      if (m.mean < worstMean) { worstMean = m.mean; worstIdx = i; }
+      if (firstGoodIdx === -1 && m.confident >= 10 && m.mean >= 0.5) firstGoodIdx = i;
+    }
+    if (firstGoodIdx === -1) {
+      firstGoodIdx = frames.findIndex((f) => frameConfidenceMetrics(f).confident >= 5);
+    }
+    return { bestIdx, worstIdx, firstGoodIdx: firstGoodIdx >= 0 ? firstGoodIdx : bestIdx };
+  }
+
+  function maybeAutoSeekPastBlankIntro(vid) {
+    if (!vid || !state.clipInspector?.open || state.clipInspector.mode !== "dots") return;
+    const curId = state.selectedDotsVideoId;
+    if (!curId || state.autoSeekedForVideoId === curId) return;
+    const table = state.dotsPreview.videoId === curId ? state.dotsPreview.table : null;
+    if (!table || !Array.isArray(table.frames) || table.frames.length === 0) return;
+    const doSeek = () => {
+      if (state.autoSeekedForVideoId === curId) return;
+      state.autoSeekedForVideoId = curId;
+      if ((vid.currentTime || 0) > 0.15) return;
+      const firstM = frameConfidenceMetrics(table.frames[0]);
+      if (firstM.confident >= 5) return;
+      const { firstGoodIdx } = findBestAndWorstDotFrames(table.frames);
+      const targetMs = Number(table.frames[firstGoodIdx]?.timestamp_ms || 0);
+      if (targetMs > 0) {
+        vid.currentTime = targetMs / 1000;
+      }
+    };
+    if (vid.readyState >= 1) doSeek();
+    else vid.addEventListener("loadedmetadata", doSeek, { once: true });
+  }
+
+  function drawDotsConfidenceTimeline() {
+    const canvas = $("wsDotsConfCanvas");
+    const vid = $("wsDotsVideo");
+    if (!canvas) return;
+    const table = state.dotsPreview.videoId === state.selectedDotsVideoId ? state.dotsPreview.table : null;
+    const rectW = Math.max(240, Math.round(canvas.clientWidth || 480));
+    const h = 26;
+    if (canvas.width !== rectW || canvas.height !== h) {
+      canvas.width = rectW;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    const styles = getComputedStyle(document.documentElement);
+    const bg = styles.getPropertyValue("--color-ground-canvas").trim() || "#171614";
+    const pass = styles.getPropertyValue("--color-pass-border").trim() || "#2f855a";
+    const warn = styles.getPropertyValue("--color-caution-border").trim() || "#d69e2e";
+    const alert = styles.getPropertyValue("--color-alert-border").trim() || "#c53d34";
+    const ink = styles.getPropertyValue("--color-ink-primary").trim() || "#f2ede6";
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, rectW, h);
+    if (!table || !Array.isArray(table.frames) || table.frames.length === 0) return;
+
+    const n = table.frames.length;
+    const cols = Math.min(rectW, n);
+    const colW = rectW / cols;
+    for (let x = 0; x < cols; x += 1) {
+      const i0 = Math.floor((x * n) / cols);
+      const i1 = Math.max(i0 + 1, Math.floor(((x + 1) * n) / cols));
+      let sumMean = 0;
+      let anyTracked = false;
+      for (let i = i0; i < i1; i += 1) {
+        const m = frameConfidenceMetrics(table.frames[i]);
+        sumMean += m.mean;
+        if (m.tracked > 0) anyTracked = true;
+      }
+      const avg = sumMean / (i1 - i0);
+      ctx.fillStyle = !anyTracked ? alert : avg >= 0.5 ? pass : warn;
+      ctx.fillRect(x * colW, 0, Math.ceil(colW), h);
+    }
+
+    if (vid) {
+      const startMs = Number(table.frames[0]?.timestamp_ms || 0);
+      const endMs = Number(table.frames[n - 1]?.timestamp_ms || table.header?.duration_ms || 1);
+      const span = Math.max(1, endMs - startMs);
+      const curMs = (vid.currentTime || 0) * 1000;
+      const frac = Math.max(0, Math.min(1, (curMs - startMs) / span));
+      const px = Math.round(frac * (rectW - 2)) + 1;
+      ctx.fillStyle = ink;
+      ctx.fillRect(px - 1, 0, 2, h);
+    }
+  }
+
+  function bindDotsConfCanvas() {
+    const canvas = $("wsDotsConfCanvas");
+    if (!canvas || canvas.dataset.bound === "1") return;
+    canvas.dataset.bound = "1";
+    const seekFromPointer = (ev) => {
+      const vid = $("wsDotsVideo");
+      const table = state.dotsPreview.videoId === state.selectedDotsVideoId ? state.dotsPreview.table : null;
+      if (!vid || !table || !Array.isArray(table.frames) || !table.frames.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      const idx = Math.min(table.frames.length - 1, Math.floor(frac * table.frames.length));
+      const targetMs = Number(table.frames[idx]?.timestamp_ms || 0);
+      vid.currentTime = targetMs / 1000;
+    };
+    let dragging = false;
+    canvas.addEventListener("pointerdown", (ev) => {
+      dragging = true;
+      canvas.setPointerCapture?.(ev.pointerId);
+      seekFromPointer(ev);
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      if (dragging) seekFromPointer(ev);
+    });
+    ["pointerup", "pointercancel"].forEach((evName) => {
+      canvas.addEventListener(evName, () => { dragging = false; });
+    });
   }
 
   function bindDotsPreviewVideo() {
@@ -6407,7 +6486,10 @@
     if (!vid || vid.dataset.bound === "1") return;
     vid.dataset.bound = "1";
     ["timeupdate", "seeked", "loadedmetadata", "play", "pause"].forEach((ev) => {
-      vid.addEventListener(ev, updateDotsPreviewOverlay);
+      vid.addEventListener(ev, () => {
+        updateDotsPreviewOverlay();
+        drawDotsConfidenceTimeline();
+      });
     });
     loadDotsPreviewForVideo(vid);
     updateDotsPreviewOverlay();
@@ -6422,6 +6504,7 @@
         state.dotsPreview = { videoId: curId || null, table: null, summary: null, loading: false };
         renderDotsSummaryMount();
         updateDotsPreviewOverlay();
+        drawDotsConfidenceTimeline();
       }
       return;
     }
@@ -6429,6 +6512,8 @@
     if (state.dotsPreview.videoId === curId && state.dotsPreview.table && !state.dotsPreview.stale) {
       renderDotsSummaryMount();
       updateDotsPreviewOverlay();
+      drawDotsConfidenceTimeline();
+      maybeAutoSeekPastBlankIntro(vid || $("wsDotsVideo"));
       return;
     }
     state.dotsPreview = { videoId: curId, table: null, summary: null, loading: true };
@@ -6439,12 +6524,15 @@
       ]);
       if (state.selectedDotsVideoId !== curId) return;
       state.dotsPreview = { videoId: curId, table, summary, loading: false };
+      state.dotsSummariesByVideo[curId] = { path: v.dot_table_path, loading: false, data: summary, error: null };
     } catch (err) {
       if (state.selectedDotsVideoId !== curId) return;
       state.dotsPreview = { videoId: curId, table: null, summary: null, loading: false, error: err.message };
     }
     renderDotsSummaryMount();
     updateDotsPreviewOverlay();
+    drawDotsConfidenceTimeline();
+    maybeAutoSeekPastBlankIntro(vid || $("wsDotsVideo"));
   }
 
   function drawDotsPreviewFrame(canvas, kps) {
@@ -6531,15 +6619,16 @@
   function renderDotsSummaryMount() {
     const mount = $("wsDotsSummaryMount");
     if (!mount) return;
-    if (getTheaterStationId() !== "dots") return;
+    const vidId = state.clipInspector?.open && state.clipInspector.mode === "dots"
+      ? state.clipInspector.videoId
+      : state.selectedDotsVideoId;
     const dp = state.dotsPreview;
-    const s = dp.summary;
+    const s = (vidId && state.dotsSummariesByVideo[vidId]?.data) || (dp.videoId === vidId ? dp.summary : null);
     if (!s) {
-      const msg = dp.error
+      const v = (state.index?.videos || []).find((x) => x.video_id === vidId);
+      const msg = dp.videoId === vidId && dp.error
         ? `Could not load dot summary: ${escapeHtml(dp.error)}`
-        : dp.table === null && dp.videoId
-          ? (state.index?.videos || []).find((v) => v.video_id === dp.videoId)?.dot_table_path ? "Loading summary…" : "No dot table saved for this clip yet."
-          : "Select an extracted clip to inspect dot confidence.";
+        : v?.dot_table_path ? "Loading summary…" : "No dot table saved for this clip yet.";
       const html = `<p class="ws-inline-note">${msg}</p>`;
       if (mount.dataset.sig !== html) {
         mount.dataset.sig = html;
@@ -6547,15 +6636,24 @@
       }
       return;
     }
+    const activeModel = (state.index?.models || []).find((m) => m.model_id === state.index?.active_pose_model_id) || null;
+    const matchBadge = activeModel?.sha256 && s.pose_model_sha256
+      ? (s.pose_model_sha256 === activeModel.sha256
+          ? `<span class="badge ok">Matches active</span>`
+          : `<span class="badge warn">Differs from active</span>`)
+      : "";
     const html = `
       <div class="ws-verify-grid">
         <div class="ws-verify-item"><span>Frames saved</span><span class="mono">${s.frame_count ?? "--"}</span></div>
+        <div class="ws-verify-item"><span>Frames with person</span><span class="mono">${s.frames_with_bbox != null ? `${s.frames_with_bbox} / ${s.frame_count ?? "--"}` : "--"}</span></div>
         <div class="ws-verify-item"><span>Mean keypoint score</span><span class="mono">${s.mean_keypoint_score != null ? `${Math.round(Number(s.mean_keypoint_score) * 100)}%` : "--"}</span></div>
         <div class="ws-verify-item"><span>Low-confidence frames</span><span class="mono">${s.low_confidence_frame_fraction != null ? `${(Number(s.low_confidence_frame_fraction) * 100).toFixed(1)}%` : "--"}</span></div>
         <div class="ws-verify-item"><span>Source fps</span><span class="mono">${s.source_fps != null ? Number(s.source_fps).toFixed(1) : "--"}</span></div>
         <div class="ws-verify-item"><span>Skeleton</span><span class="mono">${escapeHtml(s.skeleton_id || "--")}</span></div>
-        <div class="ws-verify-item"><span>Pose SHA-256</span><span class="mono" title="${escapeHtml(s.pose_model_sha256 || "")}">${escapeHtml(String(s.pose_model_sha256 || "--").slice(0, 12))}…</span></div>
+        <div class="ws-verify-item" style="grid-column:1 / -1"><span>Pose model</span><span class="mono">${escapeHtml(s.pose_model_id || "--")}</span></div>
+        <div class="ws-verify-item" style="grid-column:1 / -1"><span>Pose SHA-256</span><span class="ws-badge-row"><span class="mono" title="${escapeHtml(s.pose_model_sha256 || "")}">${escapeHtml(String(s.pose_model_sha256 || "--").slice(0, 12))}…</span>${matchBadge}</span></div>
       </div>
+      <p class="ws-inline-note" style="margin-top:8px">Solid dots = confident joints (&gt;30%) · hollow rings = low-confidence estimates · untracked joints hidden.</p>
     `;
     if (mount.dataset.sig !== html) {
       mount.dataset.sig = html;
@@ -7374,8 +7472,11 @@
     else built = buildStep8Body(stationId);
 
     const fullHtml = stationId === "labels" ? built.html : built.html + footerNavHtml(stationId, info);
-    if (stationId === "labels" && step6FooterMount) {
-      renderIntoIfChanged(step6FooterMount, `f6|${info.done}|${state.bundleLoaded}`, footerNavHtml("labels", info));
+    if (step6FooterMount) {
+      step6FooterMount.classList.toggle("hidden", !showStep6 || hideBodyForManualLabeler);
+      if (showStep6 && !hideBodyForManualLabeler) {
+        renderIntoIfChanged(step6FooterMount, `f6|${info.done}|${state.bundleLoaded}`, footerNavHtml("labels", info));
+      }
     }
     renderIntoIfChanged(body, built.sig, fullHtml, (el) => {
       if (built.afterRender) built.afterRender(el);
@@ -7383,10 +7484,8 @@
     });
 
     if (stationId === "dots") {
-      // After first build, ensure dot preview loads for the selected video.
-      bindDotsPreviewVideo();
+      ensureDotsSummariesForVideos();
       syncDotsDynamic();
-      renderDotsSummaryMount();
     }
     if (stationId === "bundle") renderBundleReportMount();
   }
@@ -7421,36 +7520,12 @@
     const videos = state.index?.videos || [];
     if (!videos.length) return;
     const withDots = videos.filter((v) => Boolean(v.dot_table_path)).length;
-    const pct = withDots / videos.length;
     setText($("wsDotsDoneKpi"), `${withDots} / ${videos.length}`);
     setText($("wsDotsRemKpi"), String(Math.max(0, videos.length - withDots)));
-    setText($("wsDotsPctKpi"), `${Math.round(pct * 100)}%`);
-    const bar = $("wsDotsPctBar");
-    if (bar) bar.style.transform = `scaleX(${pct})`;
-    videos.forEach((v) => {
-      const b = document.querySelector(`[data-dot-badge="${v.video_id}"]`);
-      if (b) {
-        b.className = `badge ${v.dot_table_path ? "ok" : "neutral"}`;
-        setText(b, v.dot_table_path ? "Ready" : "Pending");
-      }
-      const s = document.querySelector(`[data-dot-status="${v.video_id}"]`);
-      if (s) setText(s, v.dot_table_path ? "Extracted" : "Pending");
-      const btn = document.querySelector(`[data-dot-extract-btn="${v.video_id}"]`);
-      if (btn) setText(btn, v.dot_table_path ? "Redo" : "Extract");
-    });
-    const badge = $("wsDotsPreviewBadge");
-    const sel = videos.find((v) => v.video_id === state.selectedDotsVideoId);
-    if (badge && sel) {
-      badge.className = `badge ${sel.dot_table_path ? "ok" : "neutral"}`;
-      setText(badge, sel.dot_table_path ? "Dots on disk" : "Not extracted yet");
+    if (state.clipInspector?.open && state.clipInspector.mode === "dots") {
+      loadDotsPreviewForVideo($("wsDotsVideo"));
+      renderDotsSummaryMount();
     }
-    const sideBtn = $("wsDotsBatchSideBtn");
-    if (sideBtn) {
-      const job = getRunningJobForStep("dots");
-      sideBtn.disabled = Boolean(job);
-      setText(sideBtn, job ? "Extracting…" : (videos.length - withDots > 0 ? "Extract Pending" : "Re-extract All"));
-    }
-    loadDotsPreviewForVideo();
   }
 
   function syncWorkspaceDynamic(stationId) {
@@ -7475,10 +7550,10 @@
   }
 
   function renderTheater() {
-    if ($("trainingTabBar")) {
-      renderTrainingWorkspace();
-      return;
-    }
+    renderTrainingWorkspace();
+  }
+
+  function renderStepWorkspace() {
     const body = $("theaterBody");
     const titleEl = $("outputNodeTitle");
     const actionsEl = $("theaterActions");
@@ -7681,9 +7756,7 @@
 
   function focusImportForm() {
     state.step2ImportOpen = true;
-    state.selectedStationId = "videos";
-    state.followLiveStage = false;
-    renderTheater();
+    selectPipelineStep("videos", { followLive: false });
     requestAnimationFrame(() => {
       const panel = $("wsStep2ImportPanel");
       panel?.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
@@ -7877,18 +7950,14 @@
         state.selectedRepKey = `rep:${rid}`;
         state.labelStatusFilter = "all";
         state.labelFollowLive = false;
-        state.followLiveStage = false;
-        state.selectedStationId = "labels";
-        renderFlowBoard();
-        renderTheater();
+        selectPipelineStep("labels", { followLive: false });
         break;
       }
       case "review-disputed": {
         state.labelStatusFilter = "disputed";
         state.labelFollowLive = false;
         state.selectedRepKey = null;
-        renderFlowBoard();
-        renderTheater();
+        selectPipelineStep("labels", { followLive: false });
         requestAnimationFrame(() => {
           $("repDetailContent")?.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
         });
@@ -7912,11 +7981,8 @@
       case "open-manual-labeler": {
         setStepTakeover("labels", true);
         state.step6ManualClipOpen = true;
-        state.followLiveStage = false;
-        state.selectedStationId = "labels";
+        selectPipelineStep("labels", { followLive: false });
         syncStep6ManualView();
-        renderFlowBoard();
-        renderTheater();
         break;
       }
       case "toggle-manual-labeler": {
@@ -8013,6 +8079,28 @@
       case "toggle-models-edit": {
         state.trModelsEditMode = !state.trModelsEditMode;
         renderTrainingWorkspace();
+        break;
+      }
+      case "inspect-video": {
+        const vid = el.dataset.videoId;
+        if (vid) openClipInspector(vid, "video");
+        break;
+      }
+      case "inspect-dots": {
+        const vid = el.dataset.videoId;
+        if (vid) openClipInspector(vid, "dots");
+        break;
+      }
+      case "dots-jump-best":
+      case "dots-jump-worst": {
+        const vid = $("wsDotsVideo");
+        const table = state.dotsPreview.videoId === state.selectedDotsVideoId ? state.dotsPreview.table : null;
+        if (!vid || !table || !Array.isArray(table.frames) || !table.frames.length) break;
+        const { bestIdx, worstIdx } = findBestAndWorstDotFrames(table.frames);
+        const targetIdx = action === "dots-jump-best" ? bestIdx : worstIdx;
+        const targetMs = Number(table.frames[targetIdx]?.timestamp_ms || 0);
+        state.autoSeekedForVideoId = state.selectedDotsVideoId;
+        vid.currentTime = targetMs / 1000;
         break;
       }
       case "open-testing": {
@@ -8210,16 +8298,16 @@
         setTrainingSubTab("overview");
         return;
       }
-      const tabBtn = e.target.closest("#trainingTabBar [data-tr-tab]");
-      if (tabBtn && root.contains(tabBtn)) {
+      if (e.target.closest("#trPrevStepBtn")) {
         e.preventDefault();
-        setTrainingSubTab(tabBtn.dataset.trTab);
+        const curIdx = STEP_ORDER.indexOf(getTheaterStationId());
+        if (curIdx > 0) selectPipelineStep(STEP_ORDER[curIdx - 1], { followLive: false });
         return;
       }
-      const stageCard = e.target.closest("[data-tr-stage-tab]");
-      if (stageCard && root.contains(stageCard)) {
+      if (e.target.closest("#trNextStepBtn")) {
         e.preventDefault();
-        setTrainingSubTab(stageCard.dataset.trStageTab, { panel: stageCard.dataset.trStagePanel || null });
+        const curIdx = STEP_ORDER.indexOf(getTheaterStationId());
+        if (curIdx >= 0 && curIdx < STEP_ORDER.length - 1) selectPipelineStep(STEP_ORDER[curIdx + 1], { followLive: false });
         return;
       }
       const presetBtn = e.target.closest("#trPromptPresets [data-tr-preset]");
@@ -8232,12 +8320,6 @@
       if (e.target.closest("#btnTrCopyPrompt")) {
         e.preventDefault();
         copyTextToClipboard($("trPromptText")?.textContent || buildFullPipelinePrompt(), "Agent prompt copied — paste it into your AI chat.");
-        return;
-      }
-      if (e.target.closest("#btnTrToggleChecks")) {
-        e.preventDefault();
-        state.trChecksExpanded = !state.trChecksExpanded;
-        renderTrainingWorkspace();
         return;
       }
       if (e.target.closest("#trAgentStatusBtn")) {
@@ -8260,12 +8342,7 @@
         const vid = rowEl.dataset.wsSelectVideo;
         const kind = rowEl.dataset.wsSelectKind;
         if (!vid) return;
-        if (kind === "dots") {
-          state.selectedDotsVideoId = vid;
-        } else {
-          state.selectedStageVideoId = vid;
-        }
-        renderTheater();
+        openClipInspector(vid, kind === "dots" ? "dots" : "video");
       }
     });
 
@@ -8312,6 +8389,16 @@
         renderTrainingWorkspace();
         return;
       }
+      if (el.id === "wsStep2ExFilter") {
+        state.step2ExerciseFilter = el.value || "all";
+        renderStepWorkspace();
+        return;
+      }
+      if (el.id === "wsStep2SpFilter") {
+        state.step2SplitFilter = el.value || "all";
+        renderStepWorkspace();
+        return;
+      }
       if (el.id === "wsTakeoverModelSelect") {
         activateSeeingModel(el.value);
       } else if (el.id === "wsDotsOverlayChk") {
@@ -8348,11 +8435,28 @@
       }
       if ((e.key === "Enter" || e.key === " ") && e.target && e.target.dataset && e.target.dataset.wsSelectKind === "dots") {
         e.preventDefault();
-        state.selectedDotsVideoId = e.target.dataset.wsSelectVideo;
-        renderTheater();
+        openClipInspector(e.target.dataset.wsSelectVideo, "dots");
       }
     });
   }
+
+  $("sidebarTrainingSteps")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sidebar-step]");
+    if (!btn) return;
+    e.preventDefault();
+    selectPipelineStep(btn.dataset.sidebarStep, { followLive: false });
+  });
+
+  $("sidebarTrainingSteps")?.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const btns = [...document.querySelectorAll("#sidebarTrainingSteps [data-sidebar-step]")];
+    const idx = btns.indexOf(document.activeElement);
+    if (idx === -1) return;
+    e.preventDefault();
+    const nextIdx = (idx + (e.key === "ArrowDown" ? 1 : -1) + btns.length) % btns.length;
+    btns[nextIdx].focus();
+    selectPipelineStep(btns[nextIdx].dataset.sidebarStep, { followLive: false });
+  });
 
   setupWorkspaceDelegation();
 
@@ -8709,8 +8813,15 @@
           .then((job) => {
             if (job.status === "succeeded") {
               const step = job.stats?.next_step || "Update finished.";
+              const restarting = Boolean(job.stats?.server_shutdown_required);
+              if (restarting) {
+                state.updateRestartPending = true;
+              }
               showInlineBanner("updateActionBanner", step, "ok");
               showToast(step, "ok");
+              if (restarting) {
+                return;
+              }
             } else {
               const msg = job.error || "Update failed.";
               showInlineBanner("updateActionBanner", `Update failed: ${msg}`, "error");
@@ -8735,6 +8846,10 @@
       );
       if (kind === "extract_dots") {
         state.dotsPreview = { videoId: null, table: null, summary: null };
+        Object.keys(state.dotsSummariesByVideo).forEach((k) => {
+          state.dotsSummariesByVideo[k].stale = true;
+        });
+        state.autoSeekedForVideoId = null;
       }
       if (kind === "extract_dots" || kind === "reps") {
         delete state.stepFeedback[kind === "extract_dots" ? "dots" : "reps"];
@@ -8935,6 +9050,7 @@
 
     ws.onopen = () => {
       state.activityConnected = true;
+      state.updateRestartPending = false;
       state.activityReconnectDelayMs = 500;
       syncAgentFeedConnectionPill("Live", "ok live-pulse");
     };
@@ -8962,7 +9078,11 @@
     ws.onclose = () => {
       state.activityConnected = false;
       state.wsActivity = null;
-      syncAgentFeedConnectionPill("Reconnecting (4s poll)", "warn");
+      if (state.updateRestartPending) {
+        syncAgentFeedConnectionPill("Updating motions-lab…", "accent");
+      } else {
+        syncAgentFeedConnectionPill("Reconnecting (4s poll)", "warn");
+      }
       const delay = state.activityReconnectDelayMs;
       state.activityReconnectDelayMs = Math.min(4000, delay * 2);
       state.activityReconnectTimer = setTimeout(connectActivitySocket, delay);
@@ -10368,7 +10488,7 @@
         if (state.playing && state.activeDotTable) toggleTestingPause();
         else $("btnTogglePlay")?.click();
       }
-    } else if (state.activeTab === "training" && (state.trainingSubTab === "review" || getTheaterStationId() === "labels") && state.step6ManualClipOpen && state.labelManualOverride) {
+    } else if (state.activeTab === "training" && state.trainingSubTab === "step" && getTheaterStationId() === "labels" && state.step6ManualClipOpen && state.labelManualOverride) {
       if (e.key === " " || e.code === "Space") {
         e.preventDefault();
         $("btnLabelTogglePlay")?.click();

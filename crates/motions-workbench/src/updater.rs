@@ -268,7 +268,55 @@ pub struct ApplyUpdateResult {
     pub verified_sha256: bool,
     pub action_taken: String,
     pub restart_required: bool,
+    #[serde(default)]
+    pub server_shutdown_required: bool,
     pub next_step: String,
+}
+
+/// Detected Windows desktop installer format used to choose matching upgrade assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsDesktopInstallerKind {
+    Nsis,
+    Msi,
+}
+
+/// Infers whether a Windows desktop binary was installed via NSIS (`uninstall.exe`
+/// beside the binary) or WiX MSI (under `Program Files` without `uninstall.exe`).
+pub fn detect_windows_install_kind_for_bin(bin_path: Option<&Path>) -> WindowsDesktopInstallerKind {
+    let Some(path) = bin_path else {
+        return WindowsDesktopInstallerKind::Nsis;
+    };
+    if path
+        .parent()
+        .is_some_and(|dir| dir.join("uninstall.exe").is_file())
+    {
+        return WindowsDesktopInstallerKind::Nsis;
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if normalized.contains("/program files/") || normalized.contains("/program files (x86)/") {
+        WindowsDesktopInstallerKind::Msi
+    } else {
+        WindowsDesktopInstallerKind::Nsis
+    }
+}
+
+fn detect_windows_install_kind() -> WindowsDesktopInstallerKind {
+    if let Some(desktop_bin) = std::env::var_os("MOTIONS_DESKTOP_APP_BIN")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return detect_windows_install_kind_for_bin(Some(&desktop_bin));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+    {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("motions-desktop") || lower.starts_with("motions-workbench") {
+            return detect_windows_install_kind_for_bin(Some(&exe));
+        }
+    }
+    let detected = crate::autostart::find_desktop_app();
+    detect_windows_install_kind_for_bin(detected.as_deref())
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +331,17 @@ pub fn match_assets_for_platform(
     os: &str,
     arch: &str,
     is_appimage: bool,
+    assets: &[ReleaseAsset],
+) -> PlatformAssets {
+    match_assets_for_platform_with_prefs(os, arch, is_appimage, false, assets)
+}
+
+/// Matches release assets with an optional Windows preference for `.msi` over NSIS `-setup.exe`.
+pub fn match_assets_for_platform_with_prefs(
+    os: &str,
+    arch: &str,
+    is_appimage: bool,
+    prefer_msi: bool,
     assets: &[ReleaseAsset],
 ) -> PlatformAssets {
     let checksums = assets
@@ -350,16 +409,25 @@ pub fn match_assets_for_platform(
                 size: a.size,
                 install_mode: "open_dmg".to_string(),
             }),
-        "windows" => assets
-            .iter()
-            .find(|a| a.name.ends_with("-setup.exe"))
-            .or_else(|| assets.iter().find(|a| a.name.ends_with(".msi")))
-            .map(|a| MatchedAsset {
+        "windows" => {
+            let matched = if prefer_msi {
+                assets
+                    .iter()
+                    .find(|a| a.name.ends_with(".msi"))
+                    .or_else(|| assets.iter().find(|a| a.name.ends_with("-setup.exe")))
+            } else {
+                assets
+                    .iter()
+                    .find(|a| a.name.ends_with("-setup.exe"))
+                    .or_else(|| assets.iter().find(|a| a.name.ends_with(".msi")))
+            };
+            matched.map(|a| MatchedAsset {
                 name: a.name.clone(),
                 url: a.browser_download_url.clone(),
                 size: a.size,
                 install_mode: "launch_installer".to_string(),
-            }),
+            })
+        }
         _ => None,
     };
 
@@ -441,11 +509,14 @@ fn build_status(cache: &UpdateCache, from_cache: bool, error: Option<String>) ->
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let platform = format!("{os}-{arch}");
+    let prefer_msi =
+        cfg!(windows) && detect_windows_install_kind() == WindowsDesktopInstallerKind::Msi;
 
     let (latest_tag, latest_version, release_url, release_notes, published_at, matched) =
         if let Some(rel) = cache.release.as_ref() {
             let clean_ver = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
-            let assets = match_assets_for_platform(os, arch, is_appimage, &rel.assets);
+            let assets =
+                match_assets_for_platform_with_prefs(os, arch, is_appimage, prefer_msi, &rel.assets);
             (
                 Some(rel.tag_name.clone()),
                 Some(clean_ver),
@@ -848,10 +919,13 @@ where
     let release = fetch_release(base_url_override, opts.version.as_deref())?;
     let clean_ver = release.tag_name.trim_start_matches(['v', 'V']).to_string();
     let is_appimage = current_appimage_path().is_some();
-    let assets = match_assets_for_platform(
+    let prefer_msi =
+        cfg!(windows) && detect_windows_install_kind() == WindowsDesktopInstallerKind::Msi;
+    let assets = match_assets_for_platform_with_prefs(
         std::env::consts::OS,
         std::env::consts::ARCH,
         is_appimage,
+        prefer_msi,
         &release.assets,
     );
 
@@ -907,6 +981,7 @@ where
             verified_sha256: false,
             action_taken: "dry_run".to_string(),
             restart_required: false,
+            server_shutdown_required: false,
             next_step: "Re-run without --dry-run to download, verify SHA-256, and install.".to_string(),
         });
     }
@@ -967,6 +1042,7 @@ where
             verified_sha256: true,
             action_taken: "replaced_cli".to_string(),
             restart_required: true,
+            server_shutdown_required: false,
             next_step: "CLI updated and verified. Restart the running motions server (`motions server restart`) or open a new terminal.".to_string(),
         });
     }
@@ -975,6 +1051,9 @@ where
     if let Some(appimage_path) = current_appimage_path()
         && selected_asset.name.ends_with(".AppImage")
     {
+        if !is_desktop_runtime_env() {
+            request_idle_local_server_shutdown(data_dir);
+        }
         on_progress(0.9, "Replacing AppImage");
         let tmp = appimage_path.with_extension("AppImage.update.tmp");
         fs::copy(&download_path, &tmp)?;
@@ -994,12 +1073,17 @@ where
             verified_sha256: true,
             action_taken: "replaced_appimage".to_string(),
             restart_required: true,
-            next_step: "Close and reopen motions-lab to launch the updated AppImage.".to_string(),
+            server_shutdown_required: false,
+            next_step: "Close and reopen motions-lab to launch the updated AppImage. Your data in ~/.local/share/org.motions.lab is preserved.".to_string(),
         });
     }
 
+    let mut server_shutdown_required = false;
     let (action_taken, next_step) = if cfg!(target_os = "macos") && selected_asset.name.ends_with(".dmg") {
         if opts.launch_installer {
+            if !is_desktop_runtime_env() {
+                request_idle_local_server_shutdown(data_dir);
+            }
             let _ = Command::new("open")
                 .arg(&download_path)
                 .stdin(Stdio::null())
@@ -1008,25 +1092,32 @@ where
                 .spawn();
             (
                 "opened_dmg".to_string(),
-                "Drag motions-lab into Applications from the mounted disk image, then reopen it.".to_string(),
+                "Quit motions-lab, drag the new app into Applications (choose Replace), and reopen it. Your data in ~/Library/Application Support/org.motions.lab is preserved.".to_string(),
             )
         } else {
             (
                 "downloaded_installer".to_string(),
-                format!("Open \"{}\" and drag motions-lab into Applications.", download_path.display()),
+                format!("Quit motions-lab, open \"{}\" and drag motions-lab into Applications (Replace). Your data in ~/Library/Application Support/org.motions.lab is preserved.", download_path.display()),
             )
         }
     } else if cfg!(windows) && (selected_asset.name.ends_with(".exe") || selected_asset.name.ends_with(".msi")) {
         if opts.launch_installer {
-            launch_windows_installer(&download_path);
+            let wait_for_pid = if is_desktop_runtime_env() {
+                server_shutdown_required = true;
+                Some(std::process::id())
+            } else {
+                request_idle_local_server_shutdown(data_dir);
+                None
+            };
+            launch_windows_installer(&download_path, wait_for_pid);
             (
                 "launched_installer".to_string(),
-                "Follow the installer window to finish updating motions-lab.".to_string(),
+                "motions-lab will close briefly, update in place, and reopen automatically. Your data in %APPDATA%\\org.motions.lab is preserved.".to_string(),
             )
         } else {
             (
                 "downloaded_installer".to_string(),
-                format!("Run \"{}\" to install the update.", download_path.display()),
+                format!("Run \"{}\" to update in place. Your data in %APPDATA%\\org.motions.lab is preserved.", download_path.display()),
             )
         }
     } else if selected_asset.name.ends_with(".deb") {
@@ -1037,7 +1128,7 @@ where
         }
         (
             "downloaded_installer".to_string(),
-            format!("Install with: sudo apt install \"{}\"", download_path.display()),
+            format!("Install with: sudo apt install \"{}\" (your data in ~/.local/share/org.motions.lab is preserved).", download_path.display()),
         )
     } else {
         if opts.launch_installer
@@ -1065,6 +1156,7 @@ where
         verified_sha256: true,
         action_taken,
         restart_required: true,
+        server_shutdown_required,
         next_step,
     })
 }
@@ -1154,7 +1246,15 @@ fn replace_cli_binary(extract_dir: &Path, dest: &Path) -> Result<PathBuf> {
                     && p.metadata().is_ok_and(|m| m.len() > 0)
                     && let Some(fname) = p.file_name()
                 {
-                    let _ = fs::copy(&p, dest_dir.join(fname));
+                    let dst = dest_dir.join(fname);
+                    if fs::copy(&p, &dst).is_err() {
+                        let old_dll = dest_dir.join(format!("{}.old", fname.to_string_lossy()));
+                        let _ = fs::remove_file(&old_dll);
+                        if dst.exists() {
+                            let _ = fs::rename(&dst, &old_dll);
+                        }
+                        let _ = fs::copy(&p, &dst);
+                    }
                 }
             }
         }
@@ -1195,8 +1295,10 @@ fn install_bundled_media_tools(extract_dir: &Path) {
         if fs::copy(&src, &tmp).is_ok() {
             let _ = set_executable(&tmp);
             #[cfg(windows)]
-            if dst.exists() {
-                let _ = fs::remove_file(&dst);
+            if dst.exists() && fs::remove_file(&dst).is_err() {
+                let old_tool = bin_dir.join(format!("{name}.old"));
+                let _ = fs::remove_file(&old_tool);
+                let _ = fs::rename(&dst, &old_tool);
             }
             let _ = fs::rename(&tmp, &dst);
         }
@@ -1215,12 +1317,73 @@ fn set_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Builds a PowerShell trampoline script that waits for an optional server PID
+/// to exit and then launches the Windows NSIS or MSI installer in passive upgrade mode.
+pub fn build_windows_installer_trampoline_script(
+    installer_path: &Path,
+    wait_for_pid: Option<u32>,
+) -> String {
+    let escaped_path = installer_path.display().to_string().replace('\'', "''");
+    let wait_block = if let Some(pid) = wait_for_pid {
+        format!(
+            "for ($i = 0; $i -lt 30; $i++) {{ if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 200 }}; Start-Sleep -Milliseconds 400; "
+        )
+    } else {
+        "Start-Sleep -Milliseconds 300; ".to_string()
+    };
+    let is_msi = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+    if is_msi {
+        format!(
+            "{wait_block}Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '{escaped_path}', '/passive', 'AUTOLAUNCHAPP=1')"
+        )
+    } else {
+        format!(
+            "{wait_block}Start-Process -FilePath '{escaped_path}' -ArgumentList @('/P', '/UPDATE', '/R')"
+        )
+    }
+}
+
+/// Gracefully stops an idle local `motions` engine in another process before launching
+/// a desktop updater/DMG so bundled binaries are not held open.
+fn request_idle_local_server_shutdown(data_dir: &Path) {
+    let Some((rec, health)) = crate::autostart::discover_running_server(Some(data_dir)) else {
+        return;
+    };
+    if rec.pid == std::process::id() {
+        return;
+    }
+    let active_jobs = health
+        .pointer("/counts/active_jobs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if active_jobs > 0 {
+        return;
+    }
+    let shutdown_url = format!("{}/api/shutdown", rec.url.trim().trim_end_matches('/'));
+    let agent = http_agent(2);
+    let _ = agent
+        .post(&shutdown_url)
+        .header("Content-Type", "application/json")
+        .send(b"{\"force\":false}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if !crate::autostart::is_workbench_healthy(&rec.url) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[cfg(windows)]
-fn launch_windows_installer(path: &Path) {
+fn launch_windows_installer(path: &Path, wait_for_pid: Option<u32>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", &path.display().to_string()])
+    let script = build_windows_installer_trampoline_script(path, wait_for_pid);
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1229,7 +1392,7 @@ fn launch_windows_installer(path: &Path) {
 }
 
 #[cfg(not(windows))]
-fn launch_windows_installer(_path: &Path) {}
+fn launch_windows_installer(_path: &Path, _wait_for_pid: Option<u32>) {}
 
 fn open_folder_if_gui(dir: &Path) {
     #[cfg(all(not(target_os = "macos"), not(windows)))]
@@ -1248,7 +1411,8 @@ fn open_folder_if_gui(dir: &Path) {
     let _ = dir;
 }
 
-/// Silently removes leftover `motions.exe.old` created during Windows self-update.
+/// Silently removes leftover `motions.exe.old`, `*.dll.old`, and bundled media `.old`
+/// files created during Windows self-update.
 pub fn cleanup_stale_windows_old_binary() {
     #[cfg(windows)]
     {
@@ -1256,6 +1420,27 @@ pub fn cleanup_stale_windows_old_binary() {
             let old = exe.with_extension("exe.old");
             if old.is_file() {
                 let _ = fs::remove_file(old);
+            }
+            if let Some(dir) = exe.parent()
+                && let Ok(entries) = fs::read_dir(dir)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dll.old"))
+                        && p.is_file()
+                    {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+        }
+        let bin_dir = crate::autostart::default_user_data_dir().join("bin");
+        for name in ["ffmpeg.exe.old", "ffprobe.exe.old"] {
+            let old_tool = bin_dir.join(name);
+            if old_tool.is_file() {
+                let _ = fs::remove_file(old_tool);
             }
         }
     }
@@ -1316,6 +1501,100 @@ mod tests {
         assert!(looks_like_cargo_target_bin(Path::new("/repo/target/debug/motions")));
         assert!(looks_like_cargo_target_bin(Path::new("C:\\repo\\target\\release\\motions.exe")));
         assert!(!looks_like_cargo_target_bin(Path::new("/home/u/.local/bin/motions")));
+    }
+
+    #[test]
+    fn detect_windows_install_kind_distinguishes_nsis_and_msi() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_install_kind_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let nsis_dir = base.join("LocalAppData").join("motions-lab");
+        fs::create_dir_all(&nsis_dir).unwrap();
+        let nsis_bin = nsis_dir.join("motions-desktop.exe");
+        fs::write(&nsis_bin, b"").unwrap();
+        fs::write(nsis_dir.join("uninstall.exe"), b"").unwrap();
+        assert_eq!(
+            detect_windows_install_kind_for_bin(Some(&nsis_bin)),
+            WindowsDesktopInstallerKind::Nsis
+        );
+
+        let pf_bin = Path::new(r"C:\Program Files\motions-lab\motions-desktop.exe");
+        assert_eq!(
+            detect_windows_install_kind_for_bin(Some(pf_bin)),
+            WindowsDesktopInstallerKind::Msi
+        );
+        let pf86_bin = Path::new(r"C:\Program Files (x86)\motions-lab\motions-desktop.exe");
+        assert_eq!(
+            detect_windows_install_kind_for_bin(Some(pf86_bin)),
+            WindowsDesktopInstallerKind::Msi
+        );
+        let pf_with_uninst = base.join("Program Files").join("motions-lab");
+        fs::create_dir_all(&pf_with_uninst).unwrap();
+        let pf_nsis_bin = pf_with_uninst.join("motions-desktop.exe");
+        fs::write(&pf_nsis_bin, b"").unwrap();
+        fs::write(pf_with_uninst.join("uninstall.exe"), b"").unwrap();
+        assert_eq!(
+            detect_windows_install_kind_for_bin(Some(&pf_nsis_bin)),
+            WindowsDesktopInstallerKind::Nsis
+        );
+        assert_eq!(
+            detect_windows_install_kind_for_bin(None),
+            WindowsDesktopInstallerKind::Nsis
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn match_assets_for_platform_prefers_msi_when_requested() {
+        let assets = vec![
+            ReleaseAsset { name: "SHA256SUMS.txt".into(), browser_download_url: "http://x/s".into(), size: 10 },
+            ReleaseAsset { name: "motions-lab_0.0.6_x64-setup.exe".into(), browser_download_url: "http://x/e".into(), size: 500 },
+            ReleaseAsset { name: "motions-lab_0.0.6_x64_en-US.msi".into(), browser_download_url: "http://x/m".into(), size: 600 },
+        ];
+        let nsis = match_assets_for_platform_with_prefs("windows", "x86_64", false, false, &assets);
+        assert_eq!(nsis.desktop.unwrap().name, "motions-lab_0.0.6_x64-setup.exe");
+
+        let msi = match_assets_for_platform_with_prefs("windows", "x86_64", false, true, &assets);
+        assert_eq!(msi.desktop.unwrap().name, "motions-lab_0.0.6_x64_en-US.msi");
+
+        // Falls back cleanly if only one installer format exists.
+        let msi_only = vec![assets[2].clone()];
+        assert_eq!(
+            match_assets_for_platform_with_prefs("windows", "x86_64", false, false, &msi_only)
+                .desktop
+                .unwrap()
+                .name,
+            "motions-lab_0.0.6_x64_en-US.msi"
+        );
+        let exe_only = vec![assets[1].clone()];
+        assert_eq!(
+            match_assets_for_platform_with_prefs("windows", "x86_64", false, true, &exe_only)
+                .desktop
+                .unwrap()
+                .name,
+            "motions-lab_0.0.6_x64-setup.exe"
+        );
+    }
+
+    #[test]
+    fn windows_installer_trampoline_uses_passive_update_flags() {
+        let exe_path = Path::new(r"C:\Users\O'Brien\AppData\Roaming\org.motions.lab\updates\v0.0.6\motions-lab_0.0.6_x64-setup.exe");
+        let exe_script = build_windows_installer_trampoline_script(exe_path, Some(4321));
+        assert!(exe_script.contains("Get-Process -Id 4321"), "{exe_script}");
+        assert!(exe_script.contains("O''Brien"), "{exe_script}");
+        assert!(exe_script.contains("'/P', '/UPDATE', '/R'"), "{exe_script}");
+        assert!(!exe_script.contains("msiexec.exe"), "{exe_script}");
+
+        let msi_path = Path::new(r"C:\Users\O'Brien\updates\motions-lab_0.0.6_x64_en-US.msi");
+        let msi_script = build_windows_installer_trampoline_script(msi_path, None);
+        assert!(!msi_script.contains("Get-Process"), "{msi_script}");
+        assert!(msi_script.contains("Start-Process -FilePath 'msiexec.exe'"), "{msi_script}");
+        assert!(msi_script.contains("'/i'"), "{msi_script}");
+        assert!(msi_script.contains("O''Brien"), "{msi_script}");
+        assert!(msi_script.contains("'/passive', 'AUTOLAUNCHAPP=1'"), "{msi_script}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

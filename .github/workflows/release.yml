@@ -111,6 +111,7 @@ jobs:
         env:
           MOTIONS_NO_AUTO_PATH: "1"
           MOTIONS_NO_UPDATE_CHECK: "1"
+          MOTIONS_NO_AUTO_MCP_SYNC: "1"
         run: cargo test --workspace
 
       - name: Run Rust clippy
@@ -262,8 +263,9 @@ jobs:
           > **Brand note (`ADR-021`):** `motions-lab` is the internal training app. The plain **`motions`** name is reserved for the future consumer/B2B product app.
 
           ### What's New in __TAG__
-          - **Training Hub + Drill-Down Navigation:** Promoted **Overview** to the true parent home screen of Training (hiding the duplicate tab bar on Overview). Drilling into **Dataset**, **Review**, or **Models** reveals a clear two-tier `← Overview / [Dataset · Review · Models]` switcher with arrow-key tab navigation, subtle entrance transitions, and consistent workspace framing (removed the lone Dataset bottom bar). Also fixed a `Dataset` panel render bug (`buildImportFormHtml`) so the Dataset Ledger renders reliably.
-          - **Settings UI Polish:** Fixed MCP `Needs repair` diagnostics wrapping across the client row, improved Python environment status row wrapping, shortened `"Not created yet"` status copy, updated tool count copy to 61 tools, and added an **App version** row in **Settings › AI Agents & System › Local Machine Readiness**.
+          - **Seamless In-Place Updates & Sidecar Lifecycle (`ADR-028`):** Adds Windows NSIS (`nsis-hooks.nsh`), WiX MSI (`wix-close-apps.wxs`), and Linux `.deb` (`deb-prerm.sh`) shutdown hooks so upgrades stop bundled helpers cleanly without file locks or risky data-deletion prompts; matches installed NSIS vs. MSI assets automatically; launches passive upgrades with graceful server shutdown and an `"Updating motions-lab…"` UI status pill; syncs older running desktop engines on startup across all OSes; and hardens CLI/script updates (`install.ps1` / `install.sh`).
+          - **Transparent 8-Step Training Navigation (`ADR-029`):** Adds a collapsible 8-step submenu under **Training** in the left sidebar (`1. Seeing Model` through `8. Load Bundle`), maps all 8 numbered steps inline inside the 4 Overview stage cards (`01 · Inputs` → `04 · Model`), and opens each step in a dedicated full-width screen with `← Overview` breadcrumbs and `‹`/`›` step navigation.
+          - **Streamlined Steps 1–3 & Slide-Over Clip/Skeleton Inspector:** Merges Step 1 (**Seeing Model**) into one deduplicated grid; converts Step 2 (**Videos**) and Step 3 (**Body Dots**) to full-width tables (`Imported clips` with filters; `Body dots quality` with per-clip confidence bars and active SHA-256 mismatch flags); and adds a shared slide-over **Clip & Skeleton Inspector** with a clickable/draggable frame-confidence timeline strip, **Best frame** / **Worst frame** jumps, and auto-seek past blank intro frames.
           - **Zero-Setup Media & Training Packaging (`ADR-025`):** Bundles static `ffmpeg` + `ffprobe` inside Desktop installers and CLI archives (no manual install required), ships prebuilt `abi3-py311` `motions_py` wheels both embedded inside the app and as standalone release assets, and adds one-click Python environment setup (`motions setup python`, Settings › **Set Up Python Env**, TUI `E`, and MCP tool `environment_setup_python`).
           - **Built-In Operating Manual (`ADR-026`):** Single-source 4-topic manual (`overview`, `quickstart`, `labeling`, `troubleshooting`) across MCP Resources (`motions://guide/*`), tool `motions_guide`, `GET /api/guide`, `motions guide`, TUI `g`, and the UI **Agent Tools** drawer.
           - **Agent Ergonomics (`ADR-027`):** **61 MCP tools** (adds `label_create`), JPEG-default labeling images with PNG fallback, `split` filter on `label_next_task`, `by_exercise` readiness matrix in `pipeline_status` / `motions status --human`, exercise-stratified person splits, per-exercise benchmark reporting, and incremental `skip_existing`/`skip_missing` imports.

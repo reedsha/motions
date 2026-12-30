@@ -1302,8 +1302,10 @@ async fn start_update_apply_job(
         })
         .await;
 
+        let mut should_exit = false;
         match res {
             Ok(Ok(outcome)) => {
+                should_exit = outcome.server_shutdown_required;
                 let msg = outcome.next_step.clone();
                 if let Ok(stats) = serde_json::to_value(&outcome) {
                     state_bg.set_job_stats(&job_id_bg, stats).await;
@@ -1318,6 +1320,14 @@ async fn start_update_apply_job(
             Err(e) => {
                 state_bg.fail_job(&job_id_bg, e.to_string()).await;
             }
+        }
+        drop(_guard);
+        if should_exit && state_bg.active_job_count() == 0 {
+            let notify = state_bg.shutdown_notify.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                notify.notify_one();
+            });
         }
     });
 

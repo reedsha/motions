@@ -195,6 +195,13 @@ Starter exercise IDs: `squat`, `glute_bridge`, `bird_dog`.
 - Quick evaluation clips in **Testing** use isolated storage (`testing_videos/`, `testing_dots/`).
 - Commands: `motions testing list|import|extract|delete|eval` (MCP: `testing_videos_*`).
 - If `engine=\"onnx\"` and no trained bundle is loaded, evaluation fails clearly with no silent fallback to Angle Rules.
+
+## Updating & Where Your Data Lives
+- Program binaries and user data live in **separate folders**, so updating `motions-lab` runs in place and never deletes your videos, dots, labels, models, runs, bundles, settings, or Python `.venv`:
+  - **Windows:** binaries in `%LOCALAPPDATA%\\motions-lab` (NSIS) or `C:\\Program Files\\motions-lab` (MSI); data in `%APPDATA%\\org.motions.lab`.
+  - **macOS:** app in `/Applications/motions-lab.app`; data in `~/Library/Application Support/org.motions.lab`.
+  - **Linux:** binaries in `/usr/bin` (`.deb`) or your AppImage path; data in `~/.local/share/org.motions.lab`.
+- If an older installer asks to uninstall first, keep **Delete the application data** unchecked.
 ",
     },
 ];
