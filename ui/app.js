@@ -519,6 +519,8 @@
       state.activeRunId = h.active_run_id || null;
       $("healthDot").className = `status-dot ${h.bundle_loaded ? "ok" : "warn"}`;
       $("healthText").textContent = `Bridge v${h.bridge_version} · ${h.bundle_loaded ? "ONNX ready" : "Bundle unloaded"}`;
+      const appVerEl = $("envAppVer");
+      if (appVerEl) appVerEl.textContent = h.version ? `v${h.version}` : "--";
       const envState = $("envBundleState");
       if (envState) envState.textContent = state.bundleLoaded ? "Loaded & verified" : "Not loaded";
       const env = h.environment || {};
@@ -542,10 +544,15 @@
         if (env.python_training_ready) {
           const ver = env.python_version ? `Python ${env.python_version}` : "Ready";
           pyEl.textContent = `Ready · ${ver} (${env.python_path || "training/.venv"})`;
+          pyEl.title = "";
         } else if (env.python_issue) {
-          pyEl.textContent = env.python_issue;
+          pyEl.title = env.python_issue;
+          pyEl.textContent = env.python_issue.startsWith("Python training venv not created yet")
+            ? "Not created yet"
+            : env.python_issue.replaceAll("`", "");
         } else {
           pyEl.textContent = "Not configured (needed for Step 7 training)";
+          pyEl.title = "";
         }
       }
       if (pyBtn) {
@@ -1982,6 +1989,11 @@
       list.innerHTML = `<p class="panel-note">No supported AI agent definitions returned.</p>`;
       return;
     }
+    const hasBroken = clients.some((c) => Boolean(c.installed && c.healthy === false));
+    const connectBtn = $("btnMcpConnectSelected");
+    if (connectBtn) {
+      connectBtn.textContent = hasBroken ? "Repair & Connect Selected" : "Connect Selected";
+    }
     list.innerHTML = clients
       .map((c) => {
         const isBroken = Boolean(c.installed && c.healthy === false);
@@ -1999,7 +2011,7 @@
           badge = `<span class="badge warn">Detected</span>`;
         }
         const issueLine = isBroken && c.issue
-          ? `<div class="panel-note panel-note-tight">${escapeHtml(c.issue)}</div>`
+          ? `<div class="mcp-client-issue">${escapeHtml(c.issue)}</div>`
           : "";
         return `
           <label class="mcp-client-row">

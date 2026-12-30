@@ -29,6 +29,10 @@
 - `bundle/` & `training/artifacts/` — **Empty/clean** (ready for real public-dataset runs).
 
 ## Verification Results (2026-12-30)
+- **Settings UI layout & clarity polish (post-`v0.0.4-prototype` on `main`):**
+  - Added `.mcp-client-issue` (`grid-column: 2 / -1`) in `ui/styles.css` so `Needs repair` diagnostics span cleanly across the MCP client row instead of wrapping word-by-word in the checkbox column, and changed the primary button label to **Repair & Connect Selected** when any installed client has `healthy === false`.
+  - Fixed `.env-row` / `.env-python-dd` wrapping (`flex-shrink: 0` on `dt`, `flex: 1 1 320px; min-width: 0` on `.env-python-dd`), shortened the `"Not created yet"` Python status copy (full message preserved in `title`, raw backticks stripped), updated `all 58 tools` → `all 61 tools`, and added an **App version** row above **Bridge math version** in **Settings → AI Agents & System › Local Machine Readiness**.
+  - Verified: `node --check ui/app.js`, HTML/CSS audit (`dup_ids=0 nested_forms=0 raw_hexes_outside_root=0`), `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), and `motions-workbench --lib` (`76/76`).
 - **Published `motions-lab` `v0.0.4-prototype` cross-OS release via GitHub Actions (2026-12-30):**
   - Run `52579300825` on commit `b51233a` / tag `v0.0.4-prototype` — **all 4 jobs passed** (after rerunning `macos-arm64` twice due to GitHub-hosted runner capacity timeouts):
     - `Test & Build (linux-x86_64)` (`20m36s`): `motions-lab_0.0.4_amd64.deb` (79.53 MiB), `motions-lab_0.0.4_amd64.AppImage` (146.54 MiB), `motions-cli-linux-x86_64.tar.gz` (73.58 MiB), `motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl` (473.9 KiB).

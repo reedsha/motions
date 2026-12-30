@@ -2734,6 +2734,7 @@ select:disabled {
 }
 .env-row dt {
   color: var(--color-ink-secondary);
+  flex-shrink: 0;
 }
 .env-row dd {
   margin: 0;
@@ -2749,6 +2750,8 @@ select:disabled {
   justify-content: flex-end;
   gap: 10px;
   flex-wrap: wrap;
+  flex: 1 1 320px;
+  min-width: 0;
 }
 
 /* ==================== TABLES & STATES ==================== */
@@ -6792,6 +6795,14 @@ th.center, td.center {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mcp-client-issue {
+  grid-column: 2 / -1;
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-ink-secondary);
+  overflow-wrap: anywhere;
 }
 
 .mcp-service-path {
