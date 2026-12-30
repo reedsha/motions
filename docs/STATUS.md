@@ -6,7 +6,7 @@
 
 ## Snapshot
 - **Last updated:** 2026-12-30
-- **Current phase:** **Software Build Complete — `v0.0.4-prototype` (`ADR-025`, `ADR-026`, `ADR-027`) ready for verification & release (`v0.0.3-prototype` currently published)**
+- **Current phase:** **Software Build Complete — `v0.0.4-prototype` (`ADR-025`, `ADR-026`, `ADR-027`) published as Latest release**
 - **Summary:** All 5 Rust crates (`motions-core`, `motions-inference`, `motions-workbench`, `motions-cli`, `motions-py` with `abi3-py311`), versioned starter `rubrics/`, offline browser `ui/`, standalone `desktop/` Tauri v2 launcher (bundling `motions-workbench`, static `ffmpeg`, and static `ffprobe`), Python `training/` pipeline (with auto CUDA/MPS/CPU device selection and per-exercise benchmark reporting), and 9 golden JSON `fixtures/` are in place. Agents connect over stdio (`motions mcp` with dynamic `server.json` discovery, no hardcoded loopback `--server`) or Streamable HTTP (`POST /mcp`) with all **61 tools** (including `motions_guide`, `environment_setup_python`, `label_create`, JPEG-default labeling with `split` filter, 5 isolated `testing_videos_*`, and 2 `updates_*`) plus MCP Resources (`motions://guide/*`) and 3 guided prompts. Humans can use the 7-tab TUI (`g` Built-In Manual, `E` Setup Python, `U` Update, broken-MCP alerts), `motions guide [topic] [--human]`, `motions setup status|python`, `motions status --human` (with `Dataset by Exercise & Split` table), or the GUI **Agent Tools › Built-In Manual**, **Set Up Python Env** button, and MCP **Needs repair** banner.
 
 ## What Exists Right Now
@@ -29,6 +29,12 @@
 - `bundle/` & `training/artifacts/` — **Empty/clean** (ready for real public-dataset runs).
 
 ## Verification Results (2026-12-30)
+- **Published `motions-lab` `v0.0.4-prototype` cross-OS release via GitHub Actions (2026-12-30):**
+  - Run `52579300825` on commit `b51233a` / tag `v0.0.4-prototype` — **all 4 jobs passed** (after rerunning `macos-arm64` twice due to GitHub-hosted runner capacity timeouts):
+    - `Test & Build (linux-x86_64)` (`20m36s`): `motions-lab_0.0.4_amd64.deb` (79.53 MiB), `motions-lab_0.0.4_amd64.AppImage` (146.54 MiB), `motions-cli-linux-x86_64.tar.gz` (73.58 MiB), `motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl` (473.9 KiB).
+    - `Test & Build (macos-arm64)` (`15m22s`): `motions-lab_0.0.4_aarch64.dmg` (58.87 MiB), `motions-cli-macos-arm64.tar.gz` (52.24 MiB), `motions_py-0.1.0-cp311-abi3-macosx_11_0_arm64.whl` (408.9 KiB).
+    - `Test & Build (windows-x86_64)` (`37m37s`): `motions-lab_0.0.4_x64_en-US.msi` (95.06 MiB), `motions-lab_0.0.4_x64-setup.exe` (69.54 MiB), `motions-cli-windows-x86_64.zip` (93.98 MiB), `motions_py-0.1.0-cp311-abi3-win_amd64.whl` (323.6 KiB).
+    - `Publish GitHub Release` (`2m7s`): generated `SHA256SUMS.txt` (1,121 bytes) and published `v0.0.4-prototype` at `https://github.com/reedsha/motions/releases/tag/v0.0.4-prototype` (12 assets total; promoted to **Latest** full release with updated `61 tools` / bundled `ffmpeg` release notes).
 - **Agent-ergonomics fixes (`ADR-027`, ready for `v0.0.4-prototype`):**
   - Fixed `quickstart` `manifest.json` example (`dataset`, `licence`, `commercial_ok` top-level) with unit test `guide::tests::quickstart_manifest_example_matches_real_top_level_schema`.
   - Added `by_exercise` (`ExerciseSplitCounts`) readiness matrix in `GET /api/pipeline/status` (`pipeline_status`) and `Dataset by Exercise & Split` table in `motions status --human`.

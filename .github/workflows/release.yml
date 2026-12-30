@@ -262,7 +262,9 @@ jobs:
           > **Brand note (`ADR-021`):** `motions-lab` is the internal training app. The plain **`motions`** name is reserved for the future consumer/B2B product app.
 
           ### What's New in __TAG__
-          - **Zero-Setup Media & Training Packaging (`ADR-025`):** Bundles static `ffmpeg` + `ffprobe` inside Desktop installers and CLI archives (no manual install required), ships prebuilt `abi3-py311` `motions_py` wheels both embedded inside the app and as standalone release assets, and adds one-click Python environment setup (`motions setup python`, Settings › **Set Up Python Env**, TUI `E`, and MCP tool `environment_setup_python` → **59 tools**).
+          - **Zero-Setup Media & Training Packaging (`ADR-025`):** Bundles static `ffmpeg` + `ffprobe` inside Desktop installers and CLI archives (no manual install required), ships prebuilt `abi3-py311` `motions_py` wheels both embedded inside the app and as standalone release assets, and adds one-click Python environment setup (`motions setup python`, Settings › **Set Up Python Env**, TUI `E`, and MCP tool `environment_setup_python`).
+          - **Built-In Operating Manual (`ADR-026`):** Single-source 4-topic manual (`overview`, `quickstart`, `labeling`, `troubleshooting`) across MCP Resources (`motions://guide/*`), tool `motions_guide`, `GET /api/guide`, `motions guide`, TUI `g`, and the UI **Agent Tools** drawer.
+          - **Agent Ergonomics (`ADR-027`):** **61 MCP tools** (adds `label_create`), JPEG-default labeling images with PNG fallback, `split` filter on `label_next_task`, `by_exercise` readiness matrix in `pipeline_status` / `motions status --human`, exercise-stratified person splits, per-exercise benchmark reporting, and incremental `skip_existing`/`skip_missing` imports.
           - **Automatic GPU Acceleration:** `training/train_and_eval.py` auto-selects CUDA → MPS → CPU (`--device auto`), saving checkpoints cleanly on CPU for ONNX export.
           - **MCP Health/Repair & Dynamic Port Fallback:** Detects missing stdio binaries (e.g., stale `v0.0.1` paths) or mismatched loopback HTTP URLs with one-click repair, omits hardcoded `--server` on loopback stdio configs so `motions mcp` auto-discovers `server.json`, adds `--port-fallback` to `run_server` and background login services, and auto-syncs already-registered loopback HTTP MCP URLs when the port changes.
           - **Interactive `motions` Terminal UI (`ADR-023`) & SHA-256 Updater (`ADR-024`):** 7-tab dark burnt-amber workstation with embedded brand logo, `/` Command Palette, 100% CLI parity, and verified release updates.
@@ -297,7 +299,7 @@ jobs:
           ### Notes
           - This is an **early prototype** pre-release; binaries are **unsigned** (macOS Gatekeeper / Windows SmartScreen may show a warning on first launch).
           - macOS prebuilt binaries currently target **Apple Silicon (`arm64`)** only, because `ort-sys 2.0.0-rc.15` does not ship prebuilt binaries for Intel Macs (`x86_64-apple-darwin`).
-          - `ffmpeg` is required on `PATH` for video decoding and evidence clips; Python 3.11+ is optional and only needed for offline model training.
+          - Static `ffmpeg` and `ffprobe` are bundled inside Desktop installers and standalone CLI archives (no manual `PATH` setup needed); Python 3.11+ is optional and only needed for offline model training.
           - All processing runs 100% locally — video never leaves your device.
           EOF
           sed -i "s/__TAG__/${TAG}/g" release-notes.md
