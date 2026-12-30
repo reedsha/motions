@@ -6,7 +6,7 @@
 
 ## Snapshot
 - **Last updated:** 2026-12-30
-- **Current phase:** **Software Build Complete — `v0.0.5-prototype` ready to ship (Training Hub + Drill-Down & Settings UI polish on top of `v0.0.4-prototype`)**
+- **Current phase:** **Software Build Complete — `v0.0.5-prototype` published as Latest release**
 - **Summary:** All 5 Rust crates (`motions-core`, `motions-inference`, `motions-workbench`, `motions-cli`, `motions-py` with `abi3-py311`), versioned starter `rubrics/`, offline browser `ui/`, standalone `desktop/` Tauri v2 launcher (bundling `motions-workbench`, static `ffmpeg`, and static `ffprobe`), Python `training/` pipeline (with auto CUDA/MPS/CPU device selection and per-exercise benchmark reporting), and 9 golden JSON `fixtures/` are in place. Agents connect over stdio (`motions mcp` with dynamic `server.json` discovery, no hardcoded loopback `--server`) or Streamable HTTP (`POST /mcp`) with all **61 tools** (including `motions_guide`, `environment_setup_python`, `label_create`, JPEG-default labeling with `split` filter, 5 isolated `testing_videos_*`, and 2 `updates_*`) plus MCP Resources (`motions://guide/*`) and 3 guided prompts. Humans can use the 7-tab TUI (`g` Built-In Manual, `E` Setup Python, `U` Update, broken-MCP alerts), `motions guide [topic] [--human]`, `motions setup status|python`, `motions status --human` (with `Dataset by Exercise & Split` table), or the GUI **Agent Tools › Built-In Manual**, **Set Up Python Env** button, and MCP **Needs repair** banner.
 
 ## What Exists Right Now
@@ -29,6 +29,12 @@
 - `bundle/` & `training/artifacts/` — **Empty/clean** (ready for real public-dataset runs).
 
 ## Verification Results (2026-12-30)
+- **Published `motions-lab` `v0.0.5-prototype` cross-OS release via GitHub Actions (2026-12-30):**
+  - Run `52663978927` on commit `07cb7c5` / tag `v0.0.5-prototype` — **all 4 jobs passed**:
+    - `Test & Build (linux-x86_64)` (`18m59s`): `motions-lab_0.0.5_amd64.deb` (79.53 MiB), `motions-lab_0.0.5_amd64.AppImage` (146.52 MiB), `motions-cli-linux-x86_64.tar.gz` (73.57 MiB), `motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl` (473.84 KiB).
+    - `Test & Build (macos-arm64)` (`21m12s`): `motions-lab_0.0.5_aarch64.dmg` (58.86 MiB), `motions-cli-macos-arm64.tar.gz` (52.23 MiB), `motions_py-0.1.0-cp311-abi3-macosx_11_0_arm64.whl` (408.89 KiB).
+    - `Test & Build (windows-x86_64)` (`35m15s`): `motions-lab_0.0.5_x64_en-US.msi` (95.06 MiB), `motions-lab_0.0.5_x64-setup.exe` (69.53 MiB), `motions-cli-windows-x86_64.zip` (93.97 MiB), `motions_py-0.1.0-cp311-abi3-win_amd64.whl` (323.76 KiB).
+    - `Publish GitHub Release` (`49s`): generated `SHA256SUMS.txt` (1.09 KiB) and published `v0.0.5-prototype` at `https://github.com/reedsha/motions/releases/tag/v0.0.5-prototype` (12 assets total; promoted to **Latest** full release).
 - **Training Hub + Drill-Down navigation (`ADR-017` refinement) & `Dataset` crash fix (`v0.0.5-prototype` prep):**
   - Promoted `Overview` out of `#trainingTabBar` so it acts as the parent home screen (toolbar displays only `Training` on Overview); inside `Dataset`/`Review`/`Models` the toolbar displays `← Overview / [Dataset | Review | Models]` with roving `tabIndex` and arrow-key navigation; clicking `Training` in the sidebar from a workspace returns to Overview; added subtle `140ms–160ms` compositor-only entrance transitions (`prefers-reduced-motion` respected); removed the lone `#trDatasetNextBar` footer.
   - Fixed a pre-existing `ReferenceError: buildStep2ImportForm is not defined` inside `renderTrainingDataset` (`buildStep2ImportForm(mode)` → `buildImportFormHtml()`), restoring the `Dataset Ledger` table render.
