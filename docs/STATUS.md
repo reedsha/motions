@@ -6,7 +6,7 @@
 
 ## Snapshot
 - **Last updated:** 2026-12-30
-- **Current phase:** **Software Build Complete — `v0.0.6-prototype` ready to ship (`ADR-028` seamless updates, `ADR-029` 8-step Training navigation & Steps 1–3 inspector)**
+- **Current phase:** **Software Build Complete — `v0.0.6-prototype` published as Latest release**
 - **Summary:** All 5 Rust crates (`motions-core`, `motions-inference`, `motions-workbench`, `motions-cli`, `motions-py` with `abi3-py311`), versioned starter `rubrics/`, offline browser `ui/`, standalone `desktop/` Tauri v2 launcher (bundling `motions-workbench`, static `ffmpeg`, and static `ffprobe`), Python `training/` pipeline (with auto CUDA/MPS/CPU device selection and per-exercise benchmark reporting), and 9 golden JSON `fixtures/` are in place. Agents connect over stdio (`motions mcp` with dynamic `server.json` discovery, no hardcoded loopback `--server`) or Streamable HTTP (`POST /mcp`) with all **61 tools** (including `motions_guide`, `environment_setup_python`, `label_create`, JPEG-default labeling with `split` filter, 5 isolated `testing_videos_*`, and 2 `updates_*`) plus MCP Resources (`motions://guide/*`) and 3 guided prompts. Humans can use the 7-tab TUI (`g` Built-In Manual, `E` Setup Python, `U` Update, broken-MCP alerts), `motions guide [topic] [--human]`, `motions setup status|python`, `motions status --human` (with `Dataset by Exercise & Split` table), or the GUI **Agent Tools › Built-In Manual**, **Set Up Python Env** button, and MCP **Needs repair** banner.
 
 ## What Exists Right Now
@@ -29,6 +29,13 @@
 - `bundle/` & `training/artifacts/` — **Empty/clean** (ready for real public-dataset runs).
 
 ## Verification Results (2026-12-30)
+- **Published `motions-lab` `v0.0.6-prototype` cross-OS release via GitHub Actions (2026-12-30):**
+  - Run `52700572902` on commit `5076e31` / tag `v0.0.6-prototype` — **all 4 jobs passed**:
+    - `Test & Build (linux-x86_64)` (`20m16s`): `motions-lab_0.0.6_amd64.deb` (79.55 MiB), `motions-lab_0.0.6_amd64.AppImage` (146.52 MiB), `motions-cli-linux-x86_64.tar.gz` (73.58 MiB), `motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl` (473.91 KiB).
+    - `Test & Build (macos-arm64)` (`14m35s`): `motions-lab_0.0.6_aarch64.dmg` (58.86 MiB), `motions-cli-macos-arm64.tar.gz` (52.23 MiB), `motions_py-0.1.0-cp311-abi3-macosx_11_0_arm64.whl` (408.82 KiB).
+    - `Test & Build (windows-x86_64)` (`27m16s`): `motions-lab_0.0.6_x64_en-US.msi` (95.30 MiB), `motions-lab_0.0.6_x64-setup.exe` (69.54 MiB), `motions-cli-windows-x86_64.zip` (93.98 MiB), `motions_py-0.1.0-cp311-abi3-win_amd64.whl` (323.77 KiB).
+    - `Publish GitHub Release` (`38s`): generated `SHA256SUMS.txt` (1.09 KiB) and published `v0.0.6-prototype` at `https://github.com/reedsha/motions/releases/tag/v0.0.6-prototype` (12 assets total; promoted to **Latest** full release).
+  - *Follow-up note:* Local `bundle/` contains an untracked Dec 28 MoveNet Thunder bundle (`[1, 256, 256, 3]` NHWC), which caused 3 local-only test failures (`bundle_loaded`/`done` assertions in `api_integration` and an NCHW `input_size[2..4]` assumption in `crates/motions-inference/src/bundle.rs:132-133`). Clean CI checkouts without `bundle/` passed the full workspace test suite and clippy across all 3 OSes.
 - **Streamlined Steps 1–3 with unified Seeing Models grid, table-first Videos/Body Dots & slide-over Clip/Skeleton Inspector:**
   - Step 1 (`Seeing Model`) merges installed and catalog models into one deduplicated grid with a single `Register Custom ONNX` button and removes repeated specs/header buttons.
   - Step 2 (`Videos`) replaces the oversized inline video player with a full-width filterable `Imported clips` table opening `#clipInspectorDrawer` (`Preview` / row click).

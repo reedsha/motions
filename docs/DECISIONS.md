@@ -234,7 +234,7 @@ Each decision uses a short ADR format:
 - **Trade-offs:** Minimal additive API changes preserve backwards compatibility while cutting MCP token/bandwidth cost and eliminating avoidable agent retries.
 
 ### ADR-028 — Seamless in-place updates, sidecar shutdown hooks & desktop engine version sync across all installers
-- **Status:** `ACCEPTED` *(implemented 2026-12-30; native Tauri/NSIS/WiX bundle compilation verified on next CI release)*
+- **Status:** `ACCEPTED` *(implemented & CI-verified across Linux/macOS/Windows in `v0.0.6-prototype`, 2026-12-30)*
 - **Context:** Updating `motions-lab` on Windows (NSIS `-setup.exe`) launched the installer with no flags and without shutting down bundled sidecars (`motions-workbench.exe`, `ffmpeg.exe`, `ffprobe.exe`). That forced Tauri's interactive *"Already Installed → Uninstall before installing"* prompt (exposing the risky *"Delete the application data"* checkbox) and caused *"Error opening file for writing"* locks against `%LOCALAPPDATA%\motions-lab\`. Equivalent gaps existed in MSI upgrades (`main.wxs` had no `<util:CloseApplication>` rules), Linux `.deb` removal (no `prerm`), desktop startup after updates (reusing an older running `motions-workbench` binary or deleted AppImage/`.deb` path), Windows CLI/script replacement of running binaries/DLLs, and Windows MSI-vs-NSIS asset selection.
 - **Decision:**
   1. **Keep binaries and user data strictly separate:** Program binaries (`%LOCALAPPDATA%\motions-lab` for NSIS, `C:\Program Files\motions-lab` for MSI, `/Applications/motions-lab.app`, `/usr/bin` or AppImage) never share a folder with user data (`%APPDATA%\org.motions.lab`, `~/Library/Application Support/org.motions.lab`, `~/.local/share/org.motions.lab`). Updates never delete user data.
