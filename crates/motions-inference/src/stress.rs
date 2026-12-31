@@ -153,12 +153,10 @@ pub fn run_stress_suite(bundle_dir: Option<&Path>) -> Result<StressReport> {
             let manifest_path = dir.join("manifest.json");
             if manifest_path.exists() {
                 let manifest: Manifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
-                let mut judging = OnnxJudgingBackend::load(
-                    &dir.join(&manifest.models.judging.path),
+                let mut judging = OnnxJudgingBackend::load_for_manifest(
+                    &manifest_path,
+                    dir,
                     Some(&manifest.models.judging.sha256),
-                    manifest.skeleton_id,
-                    manifest.window_config.num_steps,
-                    None,
                 )?;
                 let (r0, _) = judging.run_raw(&w0)?;
                 let (r35, _) = judging.run_raw(&w35)?;

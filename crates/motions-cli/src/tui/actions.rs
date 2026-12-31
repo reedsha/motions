@@ -1,142 +1,523 @@
-//! Single shared action registry backing TUI tabs, the `/` command palette,
-//! inline forms, confirmation dialogs, and live `CLI:` command previews.
+//! Single shared action registry backing the TUI navigation, `/` Command Palette,
+//! inline/dynamic forms, confirmation dialogs, and live `CLI:` command previews.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use motions_workbench::client::{Client, encode_path_segment};
+use motions_workbench::client::{Client, ClientError, encode_path_segment};
 use motions_workbench::{autostart, mcp_install, path_install, service, updater};
 use serde_json::{Map, Value, json};
 
-/// Top-level tabs in the interactive `motions` TUI.
+// ---------------------------------------------------------------------------
+// Navigation model (mirrors Desktop: Training Overview + 8 steps, Testing,
+// Settings 5 categories, plus TUI-native Activity/Jobs screen)
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
-    Overview = 0,
-    Dataset = 1,
-    Review = 2,
-    Models = 3,
-    Testing = 4,
-    Jobs = 5,
-    System = 6,
+    Training = 0,
+    Testing = 1,
+    Settings = 2,
+    Activity = 3,
 }
 
 impl TuiTab {
-    pub const ALL: [TuiTab; 7] = [
-        Self::Overview,
-        Self::Dataset,
-        Self::Review,
-        Self::Models,
+    pub const ALL: [TuiTab; 4] = [
+        Self::Training,
         Self::Testing,
-        Self::Jobs,
-        Self::System,
+        Self::Settings,
+        Self::Activity,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Dataset => "Dataset",
-            Self::Review => "Review",
-            Self::Models => "Models",
+            Self::Training => "Training",
             Self::Testing => "Testing",
-            Self::Jobs => "Jobs",
-            Self::System => "System",
+            Self::Settings => "Settings",
+            Self::Activity => "Activity",
         }
     }
 
     pub fn from_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "overview" => Some(Self::Overview),
-            "dataset" => Some(Self::Dataset),
-            "review" => Some(Self::Review),
-            "models" => Some(Self::Models),
-            "testing" => Some(Self::Testing),
-            "jobs" => Some(Self::Jobs),
-            "system" => Some(Self::System),
+            "training" | "overview" | "train" => Some(Self::Training),
+            "testing" | "test" => Some(Self::Testing),
+            "settings" | "system" => Some(Self::Settings),
+            "jobs" | "activity" => Some(Self::Activity),
             _ => None,
         }
     }
 }
 
+/// Training sub-views matching Desktop's `Overview` + 8 numbered steps (`ADR-029`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainView {
+    Overview,
+    Step(u8),
+}
+
+impl TrainView {
+    pub const ORDER: [TrainView; 9] = [
+        Self::Overview,
+        Self::Step(1),
+        Self::Step(2),
+        Self::Step(3),
+        Self::Step(4),
+        Self::Step(5),
+        Self::Step(6),
+        Self::Step(7),
+        Self::Step(8),
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Step(n) => n.clamp(1, 8) as usize,
+        }
+    }
+
+    pub fn step_number(self) -> u8 {
+        match self {
+            Self::Overview => 0,
+            Self::Step(n) => n.clamp(1, 8),
+        }
+    }
+
+    pub fn step_id(self) -> Option<&'static str> {
+        match self.step_number() {
+            0 => None,
+            1 => Some("seeing_model"),
+            2 => Some("videos"),
+            3 => Some("dots"),
+            4 => Some("splits"),
+            5 => Some("reps"),
+            6 => Some("labels"),
+            7 => Some("trained"),
+            _ => Some("bundle"),
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self.step_number() {
+            0 => "Overview",
+            1 => "Seeing Model",
+            2 => "Videos",
+            3 => "Body Dots",
+            4 => "Person Splits",
+            5 => "Rep Cards",
+            6 => "Rep Labels",
+            7 => "Train & Compare",
+            _ => "Load Bundle",
+        }
+    }
+
+    pub fn short_label(self) -> String {
+        match self.step_number() {
+            0 => "Overview".to_string(),
+            n => format!("{n}. {}", self.title()),
+        }
+    }
+
+    pub fn browser_hash(self) -> String {
+        match self.step_id() {
+            None => "#training".to_string(),
+            Some(id) => format!("#training/{id}"),
+        }
+    }
+
+    pub fn from_step_id(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match s.as_str() {
+            "overview" => Some(Self::Overview),
+            "seeing-model" | "seeing" | "step1" | "step-1" => Some(Self::Step(1)),
+            "videos" | "video" | "step2" | "step-2" => Some(Self::Step(2)),
+            "dots" | "body-dots" | "step3" | "step-3" => Some(Self::Step(3)),
+            "splits" | "split" | "person-splits" | "step4" | "step-4" => Some(Self::Step(4)),
+            "reps" | "rep-cards" | "rep-card" | "step5" | "step-5" => Some(Self::Step(5)),
+            "labels" | "label" | "labeling" | "rep-labels" | "review" | "step6" | "step-6" => Some(Self::Step(6)),
+            "trained" | "train" | "train-compare" | "models" | "step7" | "step-7" => Some(Self::Step(7)),
+            "bundle" | "load-bundle" | "step8" | "step-8" => Some(Self::Step(8)),
+            _ => None,
+        }
+    }
+}
+
+/// Settings categories matching Desktop's exact 5 tabs (`ui/index.html`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsView {
+    AiAgents = 0,
+    SeeingModels = 1,
+    Bundle = 2,
+    Detection = 3,
+    Training = 4,
+}
+
+impl SettingsView {
+    pub const ALL: [SettingsView; 5] = [
+        Self::AiAgents,
+        Self::SeeingModels,
+        Self::Bundle,
+        Self::Detection,
+        Self::Training,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AiAgents => "AI Agents & System",
+            Self::SeeingModels => "Seeing Models",
+            Self::Bundle => "Trained Bundle",
+            Self::Detection => "Detection & Safety",
+            Self::Training => "Training & Labeling",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AiAgents => "AI & System",
+            Self::SeeingModels => "Seeing Models",
+            Self::Bundle => "Trained Bundle",
+            Self::Detection => "Detection",
+            Self::Training => "Train & Label",
+        }
+    }
+
+    pub fn pref_id(self) -> &'static str {
+        match self {
+            Self::AiAgents => "pref-env",
+            Self::SeeingModels => "pref-models",
+            Self::Bundle => "pref-bundle",
+            Self::Detection => "pref-bridge",
+            Self::Training => "pref-tracker",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "ai-agents" | "ai" | "system" | "mcp" | "agents" | "pref-env" => Some(Self::AiAgents),
+            "seeing-models" | "seeing-model" | "models" | "pref-models" => Some(Self::SeeingModels),
+            "trained-bundle" | "bundle" | "pref-bundle" => Some(Self::Bundle),
+            "detection" | "safety" | "bridge" | "detection-safety" | "pref-bridge" => Some(Self::Detection),
+            "training-labeling" | "training-defaults" | "tracker" | "labeling-defaults" | "pref-tracker" => {
+                Some(Self::Training)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Full current screen selection inside the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiRoute {
+    Train(TrainView),
+    Testing,
+    Settings(SettingsView),
+    Activity,
+}
+
+impl TuiRoute {
+    pub fn main_tab(self) -> TuiTab {
+        match self {
+            Self::Train(_) => TuiTab::Training,
+            Self::Testing => TuiTab::Testing,
+            Self::Settings(_) => TuiTab::Settings,
+            Self::Activity => TuiTab::Activity,
+        }
+    }
+
+    pub fn title(self) -> String {
+        match self {
+            Self::Train(TrainView::Overview) => "Training › Overview".to_string(),
+            Self::Train(v) => format!(
+                "Training › Step {} of 8 · {}",
+                v.step_number(),
+                v.title()
+            ),
+            Self::Testing => "Testing".to_string(),
+            Self::Settings(sv) => format!("Settings › {}", sv.label()),
+            Self::Activity => "Activity · Background Jobs & Agent Log".to_string(),
+        }
+    }
+
+    pub fn browser_url(self, server_url: &str) -> String {
+        let base = server_url.trim_end_matches('/');
+        match self {
+            Self::Train(v) => format!("{base}/{}", v.browser_hash()),
+            Self::Testing => format!("{base}/#testing"),
+            Self::Settings(_) => format!("{base}/#settings"),
+            Self::Activity => format!("{base}/#training"),
+        }
+    }
+
+    /// Accepts both new Desktop-aligned names and legacy TUI `--tab` names.
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let n = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match n.as_str() {
+            "training" | "overview" => return Some(Self::Train(TrainView::Overview)),
+            "testing" | "test" => return Some(Self::Testing),
+            "settings" => return Some(Self::Settings(SettingsView::AiAgents)),
+            "jobs" | "activity" | "logs" => return Some(Self::Activity),
+            // Legacy TUI tab aliases:
+            "dataset" => return Some(Self::Train(TrainView::Step(2))),
+            "review" => return Some(Self::Train(TrainView::Step(6))),
+            "models" => return Some(Self::Train(TrainView::Step(7))),
+            "system" => return Some(Self::Settings(SettingsView::AiAgents)),
+            _ => {}
+        }
+        if let Some(tv) = TrainView::from_step_id(&n) {
+            return Some(Self::Train(tv));
+        }
+        if let Some(sv) = SettingsView::from_name(&n) {
+            return Some(Self::Settings(sv));
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forms & Action specs
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone)]
 pub enum FieldKind {
     Text,
     Bool,
-    Enum(&'static [&'static str]),
+    Enum(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
 pub struct FieldSpec {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub placeholder: &'static str,
-    pub default_value: &'static str,
+    pub key: String,
+    pub label: String,
+    pub placeholder: String,
+    pub default_value: String,
     pub required: bool,
+    pub read_only: bool,
     pub kind: FieldKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn txt(
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    default_value: &str,
+    required: bool,
+) -> FieldSpec {
+    FieldSpec {
+        key: key.to_string(),
+        label: label.to_string(),
+        placeholder: placeholder.to_string(),
+        default_value: default_value.to_string(),
+        required,
+        read_only: false,
+        kind: FieldKind::Text,
+    }
+}
+
+fn flag(key: &str, label: &str, default_true: bool) -> FieldSpec {
+    FieldSpec {
+        key: key.to_string(),
+        label: label.to_string(),
+        placeholder: String::new(),
+        default_value: if default_true { "true" } else { "false" }.to_string(),
+        required: false,
+        read_only: false,
+        kind: FieldKind::Bool,
+    }
+}
+
+fn choice(
+    key: &str,
+    label: &str,
+    options: &[&str],
+    default_value: &str,
+    required: bool,
+) -> FieldSpec {
+    choice_vec(
+        key,
+        label,
+        options.iter().map(|s| (*s).to_string()).collect(),
+        default_value,
+        required,
+    )
+}
+
+fn choice_vec(
+    key: &str,
+    label: &str,
+    options: Vec<String>,
+    default_value: &str,
+    required: bool,
+) -> FieldSpec {
+    FieldSpec {
+        key: key.to_string(),
+        label: label.to_string(),
+        placeholder: String::new(),
+        default_value: default_value.to_string(),
+        required,
+        read_only: false,
+        kind: FieldKind::Enum(options),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionId {
-    // Pipeline & Overview
+    // Global / Overview / Agent
     RefreshStatus,
     ShowHealth,
+    ProjectIndex,
     OpenGui,
     OpenBrowser,
-    // Dataset
+    AskAgent,
+    AgentLog,
+    // Seeing models (Step 1 / Settings Seeing Models)
+    ModelDownload,
+    ModelRegister,
+    ModelUse,
+    Shootout,
+    // Videos (Step 2)
     VideosImport,
     DatasetImport,
     VideosUpdate,
     VideosDelete,
+    // Body dots (Step 3)
     VideosDotsSummary,
     ExtractDots,
+    DotsImport,
+    // Splits (Step 4)
     SplitsAuto,
     SplitsLock,
+    // Rep cards (Step 5)
     RepsPropose,
+    RepsList,
     RepsInspect,
-    // Review / Labels / Rubrics
-    LabelAutolabel,
+    RepsFile,
+    SignalsCompute,
+    // Labels & rubrics (Step 6)
+    LabelNext,
+    LabelSubmit,
+    LabelCreate,
+    LabelsTag,
     LabelResolve,
     LabelRelease,
+    LabelAutolabel,
     LabelImportGold,
     LabelCalibrate,
     LabelCalibrationGet,
     LabelDelete,
+    RubricGet,
+    RubricList,
     RubricSetFault,
-    // Models / Runs / Bundle
-    ModelDownload,
-    ModelRegister,
-    ModelUse,
+    ExerciseList,
+    ExerciseGet,
+    ExerciseSave,
+    // Train & Compare (Step 7)
+    MethodsList,
+    MethodsSave,
     TrainStart,
+    RunGet,
+    RunEvaluate,
     RunPromote,
     RunDelete,
+    BenchmarkGet,
+    // Bundle (Step 8 / Settings Bundle)
     BundleVerify,
     BundleLoad,
     BundleBench,
-    BenchmarkGet,
-    // Testing Sandbox
+    // Testing sandbox
     TestingImport,
     TestingExtract,
     TestingEval,
     TestingDelete,
-    // Jobs
+    // Jobs & Activity
     JobCancel,
+    JobGet,
     // System / Server / MCP / Service / PATH / Settings
     ServerStart,
     ServerStop,
     ServerRestart,
+    McpStatus,
     McpInstall,
     McpUninstall,
     McpConfig,
+    ServiceStatus,
     ServiceInstall,
     ServiceUninstall,
+    PathStatus,
     PathInstall,
     PathUninstall,
     SettingSet,
+    SettingsSchema,
     SettingsReset,
     StressTest,
+    UpdateStatus,
     UpdateCheck,
+    UpdatePrefs,
     UpdateInstall,
     SetupPython,
+    AcceleratorCheck,
     Guide,
+}
+
+impl ActionId {
+    pub const ALL: &'static [ActionId] = &[
+        Self::RefreshStatus, Self::ShowHealth, Self::ProjectIndex, Self::OpenGui,
+        Self::OpenBrowser, Self::AskAgent, Self::AgentLog,
+        Self::ModelDownload, Self::ModelRegister, Self::ModelUse, Self::Shootout,
+        Self::VideosImport, Self::DatasetImport, Self::VideosUpdate, Self::VideosDelete,
+        Self::VideosDotsSummary, Self::ExtractDots, Self::DotsImport,
+        Self::SplitsAuto, Self::SplitsLock,
+        Self::RepsPropose, Self::RepsList, Self::RepsInspect, Self::RepsFile, Self::SignalsCompute,
+        Self::LabelNext, Self::LabelSubmit, Self::LabelCreate, Self::LabelsTag, Self::LabelResolve,
+        Self::LabelRelease, Self::LabelAutolabel, Self::LabelImportGold, Self::LabelCalibrate,
+        Self::LabelCalibrationGet, Self::LabelDelete, Self::RubricGet, Self::RubricList, Self::RubricSetFault,
+        Self::ExerciseList, Self::ExerciseGet, Self::ExerciseSave,
+        Self::MethodsList, Self::MethodsSave,
+        Self::TrainStart, Self::RunGet, Self::RunEvaluate, Self::RunPromote, Self::RunDelete, Self::BenchmarkGet,
+        Self::BundleVerify, Self::BundleLoad, Self::BundleBench,
+        Self::TestingImport, Self::TestingExtract, Self::TestingEval, Self::TestingDelete,
+        Self::JobCancel, Self::JobGet,
+        Self::ServerStart, Self::ServerStop, Self::ServerRestart,
+        Self::McpStatus, Self::McpInstall, Self::McpUninstall, Self::McpConfig,
+        Self::ServiceStatus, Self::ServiceInstall, Self::ServiceUninstall,
+        Self::PathStatus, Self::PathInstall, Self::PathUninstall,
+        Self::SettingSet, Self::SettingsSchema, Self::SettingsReset, Self::StressTest,
+        Self::UpdateStatus, Self::UpdateCheck, Self::UpdatePrefs, Self::UpdateInstall,
+        Self::SetupPython, Self::AcceleratorCheck, Self::Guide,
+    ];
+
+    /// Specific screen group label shown in `/` Command Palette and searched by tokens.
+    pub fn group_label(self) -> &'static str {
+        match self {
+            Self::RefreshStatus | Self::ShowHealth | Self::ProjectIndex | Self::AskAgent
+            | Self::Guide | Self::OpenGui | Self::OpenBrowser => "Overview",
+            Self::ModelDownload | Self::ModelRegister | Self::ModelUse | Self::Shootout => "Step 1 · Seeing Model",
+            Self::VideosImport | Self::DatasetImport | Self::VideosUpdate | Self::VideosDelete => {
+                "Step 2 · Videos"
+            }
+            Self::VideosDotsSummary | Self::ExtractDots | Self::DotsImport => "Step 3 · Body Dots",
+            Self::SplitsAuto | Self::SplitsLock => "Step 4 · Splits",
+            Self::RepsPropose | Self::RepsList | Self::RepsInspect | Self::RepsFile | Self::SignalsCompute => "Step 5 · Rep Cards",
+            Self::LabelNext | Self::LabelSubmit | Self::LabelCreate | Self::LabelsTag | Self::LabelResolve
+            | Self::LabelRelease | Self::LabelAutolabel | Self::LabelImportGold
+            | Self::LabelCalibrate | Self::LabelCalibrationGet | Self::LabelDelete
+            | Self::RubricGet | Self::RubricList | Self::RubricSetFault
+            | Self::ExerciseList | Self::ExerciseGet | Self::ExerciseSave => "Step 6 · Labels",
+            Self::MethodsList | Self::MethodsSave | Self::TrainStart | Self::RunGet
+            | Self::RunEvaluate | Self::RunPromote | Self::RunDelete | Self::BenchmarkGet => {
+                "Step 7 · Train"
+            }
+            Self::BundleVerify | Self::BundleLoad | Self::BundleBench => "Step 8 · Bundle",
+            Self::TestingImport | Self::TestingExtract | Self::TestingEval | Self::TestingDelete => {
+                "Testing"
+            }
+            Self::JobCancel | Self::JobGet | Self::AgentLog => "Activity",
+            _ => "Settings",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -150,622 +531,532 @@ pub struct ActionSpec {
     pub confirm_summary: Option<&'static str>,
 }
 
-fn txt(key: &'static str, label: &'static str, placeholder: &'static str, default_value: &'static str, required: bool) -> FieldSpec {
-    FieldSpec { key, label, placeholder, default_value, required, kind: FieldKind::Text }
-}
-
-fn flag(key: &'static str, label: &'static str, default_true: bool) -> FieldSpec {
-    FieldSpec {
-        key,
-        label,
-        placeholder: "",
-        default_value: if default_true { "true" } else { "false" },
-        required: false,
-        kind: FieldKind::Bool,
+fn spec(
+    id: ActionId,
+    title: &'static str,
+    description: &'static str,
+    fields: Vec<FieldSpec>,
+    destructive: bool,
+    confirm_summary: Option<&'static str>,
+) -> ActionSpec {
+    ActionSpec {
+        id,
+        title,
+        description,
+        tab: match id.group_label() {
+            "Overview" => TuiTab::Training,
+            "Testing" => TuiTab::Testing,
+            "Activity" => TuiTab::Activity,
+            "Settings" => TuiTab::Settings,
+            _ => TuiTab::Training,
+        },
+        fields,
+        destructive,
+        confirm_summary,
     }
 }
 
-fn choice(key: &'static str, label: &'static str, options: &'static [&'static str], default_value: &'static str, required: bool) -> FieldSpec {
-    FieldSpec {
-        key,
-        label,
-        placeholder: "",
-        default_value,
-        required,
-        kind: FieldKind::Enum(options),
-    }
+/// Builds a plain `ActionSpec` for `LabelSubmit` (used both by the palette and dynamic fault forms).
+pub fn label_submit_base_spec(fields: Vec<FieldSpec>) -> ActionSpec {
+    spec(
+        ActionId::LabelSubmit,
+        "Submit rep label verdicts",
+        "Submit your review of a rep card to the consensus label queue (POST /api/label-tasks/{rep_id}/submit).",
+        fields,
+        false,
+        None,
+    )
 }
 
-/// Returns every action exposed in the TUI and `/` Command Palette.
+/// Every action exposed in the TUI and `/` Command Palette.
 pub fn all_actions() -> Vec<ActionSpec> {
     vec![
-        ActionSpec {
-            id: ActionId::RefreshStatus,
-            title: "Refresh workspace status",
-            description: "Fetch fresh pipeline, dataset, job, and system state from the server.",
-            tab: TuiTab::Overview,
-            fields: vec![],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ShowHealth,
-            title: "Inspect server health",
-            description: "Open full /api/health JSON including environment readiness and counts.",
-            tab: TuiTab::Overview,
-            fields: vec![],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::OpenGui,
-            title: "Open motions-lab GUI",
-            description: "Launch the desktop app if installed, otherwise open the browser UI.",
-            tab: TuiTab::Overview,
-            fields: vec![],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::OpenBrowser,
-            title: "Open browser UI",
-            description: "Open the local web UI in your default browser.",
-            tab: TuiTab::Overview,
-            fields: vec![choice("view", "View", &["testing", "training", "settings"], "training", false)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ModelDownload,
-            title: "Download seeing model",
-            description: "Download and SHA-verify an Apache-2.0 MoveNet pose model from the catalog.",
-            tab: TuiTab::Models,
-            fields: vec![choice("catalog_id", "Catalog Model", &["movenet_lightning", "movenet_thunder"], "movenet_lightning", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ModelRegister,
-            title: "Register local ONNX model",
-            description: "Register a local pose model .onnx file with SHA-256 verification.",
-            tab: TuiTab::Models,
-            fields: vec![
+        spec(ActionId::RefreshStatus, "Refresh workspace status",
+            "Fetch fresh pipeline, dataset, job, and system state from the server.", vec![], false, None),
+        spec(ActionId::ShowHealth, "Inspect server health",
+            "Open full /api/health JSON including environment readiness and counts.", vec![], false, None),
+        spec(ActionId::ProjectIndex, "Inspect full project index",
+            "Open raw project_index.json from the server (motions index).", vec![], false, None),
+        spec(ActionId::OpenGui, "Open motions-lab GUI",
+            "Launch the desktop app if installed, otherwise open the browser UI (for video scrubbing & skeleton overlay).", vec![], false, None),
+        spec(ActionId::OpenBrowser, "Open screen in web browser",
+            "Open the local browser UI at Testing, Training, or Settings.",
+            vec![choice("view", "View", &["training", "testing", "settings"], "training", true)], false, None),
+        spec(ActionId::AskAgent, "Ask AI agent (copy step handoff prompt)",
+            "Show a ready-to-paste prompt for your AI agent with verified MCP tool names, arguments, and CLI command for the current screen.",
+            vec![], false, None),
+        spec(ActionId::AgentLog, "View agent audit log",
+            "Read recent agent/human API audit log entries (motions log).",
+            vec![txt("limit", "Max Entries", "50", "50", true)], false, None),
+
+        // Step 1 · Seeing Models
+        spec(ActionId::ModelDownload, "Download seeing model",
+            "Download and SHA-verify an Apache-2.0 MoveNet pose model from the catalog (sets active when missing).",
+            vec![
+                choice("catalog_id", "Catalog Model", &["movenet_lightning", "movenet_thunder"], "movenet_lightning", true),
+                flag("wait", "Wait for download to finish", false),
+            ], false, None),
+        spec(ActionId::ModelRegister, "Register custom ONNX model (sets active)",
+            "Register a local pose model .onnx file with SHA-256 verification and set it active.",
+            vec![
                 txt("model_id", "Model ID", "my_pose_model", "", true),
                 txt("local_path", "ONNX File Path", "/path/to/model.onnx", "", true),
-                txt("name", "Display Name", "Optional display name", "", false),
+                txt("name", "Display Name", "Defaults to model_id", "", false),
                 choice("skeleton_id", "Skeleton", &["coco17", "halpe26"], "coco17", true),
                 txt("licence", "Licence", "Apache-2.0", "Apache-2.0", true),
                 flag("commercial_ok", "Commercial OK", false),
-                choice("output_format", "Output Format", &["simple_keypoints", "movenet17", "rtmo_coco17"], "movenet17", false),
+                txt("expected_sha256", "Expected SHA-256 (optional)", "", "", false),
+                choice("output_format", "Output Format (blank=auto/default)", &["", "simple_keypoints", "move_net17", "movenet17", "rtmo_coco17"], "", false),
                 txt("input_size", "Input Shape (optional)", "1,192,192,3", "", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ModelUse,
-            title: "Switch active seeing model",
-            description: "Select which registered pose model is used for body-dot extraction.",
-            tab: TuiTab::Models,
-            fields: vec![txt("model_id", "Model ID", "movenet_lightning", "", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::VideosImport,
-            title: "Import video into dataset",
-            description: "Add one local video file with person ID, exercise, and licence metadata.",
-            tab: TuiTab::Dataset,
-            fields: vec![
+                txt("joint_map", "Joint Map JSON (optional)", "{\"left_shoulder\":5,\"right_shoulder\":6,\"left_hip\":11,\"right_hip\":12}", "", false),
+                txt("source_keypoint_count", "Source Keypoint Count (optional)", "17", "", false),
+            ], false, None),
+        spec(ActionId::Shootout, "Run seeing-model shootout",
+            "Compare 1-stage ONNX pose candidates on local mini-clips (flicker/bone-length checks; local, no server needed).",
+            vec![
+                txt("clips", "Mini-clip Paths (comma-separated)", "/path/c1.mp4,/path/c2.mp4", "", true),
+                txt("pose_models", "Pose ONNX Paths (comma-separated)", "/path/m1.onnx", "", true),
+                txt("max_frames", "Max Frames per Clip (optional)", "150", "", false),
+                txt("out", "Save Report JSON To (optional)", "/path/shootout.json", "", false),
+            ], false, None),
+        spec(ActionId::ModelUse, "Switch active seeing model",
+            "Select which registered pose model is used for body-dot extraction.",
+            vec![txt("model_id", "Model ID", "movenet_lightning", "", true)], false, None),
+
+        // Step 2 · Videos
+        spec(ActionId::VideosImport, "Import video into dataset",
+            "Add one local video file with person ID, exercise, and licence metadata (never enters Testing sandbox).",
+            vec![
                 txt("path", "Video Path", "/path/to/clip.mp4", "", true),
                 txt("person_id", "Person ID", "p01", "", true),
-                choice("exercise_id", "Exercise", &["squat", "glute_bridge", "bird_dog"], "squat", true),
+                txt("exercise_id", "Exercise ID", "squat", "squat", true),
                 choice("camera_view", "Camera View", &["side", "front", "other"], "side", false),
                 txt("dataset", "Dataset Name", "optional", "", false),
                 txt("licence", "Licence", "CC-BY-4.0", "", false),
                 flag("commercial_ok", "Commercial OK", false),
                 flag("is_reference", "Reference Clip", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::DatasetImport,
-            title: "Import dataset manifest JSON",
-            description: "Bulk-import videos from a local dataset manifest JSON file.",
-            tab: TuiTab::Dataset,
-            fields: vec![txt("manifest", "Manifest Path", "/path/to/manifest.json", "", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::VideosUpdate,
-            title: "Update video metadata",
-            description: "Update person ID, exercise, split, camera view, or licence on a clip.",
-            tab: TuiTab::Dataset,
-            fields: vec![
+                flag("skip_existing", "Skip if Path Already Imported", true),
+            ], false, None),
+        spec(ActionId::DatasetImport, "Import dataset manifest JSON",
+            "Bulk-import videos from a local dataset manifest JSON file.",
+            vec![
+                txt("manifest", "Manifest Path", "/path/to/manifest.json", "", true),
+                flag("skip_missing", "Skip Missing Video Files", false),
+            ], false, None),
+        spec(ActionId::VideosUpdate, "Update video metadata",
+            "Update selected fields on a clip; 'keep' or blank leaves that field unchanged. Respects locked test split.",
+            vec![
                 txt("id", "Video ID", "vid_...", "", true),
-                txt("person_id", "Person ID (blank=keep)", "", "", false),
-                txt("exercise_id", "Exercise ID (blank=keep)", "", "", false),
+                txt("person_id", "Person ID", "blank = keep current", "", false),
+                txt("exercise_id", "Exercise ID", "blank = keep current", "", false),
                 choice("split", "Split", &["", "train", "val", "test"], "", false),
+                choice("is_reference", "Reference Clip", &["keep", "true", "false"], "keep", false),
                 choice("camera_view", "Camera View", &["", "side", "front", "other"], "", false),
-                txt("licence", "Licence (blank=keep)", "", "", false),
-                flag("is_reference", "Reference Clip", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::VideosDelete,
-            title: "Delete training video",
-            description: "Remove a training video along with its dot table, labels, and rep cards.",
-            tab: TuiTab::Dataset,
-            fields: vec![txt("id", "Video ID", "vid_...", "", true)],
-            destructive: true,
-            confirm_summary: Some("This permanently deletes the video entry, dot table, labels, and rep cards (refused if locked test split)."),
-        },
-        ActionSpec {
-            id: ActionId::VideosDotsSummary,
-            title: "Inspect video dots summary",
-            description: "Show pose-model provenance, SHA-256, frame count, and confidence stats.",
-            tab: TuiTab::Dataset,
-            fields: vec![txt("id", "Video ID", "vid_...", "", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ExtractDots,
-            title: "Extract body dots",
-            description: "Run the active ONNX seeing model on missing or selected videos.",
-            tab: TuiTab::Dataset,
-            fields: vec![
+                txt("dataset", "Dataset", "blank = keep current", "", false),
+                txt("licence", "Licence", "blank = keep current", "", false),
+                choice("commercial_ok", "Commercial OK", &["keep", "true", "false"], "keep", false),
+                txt("tags", "Tags (comma-separated, full replace)", "", "", false),
+            ], false, None),
+        spec(ActionId::VideosDelete, "Delete training video",
+            "Remove a training video along with its dot table, labels, and rep cards.",
+            vec![txt("id", "Video ID", "vid_...", "", true)],
+            true,
+            Some("This permanently deletes the video entry, dot table, labels, and rep cards (refused if locked test split).")),
+
+        // Step 3 · Body Dots
+        spec(ActionId::VideosDotsSummary, "Inspect video dots summary",
+            "Show pose-model provenance, SHA-256, frame count, and confidence stats.",
+            vec![txt("id", "Video ID", "vid_...", "", true)], false, None),
+        spec(ActionId::ExtractDots, "Extract body dots",
+            "Run the active ONNX seeing model on missing or selected videos.",
+            vec![
                 txt("video_ids", "Video IDs (blank=all)", "vid_1,vid_2", "", false),
+                txt("pose_model_path", "Pose Model ONNX Override", "blank = active seeing model", "", false),
+                txt("pose_model_id", "Pose Model ID (registered, optional)", "blank = active seeing model", "", false),
+                flag("reextract_mismatched", "Re-extract Mismatched Dot Tables", false),
                 flag("skip_existing", "Skip Existing Dot Tables", true),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::SplitsAuto,
-            title: "Auto-assign person-level splits",
-            description: "Partition unique people across train, val, and test with zero leakage.",
-            tab: TuiTab::Dataset,
-            fields: vec![
+                flag("wait", "Wait for extraction to finish", false),
+            ], false, None),
+        spec(ActionId::DotsImport, "Import external landmarks JSON",
+            "Import external landmark frames for one video from a local JSON file (POST /api/jobs/import-dots).",
+            vec![
+                txt("video_id", "Video ID", "vid_...", "", true),
+                txt("file", "Landmarks JSON File", "/path/to/landmarks.json", "", true),
+                flag("wait", "Wait for import job to finish", false),
+            ], false, None),
+
+        // Step 4 · Person Splits
+        spec(ActionId::SplitsAuto, "Auto-assign person-level splits",
+            "Partition unique people across train, val, and test with zero person leakage.",
+            vec![
                 txt("train_ratio", "Train Ratio (blank=default)", "0.7", "", false),
                 txt("val_ratio", "Val Ratio (blank=default)", "0.15", "", false),
                 txt("seed", "Seed (blank=default)", "42", "", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::SplitsLock,
-            title: "Lock test split",
-            description: "Permanently freeze the test split so people/clips cannot move across it.",
-            tab: TuiTab::Dataset,
-            fields: vec![],
-            destructive: true,
-            confirm_summary: Some("Locking the test split is permanent and prevents moving or deleting test clips."),
-        },
-        ActionSpec {
-            id: ActionId::RepsPropose,
-            title: "Propose rep task cards",
-            description: "Find repetitions and build evidence task cards for labeling.",
-            tab: TuiTab::Dataset,
-            fields: vec![
+            ], false, None),
+        spec(ActionId::SplitsLock, "Lock test split",
+            "Permanently freeze the test split so people/clips cannot move across it.",
+            vec![], true,
+            Some("Locking the test split is permanent and prevents moving or deleting test clips. (train_start also locks it automatically.)")),
+
+        // Step 5 · Rep Cards
+        spec(ActionId::RepsPropose, "Propose rep task cards",
+            "Find repetitions (cycle/hold/interval segments) and build evidence task cards (grid.png, chart.png, metrics.json, task.json).",
+            vec![
                 txt("video_id", "Video ID (blank=all)", "", "", false),
-                txt("keyframes", "Keyframes (5..=12)", "9", "", false),
+                txt("video_ids", "More Video IDs (comma-separated)", "vid_1,vid_2", "", false),
+                txt("keyframes", "Keyframes (5..=12)", "9", "9", false),
+                txt("segmentation", "SegmentationSpec JSON / @file (optional)", "{\"mode\":\"cycle\",...}", "", false),
+                txt("intervals", "Explicit Intervals JSON / @file (optional)", "{\"vid_1\":[{\"start_ms\":0,\"end_ms\":2000}]}", "", false),
                 flag("overwrite", "Overwrite Existing Cards", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::RepsInspect,
-            title: "Inspect rep task card",
-            description: "View task.json and metrics.json for one rep card without taking a lease.",
-            tab: TuiTab::Review,
-            fields: vec![
+                flag("wait", "Wait for job to finish", false),
+            ], false, None),
+        spec(ActionId::RepsList, "List rep task cards (filtered)",
+            "Query /api/reps with optional video, exercise, or split filter.",
+            vec![
+                txt("video_id", "Video ID Filter", "blank = all", "", false),
+                txt("exercise_id", "Exercise Filter", "blank = all", "", false),
+                choice("split", "Split Filter", &["", "train", "val", "test"], "", false),
+                txt("limit", "Max Cards", "50", "50", false),
+            ], false, None),
+        spec(ActionId::RepsInspect, "Inspect rep card or custom time range (no lease)",
+            "Inspect one rep card by rep_id OR any stateless interval (video_id + start_ms + end_ms) without taking a lease.",
+            vec![
+                txt("rep_id", "Rep ID (blank = interval mode)", "vid_..._r0", "", false),
+                txt("video_id", "Video ID (interval mode)", "vid_...", "", false),
+                txt("start_ms", "Start ms (interval mode)", "1000", "", false),
+                txt("end_ms", "End ms (interval mode, > start)", "3000", "", false),
+                txt("keyframes", "Keyframes (interval mode, blank=6)", "6", "", false),
+                flag("include_metrics", "Include metrics.json details (rep mode)", true),
+                flag("include_signals", "Include evaluated signal stats", false),
+                flag("include_labels", "Include overlapping saved labels", false),
+            ], false, None),
+        spec(ActionId::RepsFile, "Download rep card file",
+            "Save one card file (grid.png, chart.png, reference.png, clip.mp4, metrics.json, task.json) to disk.",
+            vec![
                 txt("rep_id", "Rep ID", "vid_..._r0", "", true),
-                flag("include_metrics", "Include metrics.json", true),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::LabelAutolabel,
-            title: "Run batch auto-labeler",
-            description: "Score pending rep task cards using a configured vision LLM API key env var.",
-            tab: TuiTab::Review,
-            fields: vec![
-                choice("provider", "Provider", &["openai_compat", "gemini"], "gemini", true),
-                txt("model", "Model Name", "gemini-2.5-flash", "gemini-2.5-flash", true),
-                txt("api_key_env", "API Key Env Var", "GEMINI_API_KEY", "GEMINI_API_KEY", true),
-                txt("base_url", "Base URL (optional)", "", "", false),
-                txt("exercise_id", "Exercise Filter (optional)", "", "", false),
-                txt("max_tasks", "Max Tasks", "25", "25", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::LabelResolve,
-            title: "Resolve disputed label",
-            description: "Record an authoritative verdict on a disputed or saved label.",
-            tab: TuiTab::Review,
-            fields: vec![
+                choice("name", "Card File", &["grid.png", "chart.png", "reference.png", "metrics.json", "task.json", "clip.mp4"], "grid.png", true),
+                txt("out", "Save To (blank = ./<rep_id>/<file>)", "./vid_1_r0/grid.png", "", false),
+            ], false, None),
+        spec(ActionId::SignalsCompute, "Compute signal curves",
+            "Compute 1..=8 named joint-angle/distance/tilt curves on an extracted dot table (POST /api/signals/compute).",
+            vec![
+                txt("video_id", "Video ID", "vid_...", "", true),
+                txt("signals", "Signals JSON Array", "[{\"kind\":\"builtin\",\"name\":\"mean_knee\"}]", "", true),
+                txt("max_points", "Max Points (1..=1000, blank=200)", "200", "", false),
+                flag("compare_reference", "Compare Against Reference Segments", false),
+                txt("reference_segment_id", "Reference Segment/Card ID (optional)", "blank = all reference segments", "", false),
+            ], false, None),
+
+        // Step 6 · Rep Labels & Rubrics
+        spec(ActionId::LabelNext, "Lease next task & label it",
+            "Lease the next available rep from the label queue and open a keyboard verdict form for every active LLM fault.",
+            vec![
+                txt("model", "Reviewer Name / Model", "human:tui", "human:tui", true),
+                choice("exercise_id", "Exercise Filter", &["", "squat", "glute_bridge", "bird_dog"], "", false),
+                choice("split", "Split Filter", &["", "train", "val", "test"], "", false),
+                txt("tags", "Tags Filter (comma-separated, AND)", "", "", false),
+            ], false, None),
+        label_submit_base_spec(vec![
+            txt("rep_id", "Rep ID", "vid_..._r0", "", true),
+            txt("model", "Reviewer Name / Model", "human:tui", "human:tui", true),
+            choice("overall", "Overall Quality", &["good", "needs_work"], "good", true),
+            txt("faults_json", "Fault Answers JSON (blank = per-fault form)", "[{\"fault_id\":\"...\",\"verdict\":\"no\",\"confidence\":0.9,\"reason\":\"...\"}]", "", false),
+        ]),
+        spec(ActionId::LabelCreate, "Score manual clip range (Mark Clip)",
+            "Create a manual range label (motions labels create). Omit fault_verdicts for quality-only on any exercise; non-empty fault_verdicts require a rubric.",
+            vec![
+                txt("video_id", "Video ID", "vid_...", "", true),
+                txt("start_ms", "Start ms", "1000", "", true),
+                txt("end_ms", "End ms (> start)", "3500", "", true),
+                choice("quality", "Quality", &["good", "needs_work"], "good", true),
+                txt("fault_joints", "Legacy Fault Joints (used only if no verdicts)", "left_knee,left_hip", "", false),
+                txt("fault_verdicts", "Fault Verdicts JSON / @file (optional)", "omit for quality-only; or [{\"fault_id\":\"knee_valgus\",\"verdict\":\"yes\"}]", "", false),
+                txt("notes", "Notes", "", "", false),
+                txt("person_id", "Person ID (blank=auto)", "auto from video", "", false),
+                txt("exercise_id", "Exercise ID (blank=auto)", "auto from video", "", false),
+                choice("status", "Status (blank = default by actor)", &["", "proposed", "accepted"], "", false),
+            ], false, None),
+        spec(ActionId::LabelsTag, "Tag labels (add / remove / set)",
+            "Add, remove, or replace tags on one or more saved labels (PATCH /api/labels/{id}/tags).",
+            vec![
+                txt("label_ids", "Label IDs (comma-separated)", "lbl_1,lbl_2", "", true),
+                txt("add", "Add Tags (comma-separated)", "", "", false),
+                txt("remove", "Remove Tags (comma-separated)", "", "", false),
+                txt("set", "Replace All Tags (comma-separated)", "", "", false),
+            ], false, None),
+        spec(ActionId::LabelResolve, "Resolve / set label verdict",
+            "Record an authoritative verdict on a disputed or saved label (always allowed without lock).",
+            vec![
                 txt("label_id", "Label ID", "lbl_...", "", true),
                 choice("overall", "Overall Verdict", &["good", "needs_work"], "good", true),
                 choice("status", "Target Status", &["accepted", "gold"], "accepted", true),
                 txt("notes", "Notes", "Reviewed in TUI", "", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::LabelRelease,
-            title: "Release active label lease",
-            description: "Return a leased rep card back to the labeling queue immediately.",
-            tab: TuiTab::Review,
-            fields: vec![
+                txt("fault_verdicts", "Fault Verdicts JSON / @file", "optional JSON array or @path.json", "", false),
+            ], false, None),
+        spec(ActionId::LabelRelease, "Release active label lease",
+            "Return a leased rep card back to the labeling queue immediately.",
+            vec![
                 txt("rep_id", "Rep ID", "vid_..._r0", "", true),
                 txt("model", "Model (optional)", "", "", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::LabelImportGold,
-            title: "Import expert gold labels",
-            description: "Import clinician gold labels from a JSON file for calibration & test gating.",
-            tab: TuiTab::Review,
-            fields: vec![txt("file", "Gold JSON Path", "/path/to/gold.json", "", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::LabelCalibrate,
-            title: "Calibrate agent labels vs gold",
-            description: "Compute per-fault Cohen's kappa and optionally disable unreliable LLM faults.",
-            tab: TuiTab::Review,
-            fields: vec![
+            ], false, None),
+        spec(ActionId::LabelAutolabel, "Run batch auto-labeler",
+            "Score pending rep task cards using a configured vision LLM API key env var.",
+            vec![
+                choice("provider", "Provider", &["gemini", "openai_compat"], "gemini", true),
+                txt("model", "Model Name", "gemini-2.5-flash", "gemini-2.5-flash", true),
+                txt("api_key_env", "API Key Env Var", "GEMINI_API_KEY", "GEMINI_API_KEY", true),
+                txt("base_url", "Base URL (optional)", "", "", false),
+                txt("exercise_id", "Exercise Filter (optional)", "", "", false),
+                txt("tags", "Tags Filter (comma-separated, AND)", "", "", false),
+                txt("max_tasks", "Max Tasks", "25", "25", false),
+                txt("max_retries", "Max Retries (blank=default 2)", "2", "", false),
+                txt("delay_ms", "Delay ms (blank=default 200)", "200", "", false),
+                flag("wait", "Wait for job to finish", false),
+            ], false, None),
+        spec(ActionId::LabelImportGold, "Import expert gold labels",
+            "Import clinician gold labels from a JSON file for calibration & test gating.",
+            vec![txt("file", "Gold JSON Path", "/path/to/gold.json", "", true)], false, None),
+        spec(ActionId::LabelCalibrate, "Calibrate agent labels vs gold",
+            "Compute per-fault Cohen's kappa; confirmation is only asked when 'apply' is true.",
+            vec![
                 txt("exercise_id", "Exercise Filter (blank=all)", "", "", false),
                 txt("kappa_threshold", "Kappa Threshold", "0.6", "0.6", false),
                 txt("min_samples", "Min Samples", "5", "5", false),
+                txt("seed", "Person Split Seed", "42", "42", false),
                 flag("apply", "Apply (disable failing faults)", false),
-            ],
-            destructive: true,
-            confirm_summary: Some("If 'apply' is true, unreliable LLM faults will be disabled in rubrics/*.json (reversible via rubric set-fault)."),
-        },
-        ActionSpec {
-            id: ActionId::LabelCalibrationGet,
-            title: "View latest calibration report",
-            description: "Inspect the most recent saved Cohen's kappa calibration report.",
-            tab: TuiTab::Review,
-            fields: vec![],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::LabelDelete,
-            title: "Delete saved label",
-            description: "Permanently remove one saved label record by ID.",
-            tab: TuiTab::Review,
-            fields: vec![txt("id", "Label ID", "lbl_...", "", true)],
-            destructive: true,
-            confirm_summary: Some("This permanently deletes the selected label from project_index.json."),
-        },
-        ActionSpec {
-            id: ActionId::RubricSetFault,
-            title: "Toggle rubric fault auto-label",
-            description: "Enable or disable auto_label_enabled for one LLM-judged fault in a rubric.",
-            tab: TuiTab::Review,
-            fields: vec![
+            ], false, None),
+        spec(ActionId::LabelCalibrationGet, "View latest calibration report",
+            "Inspect the most recent saved Cohen's kappa calibration report without recomputing.",
+            vec![], false, None),
+        spec(ActionId::LabelDelete, "Delete saved label",
+            "Permanently remove one saved label record by ID.",
+            vec![txt("id", "Label ID", "lbl_...", "", true)],
+            true, Some("This permanently deletes the selected label from project_index.json.")),
+        spec(ActionId::RubricGet, "View exercise rubric checklist",
+            "List code-checked and LLM-judged faults, auto_label_enabled flags, and fault IDs for one exercise.",
+            vec![choice("exercise_id", "Exercise", &["squat", "glute_bridge", "bird_dog"], "squat", true)], false, None),
+        spec(ActionId::RubricList, "List all rubrics summary",
+            "List loaded versioned exercise rubrics (motions rubrics list).", vec![], false, None),
+        spec(ActionId::RubricSetFault, "Toggle rubric fault auto-label",
+            "Enable or disable auto_label_enabled for one LLM-judged fault in a rubric.",
+            vec![
                 choice("exercise_id", "Exercise", &["squat", "glute_bridge", "bird_dog"], "squat", true),
                 txt("fault_id", "Fault ID", "knee_valgus", "", true),
                 flag("enabled", "Auto-Label Enabled", true),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::TrainStart,
-            title: "Start training & benchmark",
-            description: "Train angle rules, supervised TCN, JEPA/MAE, and snapshot an ONNX bundle.",
-            tab: TuiTab::Models,
-            fields: vec![
+            ], false, None),
+        spec(ActionId::ExerciseList, "List exercise profiles",
+            "List loaded exercise profiles with segmentation mode, profile source, and clip counts (GET /api/exercises).",
+            vec![], false, None),
+        spec(ActionId::ExerciseGet, "View exercise profile",
+            "View one full ExerciseProfile including segmentation, signals, faults, and profile_contract (GET /api/exercises/{id}).",
+            vec![txt("exercise_id", "Exercise ID", "squat", "squat", true)], false, None),
+        spec(ActionId::ExerciseSave, "Save exercise profile (JSON)",
+            "Create or update an ExerciseProfile via PUT /api/exercises/{exercise_id} from a JSON file or inline JSON.",
+            vec![
+                txt("file", "Profile JSON File Path", "/path/to/profile.json", "", false),
+                txt("json", "Profile JSON Inline", "{\"exercise_id\":\"front_lunge\",\"faults\":[...]}", "", false),
+            ], false, None),
+
+        // Step 7 · Train & Compare
+        spec(ActionId::MethodsList, "List custom training methods",
+            "List saved custom training methods with contract version and method SHA-256 (GET /api/methods).",
+            vec![], false, None),
+        spec(ActionId::MethodsSave, "Save custom training method",
+            "Save a custom train.py + export.py method from local files (PUT /api/methods/{name}).",
+            vec![
+                txt("name", "Method Name", "my_method", "", true),
+                txt("train_file", "train.py File Path", "/path/to/train.py", "", true),
+                txt("export_file", "export.py File Path", "/path/to/export.py", "", true),
+                txt("description", "Description (optional)", "", "", false),
+                txt("packages", "Required Python Packages (comma-separated)", "torch,numpy", "", false),
+            ], false, None),
+        spec(ActionId::TrainStart, "Start training & benchmark",
+            "Train Angle Rules, Supervised TCN, JEPA/MAE and snapshot an ONNX bundle (stays on Step 7 with live progress).",
+            vec![
                 txt("epochs", "Epochs (blank=default)", "12", "", false),
+                choice("device", "Training device", &["auto", "cpu", "cuda", "mps"], "auto", true),
                 flag("force_promote", "Force Promote Over Champion", false),
-            ],
-            destructive: true,
-            confirm_summary: Some("Starting training permanently locks the test split once pre-flight checks pass."),
-        },
-        ActionSpec {
-            id: ActionId::RunPromote,
-            title: "Promote / roll back run",
-            description: "Verify and promote a saved training run snapshot to the live bundle.",
-            tab: TuiTab::Models,
-            fields: vec![txt("id", "Run ID", "run_0001", "", true)],
-            destructive: true,
-            confirm_summary: Some("This replaces the active live bundle/ used by Testing with the selected run snapshot."),
-        },
-        ActionSpec {
-            id: ActionId::RunDelete,
-            title: "Delete archived training run",
-            description: "Delete a non-active archived or superseded training run snapshot.",
-            tab: TuiTab::Models,
-            fields: vec![txt("id", "Run ID", "run_0001", "", true)],
-            destructive: true,
-            confirm_summary: Some("This permanently deletes the saved run folder and ONNX snapshot (blocked for active champion)."),
-        },
-        ActionSpec {
-            id: ActionId::BundleVerify,
-            title: "Verify ONNX bundle",
-            description: "Check manifest, SHA-256 checksums, and ONNX smoke inference.",
-            tab: TuiTab::Models,
-            fields: vec![txt("dir", "Bundle Dir (blank=default)", "", "", false)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::BundleLoad,
-            title: "Load ONNX bundle into server",
-            description: "Load a verified judging bundle into server memory for Testing.",
-            tab: TuiTab::Models,
-            fields: vec![txt("dir", "Bundle Dir (blank=default)", "", "", false)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::BundleBench,
-            title: "Benchmark bundle latency",
-            description: "Run local host CPU latency benchmark on an exported bundle.",
-            tab: TuiTab::Models,
-            fields: vec![
+                flag("allow_mixed_pose_models", "Allow Mixed Seeing-Model Dot Tables", false),
+                txt("method", "Training Method", "builtin", "builtin", false),
+                txt("config", "Method Config JSON / @file (optional)", "{\"epochs\":12}", "", false),
+                flag("acknowledge_test_reuse", "Acknowledge Locked-Test Reuse", false),
+                flag("wait", "Wait in background until done", false),
+            ], true,
+            Some("Starting training permanently locks the test split once pre-flight checks pass.")),
+        spec(ActionId::RunGet, "View saved run & benchmark",
+            "Show details and benchmark report metadata for one saved training run (motions runs get).",
+            vec![txt("id", "Run ID", "run_0001", "", true)], false, None),
+        spec(ActionId::RunEvaluate, "Evaluate saved run (val/test)",
+            "Evaluate a saved run's exported bundle on the val or locked-test split (POST /api/jobs/evaluate-run).",
+            vec![
+                txt("run_id", "Run ID", "run_0001", "", true),
+                choice("split", "Split", &["val", "test"], "val", true),
+                flag("acknowledge_test_reuse", "Acknowledge Locked-Test Reuse", false),
+                flag("wait", "Wait for evaluation job", false),
+            ], false, None),
+        spec(ActionId::RunPromote, "Promote / roll back run",
+            "Verify and promote a saved training run snapshot to the live bundle.",
+            vec![txt("id", "Run ID", "run_0001", "", true)], true,
+            Some("This replaces the active live bundle/ used by Testing with the selected run snapshot.")),
+        spec(ActionId::RunDelete, "Delete archived training run",
+            "Delete a non-active archived or superseded training run snapshot.",
+            vec![txt("id", "Run ID", "run_0001", "", true)], true,
+            Some("This permanently deletes the saved run folder and ONNX snapshot (blocked for active champion).")),
+        spec(ActionId::BenchmarkGet, "View latest benchmark report JSON",
+            "Open the raw latest benchmark report JSON (/api/benchmark).", vec![], false, None),
+
+        // Step 8 · Bundle
+        spec(ActionId::BundleVerify, "Verify ONNX bundle",
+            "Check manifest, SHA-256 checksums, and ONNX smoke inference (also caches summary inline on Step 8).",
+            vec![txt("dir", "Bundle Dir (blank=default)", "", "", false)], false, None),
+        spec(ActionId::BundleLoad, "Load ONNX bundle into server",
+            "Load a verified judging bundle into server memory for Testing.",
+            vec![txt("dir", "Bundle Dir (blank=default)", "", "", false)], false, None),
+        spec(ActionId::BundleBench, "Benchmark bundle CPU latency",
+            "Run local host CPU latency benchmark on an exported bundle (motions bundle bench).",
+            vec![
                 txt("dir", "Bundle Dir", "bundle", "bundle", true),
                 txt("iters", "Iterations", "50", "50", true),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::BenchmarkGet,
-            title: "View latest benchmark report",
-            description: "Open the latest 3-way/MAE benchmark report JSON.",
-            tab: TuiTab::Models,
-            fields: vec![],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::TestingImport,
-            title: "Import clip into Testing sandbox",
-            description: "Copy a local video into isolated Testing storage (never touches Training).",
-            tab: TuiTab::Testing,
-            fields: vec![
+            ], false, None),
+
+        // Testing sandbox
+        spec(ActionId::TestingImport, "Add clip to Testing sandbox",
+            "Copy a local video into isolated Testing storage (never touches Training) and optionally extract dots right away.",
+            vec![
                 txt("path", "Video Path", "/path/to/test.mp4", "", true),
-                choice("exercise_id", "Exercise", &["squat", "glute_bridge", "bird_dog"], "squat", true),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::TestingExtract,
-            title: "Extract dots for Testing clip",
-            description: "Run the active seeing model on one isolated Testing clip.",
-            tab: TuiTab::Testing,
-            fields: vec![txt("id", "Testing Clip ID", "testvid_...", "", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::TestingEval,
-            title: "Evaluate Testing clip",
-            description: "Run ONNX or Angle Rules judging over an extracted Testing clip.",
-            tab: TuiTab::Testing,
-            fields: vec![
+                txt("exercise_id", "Exercise ID", "squat", "squat", true),
+                flag("auto_extract", "Extract Dots After Import", true),
+            ], false, None),
+        spec(ActionId::TestingExtract, "Extract dots for Testing clip",
+            "Run the active seeing model on one isolated Testing clip.",
+            vec![
                 txt("id", "Testing Clip ID", "testvid_...", "", true),
-                choice("engine", "Engine", &["onnx", "baseline"], "baseline", false),
+                flag("wait", "Wait for extraction to finish", false),
+            ], false, None),
+        spec(ActionId::TestingEval, "Evaluate Testing clip",
+            "Run full-clip judging over an extracted Testing clip (blank engine = default from settings; never silently falls back).",
+            vec![
+                txt("id", "Testing Clip ID", "testvid_...", "", true),
+                choice("engine", "Engine (blank = settings default)", &["", "onnx", "baseline"], "", false),
                 txt("exercise_id", "Exercise Override (optional)", "", "", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::TestingDelete,
-            title: "Delete Testing clip",
-            description: "Delete an isolated Testing clip and its dot table from disk.",
-            tab: TuiTab::Testing,
-            fields: vec![txt("id", "Testing Clip ID", "testvid_...", "", true)],
-            destructive: true,
-            confirm_summary: Some("This removes the copied Testing clip and its dot table from the sandbox."),
-        },
-        ActionSpec {
-            id: ActionId::JobCancel,
-            title: "Cancel running job",
-            description: "Politely cancel a queued or running background job.",
-            tab: TuiTab::Jobs,
-            fields: vec![txt("id", "Job ID", "job_...", "", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ServerStart,
-            title: "Start local server",
-            description: "Start (or reuse) the shared local motions-lab engine in the background.",
-            tab: TuiTab::System,
-            fields: vec![],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ServerRestart,
-            title: "Restart local server",
-            description: "Gracefully stop and restart the shared local motions-lab engine.",
-            tab: TuiTab::System,
-            fields: vec![flag("force", "Force stop active jobs", false)],
-            destructive: true,
-            confirm_summary: Some("Restarting briefly disconnects active HTTP MCP clients and UI tabs."),
-        },
-        ActionSpec {
-            id: ActionId::ServerStop,
-            title: "Stop local server",
-            description: "Gracefully stop the running local motions-lab engine.",
-            tab: TuiTab::System,
-            fields: vec![flag("force", "Force stop active jobs", false)],
-            destructive: true,
-            confirm_summary: Some("Stopping the server ends live Evaluation and HTTP MCP connections."),
-        },
-        ActionSpec {
-            id: ActionId::McpInstall,
-            title: "Connect AI agents (MCP install)",
-            description: "Safely register motions MCP into detected AI agent configs (.motions.bak backup).",
-            tab: TuiTab::System,
-            fields: vec![
-                choice("transport", "Transport", &["stdio", "http"], "stdio", true),
-                txt("clients", "Client IDs (blank=detected)", "antigravity,opencode", "", false),
+            ], false, None),
+        spec(ActionId::TestingDelete, "Delete Testing clip",
+            "Delete an isolated Testing clip and its dot table from disk.",
+            vec![txt("id", "Testing Clip ID", "testvid_...", "", true)], true,
+            Some("This removes the copied Testing clip and its dot table from the sandbox.")),
+
+        // Jobs & Activity
+        spec(ActionId::JobCancel, "Cancel running job",
+            "Politely cancel a queued or running background job.",
+            vec![txt("id", "Job ID", "job_...", "", true)], false, None),
+        spec(ActionId::JobGet, "Inspect background job JSON",
+            "Fetch full status, stats, and logs for one background job (motions jobs get).",
+            vec![txt("id", "Job ID", "job_...", "", true)], false, None),
+
+        // Settings / System
+        spec(ActionId::ServerStart, "Start local server",
+            "Start (or reuse) the shared local motions-lab engine in the background.", vec![], false, None),
+        spec(ActionId::ServerRestart, "Restart local server",
+            "Gracefully stop and restart the shared local motions-lab engine.",
+            vec![flag("force", "Force stop active jobs", false)], true,
+            Some("Restarting briefly disconnects active HTTP MCP clients and UI tabs.")),
+        spec(ActionId::ServerStop, "Stop local server",
+            "Gracefully stop the running local motions-lab engine.",
+            vec![flag("force", "Force stop active jobs", false)], true,
+            Some("Stopping the server ends Testing and HTTP MCP connections (you can still start it again from Settings › AI & System).")),
+        spec(ActionId::McpStatus, "Check MCP client registrations",
+            "Inspect which AI agents have motions MCP configured and whether each entry is healthy (motions mcp status).",
+            vec![], false, None),
+        spec(ActionId::McpInstall, "Connect / repair AI agents (MCP)",
+            "Register or repair motions MCP in AI agent configs via the server's exact policy (.motions.bak backups).",
+            vec![
+                choice("transport", "Transport (blank = server default)", &["", "stdio", "http"], "", false),
+                txt("clients", "Client IDs (blank=detected)", "antigravity,opencode or type all", "", false),
+                flag("all", "All 8 Supported Agents", false),
                 flag("dry_run", "Dry Run (preview only)", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::McpUninstall,
-            title: "Disconnect AI agents (MCP uninstall)",
-            description: "Remove motions MCP entries without touching other configured servers.",
-            tab: TuiTab::System,
-            fields: vec![
+            ], false, None),
+        spec(ActionId::McpUninstall, "Disconnect AI agents (MCP uninstall)",
+            "Remove motions MCP entries without touching other configured servers.",
+            vec![
                 txt("clients", "Client IDs (blank=installed)", "", "", false),
+                flag("all", "All 8 Supported Agents", false),
                 flag("dry_run", "Dry Run (preview only)", false),
-            ],
-            destructive: true,
-            confirm_summary: Some("Removes `motions` entries from selected AI agent MCP configs."),
-        },
-        ActionSpec {
-            id: ActionId::McpConfig,
-            title: "View MCP JSON config snippets",
-            description: "Show ready-to-paste stdio and Streamable HTTP mcpServers JSON configs.",
-            tab: TuiTab::System,
-            fields: vec![],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ServiceInstall,
-            title: "Enable login auto-start service",
-            description: "Install per-user login auto-start (systemd --user / launchd / Startup).",
-            tab: TuiTab::System,
-            fields: vec![flag("dry_run", "Dry Run (preview only)", false)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::ServiceUninstall,
-            title: "Disable login auto-start service",
-            description: "Remove per-user login auto-start service definition.",
-            tab: TuiTab::System,
-            fields: vec![flag("dry_run", "Dry Run (preview only)", false)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::PathInstall,
-            title: "Register `motions` on PATH",
-            description: "Link/copy `motions` into your per-user bin directory and PATH.",
-            tab: TuiTab::System,
-            fields: vec![flag("dry_run", "Dry Run (preview only)", false)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::PathUninstall,
-            title: "Remove `motions` from PATH",
-            description: "Remove the managed `motions` link/copy and PATH block.",
-            tab: TuiTab::System,
-            fields: vec![flag("dry_run", "Dry Run (preview only)", false)],
-            destructive: true,
-            confirm_summary: Some("Removes the managed `motions` link/copy from your per-user PATH."),
-        },
-        ActionSpec {
-            id: ActionId::SettingSet,
-            title: "Update setting value",
-            description: "Change any dotted workbench setting (for example split_seed=7).",
-            tab: TuiTab::System,
-            fields: vec![
+            ], true, Some("Removes `motions` entries from selected AI agent MCP configs.")),
+        spec(ActionId::McpConfig, "View MCP JSON config snippets",
+            "Show ready-to-paste stdio and Streamable HTTP mcpServers JSON configs.", vec![], false, None),
+        spec(ActionId::ServiceStatus, "Check login auto-start status",
+            "Check whether Background Server Auto-Start is installed and running (motions service status).",
+            vec![], false, None),
+        spec(ActionId::ServiceInstall, "Enable Background Server Auto-Start",
+            "Install per-user login auto-start (systemd --user / launchd / Startup) using server listen port.",
+            vec![flag("dry_run", "Dry Run (preview only)", false)], false, None),
+        spec(ActionId::ServiceUninstall, "Disable Background Server Auto-Start",
+            "Remove per-user login auto-start service definition.",
+            vec![flag("dry_run", "Dry Run (preview only)", false)], false, None),
+        spec(ActionId::PathStatus, "Check CLI PATH status",
+            "Show whether standalone `motions` CLI is on PATH (motions path status).", vec![], false, None),
+        spec(ActionId::PathInstall, "Register `motions` on PATH",
+            "Link/copy `motions` into your per-user bin directory and PATH.",
+            vec![
+                flag("force", "Force re-apply shell profile", false),
+                flag("dry_run", "Dry Run (preview only)", false),
+            ], false, None),
+        spec(ActionId::PathUninstall, "Remove `motions` from PATH",
+            "Remove the managed `motions` link/copy and PATH block.",
+            vec![flag("dry_run", "Dry Run (preview only)", false)], true,
+            Some("Removes the managed `motions` link/copy from your per-user PATH.")),
+        spec(ActionId::SettingSet, "Update setting value",
+            "Change a workbench setting with server-side validation (use Dry Run to preview diff first).",
+            vec![
                 txt("key", "Setting Key", "bridge.window.duration_ms", "", true),
                 txt("value", "Value (JSON or text)", "5000", "", true),
                 flag("dry_run", "Dry Run (preview only)", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::SettingsReset,
-            title: "Reset all settings to defaults",
-            description: "Restore every workbench setting back to factory defaults.",
-            tab: TuiTab::System,
-            fields: vec![],
-            destructive: true,
-            confirm_summary: Some("This resets all bridge, tracker, split, training, and labeling settings."),
-        },
-        ActionSpec {
-            id: ActionId::StressTest,
-            title: "Run Phase 5 stress tests",
-            description: "Run local bridge/tracker/bundle edge-case stress tests.",
-            tab: TuiTab::System,
-            fields: vec![txt("bundle", "Bundle Dir (optional)", "bundle", "", false)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::UpdateCheck,
-            title: "Check for software updates",
-            description: "Check GitHub Releases for newer verified motions-lab and CLI builds.",
-            tab: TuiTab::System,
-            fields: vec![flag("force", "Bypass 6h cache", true)],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::UpdateInstall,
-            title: "Install software update",
-            description: "Download, verify SHA-256 against SHA256SUMS.txt, and install/open update.",
-            tab: TuiTab::System,
-            fields: vec![
-                choice("target", "Target", &["cli", "desktop", "auto"], "cli", true),
+            ], false, None),
+        spec(ActionId::SettingsSchema, "View settings schema & ranges",
+            "List every editable setting with type, allowed range/options, default, and description (motions settings schema).",
+            vec![], false, None),
+        spec(ActionId::SettingsReset, "Reset all settings to defaults",
+            "Restore every workbench setting back to factory defaults.", vec![], true,
+            Some("This resets all bridge, tracker, split, training, and labeling settings.")),
+        spec(ActionId::StressTest, "Run Phase 5 stress tests",
+            "Run local bridge/tracker/bundle edge-case stress tests.",
+            vec![txt("bundle", "Bundle Dir (optional)", "bundle", "", false)], false, None),
+        spec(ActionId::UpdateStatus, "View cached update status",
+            "Read cached update status and preferences without forcing a network check (motions update status).",
+            vec![], false, None),
+        spec(ActionId::UpdateCheck, "Check for software updates",
+            "Check GitHub Releases for newer verified motions-lab and CLI builds.",
+            vec![flag("force", "Bypass 6h cache", true)], false, None),
+        spec(ActionId::UpdatePrefs, "Software update preferences",
+            "Configure automatic update checks or dismiss/show a specific update version.",
+            vec![
+                choice("auto_check", "Auto-Check on Startup", &["keep", "true", "false"], "keep", false),
+                txt("dismiss", "Dismiss Version Tag (optional)", "v0.0.7-prototype", "", false),
+                flag("clear_dismissed", "Clear Dismissed Version", false),
+            ], false, None),
+        spec(ActionId::UpdateInstall, "Install software update",
+            "Download, verify SHA-256 against SHA256SUMS.txt, and install/open update (same engine as CLI).",
+            vec![
+                choice("target", "Target", &["auto", "cli", "desktop"], "auto", true),
+                txt("version", "Version Tag (optional)", "latest release", "", false),
                 flag("dry_run", "Dry Run (preview only)", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::SetupPython,
-            title: "Set up Python training env",
-            description: "Create/repair training/.venv, install PyTorch (auto CUDA/MPS/CPU), deps, and motions_py.",
-            tab: TuiTab::System,
-            fields: vec![
+            ], false, None),
+        spec(ActionId::SetupPython, "Set up Python training env",
+            "Create/repair training/.venv, install PyTorch (auto CUDA/MPS/CPU), deps, and motions_py.",
+            vec![
                 choice("cuda", "Accelerator", &["auto", "cpu", "cuda"], "auto", true),
+                choice("cuda_channel", "CUDA channel", &["auto", "cu124", "cu126", "cu128", "cu129", "cu130", "cu132"], "auto", true),
                 flag("recreate", "Recreate venv from scratch", false),
+                flag("allow_downgrade", "Allow older GPU PyTorch downgrade", false),
                 txt("python_bin", "Python 3.11+ path (optional)", "", "", false),
-            ],
-            destructive: false,
-            confirm_summary: None,
-        },
-        ActionSpec {
-            id: ActionId::Guide,
-            title: "Open motions-lab manual / guide",
-            description: "Read the built-in overview, quickstart + manifest schema, labeling guide, or troubleshooting.",
-            tab: TuiTab::Overview,
-            fields: vec![choice(
-                "topic",
-                "Topic",
-                &["overview", "quickstart", "labeling", "troubleshooting", "all"],
-                "all",
-                true,
-            )],
-            destructive: false,
-            confirm_summary: None,
-        },
+                flag("wait", "Wait for setup to finish", false),
+            ], false, None),
+        spec(ActionId::AcceleratorCheck, "Check GPU / accelerator now (Try again)",
+            "Force a fresh accelerator detection and GPU self-test without reinstalling anything (Try again).",
+            vec![], false, None),
+        spec(ActionId::Guide, "Open motions-lab manual / guide",
+            "Read the built-in overview, quickstart + manifest schema, labeling guide, or troubleshooting.",
+            vec![choice("topic", "Topic", &["overview", "quickstart", "labeling", "troubleshooting", "all"], "all", true)], false, None),
     ]
 }
 
@@ -777,15 +1068,13 @@ pub fn get_action(id: ActionId) -> ActionSpec {
         .expect("ActionId missing from registry")
 }
 
-/// Returns default field values for an action spec.
 pub fn default_values(spec: &ActionSpec) -> BTreeMap<String, String> {
     spec.fields
         .iter()
-        .map(|f| (f.key.to_string(), f.default_value.to_string()))
+        .map(|f| (f.key.clone(), f.default_value.clone()))
         .collect()
 }
 
-/// Filters actions by case-insensitive token matching against title, description, tab, and CLI syntax.
 pub fn filter_actions(query: &str) -> Vec<ActionSpec> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -797,9 +1086,10 @@ pub fn filter_actions(query: &str) -> Vec<ActionSpec> {
         .filter(|a| {
             let cli = build_cli_command(a.id, &default_values(a));
             let haystack = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 a.title,
                 a.description,
+                a.id.group_label(),
                 a.tab.label(),
                 cli
             )
@@ -807,6 +1097,172 @@ pub fn filter_actions(query: &str) -> Vec<ActionSpec> {
             tokens.iter().all(|tok| haystack.contains(tok))
         })
         .collect()
+}
+
+/// Form-level validation that keeps the modal open and preserves typed input on error.
+pub fn validate_form_values(spec: &ActionSpec, values: &BTreeMap<String, String>) -> Result<(), String> {
+    for field in &spec.fields {
+        if field.required
+            && values
+                .get(&field.key)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        {
+            return Err(format!("{} is required.", field.label));
+        }
+    }
+
+    // Dynamic per-fault LabelSubmit form (carries _ctx_faults JSON array of fault IDs).
+    if let Some(ctx_faults) = values.get("_ctx_faults").and_then(|s| serde_json::from_str::<Value>(s).ok())
+        && let Some(arr) = ctx_faults.as_array()
+    {
+        let num_keyframes = values
+            .get("_ctx_num_keyframes")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        for (i, fid_val) in arr.iter().enumerate() {
+            let fid = fid_val.as_str().unwrap_or("?");
+            let prefix = format!("f{i}_");
+            let verdict = val(values, &format!("{prefix}verdict"));
+            let reason = val(values, &format!("{prefix}reason"));
+            if reason.chars().count() < 5 {
+                return Err(format!("Fault '{fid}' reason must be at least 5 characters."));
+            }
+            match val(values, &format!("{prefix}conf")).parse::<f64>() {
+                Ok(c) if c.is_finite() && (0.0..=1.0).contains(&c) => {}
+                _ => return Err(format!("Fault '{fid}' confidence must be a number from 0.0 to 1.0.")),
+            }
+            if verdict == "yes" {
+                let tile_ok = match val(values, &format!("{prefix}frame")).parse::<usize>() {
+                    Ok(n) if n >= 1 => num_keyframes == 0 || n <= num_keyframes,
+                    _ => false,
+                };
+                if !tile_ok {
+                    return Err(format!(
+                        "Fault '{fid}' verdict 'yes' needs a tile number between 1 and {}.",
+                        if num_keyframes > 0 { num_keyframes.to_string() } else { "N".into() }
+                    ));
+                }
+            }
+        }
+    }
+
+    if matches!(spec.id, ActionId::LabelCreate | ActionId::LabelResolve) {
+        let fv = val(values, "fault_verdicts");
+        if !fv.trim().is_empty()
+            && let Err(e) = crate::parse_fault_verdicts_arg(fv)
+        {
+            return Err(e);
+        }
+    }
+
+    if spec.id == ActionId::SettingSet
+        && values.get("key").map(String::as_str).unwrap_or("").trim().is_empty()
+    {
+        return Err("Setting key is required.".into());
+    }
+
+    match spec.id {
+        ActionId::ModelRegister => {
+            let jm = val(values, "joint_map");
+            if !jm.is_empty() && let Err(e) = crate::parse_joint_map_arg(jm) {
+                return Err(e);
+            }
+            let skc = val(values, "source_keypoint_count");
+            if !skc.is_empty() {
+                match skc.parse::<usize>() {
+                    Ok(n) if n >= 1 => {}
+                    _ => return Err("source_keypoint_count must be an integer >= 1.".into()),
+                }
+            }
+        }
+        ActionId::TrainStart => {
+            let cfg = val(values, "config");
+            if !cfg.is_empty() {
+                match crate::parse_json_or_at_file(cfg, "config") {
+                    Ok(Value::Object(_)) => {}
+                    Ok(_) => return Err("config must be a JSON object.".into()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        ActionId::ExerciseSave => {
+            let file = val(values, "file");
+            let json = val(values, "json");
+            if file.is_empty() && json.is_empty() {
+                return Err("Provide a profile JSON file path or inline JSON.".into());
+            }
+            if !json.is_empty() {
+                match serde_json::from_str::<Value>(json) {
+                    Ok(v @ Value::Object(_)) => {
+                        if v.get("exercise_id").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+                            return Err("Profile JSON must include a non-empty exercise_id.".into());
+                        }
+                    }
+                    Ok(_) => return Err("Profile JSON must be a JSON object.".into()),
+                    Err(e) => return Err(format!("Invalid profile JSON: {e}")),
+                }
+            }
+        }
+        ActionId::SignalsCompute => {
+            let raw = val(values, "signals");
+            if !raw.is_empty() {
+                match crate::parse_json_or_at_file(raw, "signals") {
+                    Ok(Value::Array(_)) => {}
+                    Ok(_) => return Err("signals must be a JSON array of SignalSpec objects.".into()),
+                    Err(e) => return Err(e),
+                }
+            }
+            let mp = val(values, "max_points");
+            if !mp.is_empty() && mp.parse::<usize>().is_err() {
+                return Err("max_points must be a positive integer (1..=1000).".into());
+            }
+        }
+        ActionId::RepsPropose => {
+            for (key, label) in [("segmentation", "segmentation"), ("intervals", "intervals")] {
+                let raw = val(values, key);
+                if raw.is_empty() {
+                    continue;
+                }
+                match crate::parse_json_or_at_file(raw, label) {
+                    Ok(Value::Object(_)) => {}
+                    Ok(_) => return Err(format!("{label} must be a JSON object.")),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        ActionId::RepsInspect => {
+            let rid = val(values, "rep_id");
+            if rid.is_empty() {
+                let vid = val(values, "video_id");
+                let start = val(values, "start_ms");
+                let end = val(values, "end_ms");
+                if vid.is_empty() || start.is_empty() || end.is_empty() {
+                    return Err("Provide rep_id OR video_id + start_ms + end_ms for interval mode.".into());
+                }
+                if start.parse::<u64>().is_err() || end.parse::<u64>().is_err() {
+                    return Err("start_ms and end_ms must be non-negative integers.".into());
+                }
+            }
+            let kf = val(values, "keyframes");
+            if !kf.is_empty() && kf.parse::<usize>().is_err() {
+                return Err("keyframes must be a positive integer.".into());
+            }
+        }
+        ActionId::LabelsTag => {
+            let add = crate::parse_csv_tags(val(values, "add"));
+            let remove = crate::parse_csv_tags(val(values, "remove"));
+            let set = crate::parse_csv_tags(val(values, "set"));
+            if set.is_empty() && add.is_empty() && remove.is_empty() {
+                return Err("Provide at least one of add, remove, or set tags.".into());
+            }
+            if !set.is_empty() && (!add.is_empty() || !remove.is_empty()) {
+                return Err("Cannot mix set with add or remove tags.".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn val<'a>(values: &'a BTreeMap<String, String>, key: &str) -> &'a str {
@@ -820,14 +1276,86 @@ fn is_true(values: &BTreeMap<String, String>, key: &str) -> bool {
 fn shell_arg(s: &str) -> String {
     if s.is_empty() {
         "\"\"".to_string()
-    } else if s.contains(' ') || s.contains('\t') {
-        format!("\"{s}\"")
+    } else if s.contains(' ') || s.contains('\t') || s.contains('"') || s.contains('\'') {
+        format!("'{}'", s.replace('\'', "'\\''"))
     } else {
         s.to_string()
     }
 }
 
-/// Builds the exact runnable one-command `motions ...` CLI equivalent for any action.
+fn push_opt(cmd: &mut String, values: &BTreeMap<String, String>, key: &str, flag_name: &str) {
+    let v = val(values, key);
+    if !v.is_empty() {
+        cmd.push_str(&format!(" {flag_name} {}", shell_arg(v)));
+    }
+}
+
+fn label_submit_body_from_values(values: &BTreeMap<String, String>) -> Result<Value, String> {
+    let model = val(values, "model");
+    if model.is_empty() {
+        return Err("Reviewer model name is required.".into());
+    }
+    let mut body = Map::new();
+    body.insert("model".to_string(), json!(model));
+    let overall = val(values, "overall");
+    body.insert(
+        "overall".to_string(),
+        json!(if overall.is_empty() { "good" } else { overall }),
+    );
+
+    if let Some(ctx_faults) = values.get("_ctx_faults") {
+        let ids: Vec<String> = serde_json::from_str::<Vec<String>>(ctx_faults)
+            .map_err(|e| format!("internal fault list error: {e}"))?;
+        let mut faults = Vec::new();
+        for (i, fid) in ids.iter().enumerate() {
+            let prefix = format!("f{i}_");
+            let verdict = {
+                let v = val(values, &format!("{prefix}verdict"));
+                if v.is_empty() { "no" } else { v }
+            };
+            let conf = val(values, &format!("{prefix}conf")).parse::<f64>().unwrap_or(0.9);
+            let reason = val(values, &format!("{prefix}reason"));
+            let mut fobj = json!({
+                "fault_id": fid,
+                "verdict": verdict,
+                "confidence": conf,
+                "reason": reason,
+            });
+            if verdict == "yes"
+                && let Ok(frame) = val(values, &format!("{prefix}frame")).parse::<usize>()
+            {
+                fobj["evidence_frame"] = json!(frame);
+            }
+            faults.push(fobj);
+        }
+        body.insert("faults".to_string(), json!(faults));
+        body.insert("boundaries_ok".to_string(), json!(is_true(values, "boundaries_ok") || val(values, "boundaries_ok").is_empty()));
+        if !val(values, "_ctx_rubric_version").is_empty() {
+            body.insert("rubric_version".to_string(), json!(val(values, "_ctx_rubric_version")));
+        }
+        if !val(values, "_ctx_card_sha256").is_empty() {
+            body.insert("card_sha256".to_string(), json!(val(values, "_ctx_card_sha256")));
+        }
+    } else if !val(values, "faults_json").is_empty() {
+        let arr: Value = serde_json::from_str(val(values, "faults_json"))
+            .map_err(|e| format!("faults_json is not valid JSON: {e}"))?;
+        if !arr.is_array() {
+            return Err("faults_json must be a JSON array.".into());
+        }
+        body.insert("faults".to_string(), arr);
+        body.insert("boundaries_ok".to_string(), json!(true));
+    } else {
+        body.insert("faults".to_string(), json!([]));
+        body.insert("boundaries_ok".to_string(), json!(true));
+    }
+
+    if !val(values, "notes").is_empty() {
+        body.insert("notes".to_string(), json!(val(values, "notes")));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Builds the exact runnable one-command `motions ...` CLI equivalent for any action and values.
 pub fn build_cli_command(id: ActionId, values: &BTreeMap<String, String>) -> String {
     let placeholder = |k: &str, fb: &str| {
         let v = val(values, k);
@@ -836,38 +1364,55 @@ pub fn build_cli_command(id: ActionId, values: &BTreeMap<String, String>) -> Str
     match id {
         ActionId::RefreshStatus => "motions status --human".to_string(),
         ActionId::ShowHealth => "motions health --human".to_string(),
+        ActionId::ProjectIndex => "motions index".to_string(),
         ActionId::OpenGui => "motions ui".to_string(),
         ActionId::OpenBrowser => {
             let view = val(values, "view");
-            if view.is_empty() {
-                "motions ui --browser".to_string()
-            } else {
+            if matches!(view, "training" | "testing" | "settings") {
                 format!("motions ui --browser --view {view}")
+            } else {
+                "motions ui --browser".to_string()
             }
         }
+        ActionId::AskAgent => "motions status --human".to_string(),
+        ActionId::AgentLog => format!("motions log --limit {}", val(values, "limit").parse::<usize>().unwrap_or(50)),
+
         ActionId::ModelDownload => {
-            format!("motions models download {} --wait", placeholder("catalog_id", "movenet_lightning"))
+            let mut c = format!("motions models download {}", placeholder("catalog_id", "movenet_lightning"));
+            if is_true(values, "wait") { c.push_str(" --wait"); }
+            c
         }
         ActionId::ModelRegister => {
             let mut cmd = format!(
-                "motions models register --model-id {} --path {} --skeleton-id {} --licence {}",
+                "motions models register --model-id {} --local-path {} --skeleton-id {} --licence {}",
                 placeholder("model_id", "<model_id>"),
                 placeholder("local_path", "<path.onnx>"),
                 placeholder("skeleton_id", "coco17"),
                 placeholder("licence", "Apache-2.0"),
             );
-            if is_true(values, "commercial_ok") {
-                cmd.push_str(" --commercial-ok");
-            }
-            if !val(values, "output_format").is_empty() {
-                cmd.push_str(&format!(" --output-format {}", val(values, "output_format")));
-            }
-            if !val(values, "input_size").is_empty() {
-                cmd.push_str(&format!(" --input-size {}", val(values, "input_size")));
-            }
+            push_opt(&mut cmd, values, "name", "--name");
+            if is_true(values, "commercial_ok") { cmd.push_str(" --commercial-ok"); }
+            push_opt(&mut cmd, values, "expected_sha256", "--expected-sha256");
+            push_opt(&mut cmd, values, "output_format", "--output-format");
+            push_opt(&mut cmd, values, "input_size", "--input-size");
+            push_opt(&mut cmd, values, "joint_map", "--joint-map");
+            push_opt(&mut cmd, values, "source_keypoint_count", "--source-keypoint-count");
             cmd
         }
         ActionId::ModelUse => format!("motions models use {}", placeholder("model_id", "<model_id>")),
+        ActionId::Shootout => {
+            let clips: Vec<String> = val(values, "clips").split(',').map(str::trim).filter(|s| !s.is_empty()).map(shell_arg).collect();
+            let models: Vec<String> = val(values, "pose_models").split(',').map(str::trim).filter(|s| !s.is_empty()).map(shell_arg).collect();
+            let cs = if clips.is_empty() { "<clip.mp4>".to_string() } else { clips.join(" ") };
+            let ms = if models.is_empty() { "<model.onnx>".to_string() } else { models.join(" ") };
+            let mut c = format!("motions shootout --clips {cs} --pose-model {ms}");
+            if !val(values, "max_frames").is_empty() {
+                c.push_str(&format!(" --max-frames {}", val(values, "max_frames")));
+            }
+            push_opt(&mut c, values, "out", "--out");
+            c
+        }
+
         ActionId::VideosImport => {
             let mut cmd = format!(
                 "motions videos import --path {} --person-id {} --exercise-id {}",
@@ -875,96 +1420,173 @@ pub fn build_cli_command(id: ActionId, values: &BTreeMap<String, String>) -> Str
                 placeholder("person_id", "<person_id>"),
                 placeholder("exercise_id", "squat"),
             );
-            if !val(values, "camera_view").is_empty() {
-                cmd.push_str(&format!(" --camera-view {}", val(values, "camera_view")));
-            }
-            if !val(values, "dataset").is_empty() {
-                cmd.push_str(&format!(" --dataset {}", shell_arg(val(values, "dataset"))));
-            }
-            if !val(values, "licence").is_empty() {
-                cmd.push_str(&format!(" --licence {}", shell_arg(val(values, "licence"))));
-            }
-            if is_true(values, "commercial_ok") {
-                cmd.push_str(" --commercial-ok true");
-            }
-            if is_true(values, "is_reference") {
-                cmd.push_str(" --is-reference");
-            }
+            push_opt(&mut cmd, values, "camera_view", "--camera-view");
+            push_opt(&mut cmd, values, "dataset", "--dataset");
+            push_opt(&mut cmd, values, "licence", "--licence");
+            if is_true(values, "commercial_ok") { cmd.push_str(" --commercial-ok true"); }
+            if is_true(values, "is_reference") { cmd.push_str(" --is-reference"); }
+            if is_true(values, "skip_existing") { cmd.push_str(" --skip-existing"); }
             cmd
         }
-        ActionId::DatasetImport => format!("motions dataset import --manifest {}", placeholder("manifest", "<manifest.json>")),
+        ActionId::DatasetImport => {
+            let mut c = format!("motions dataset import --manifest {}", placeholder("manifest", "<manifest.json>"));
+            if is_true(values, "skip_missing") { c.push_str(" --skip-missing"); }
+            c
+        }
         ActionId::VideosUpdate => {
             let mut cmd = format!("motions videos update {}", placeholder("id", "<video_id>"));
-            for (k, flag_name) in [
-                ("person_id", "--person-id"),
-                ("exercise_id", "--exercise-id"),
-                ("split", "--split"),
-                ("camera_view", "--camera-view"),
-                ("licence", "--licence"),
+            for (k, f) in [
+                ("person_id", "--person-id"), ("exercise_id", "--exercise-id"),
+                ("split", "--split"), ("camera_view", "--camera-view"),
+                ("dataset", "--dataset"), ("licence", "--licence"),
+                ("tags", "--tags"),
             ] {
-                if !val(values, k).is_empty() {
-                    cmd.push_str(&format!(" {flag_name} {}", shell_arg(val(values, k))));
+                push_opt(&mut cmd, values, k, f);
+            }
+            for (k, f) in [("is_reference", "--is-reference"), ("commercial_ok", "--commercial-ok")] {
+                let v = val(values, k);
+                if v == "true" || v == "false" {
+                    cmd.push_str(&format!(" {f} {v}"));
                 }
             }
             cmd
         }
         ActionId::VideosDelete => format!("motions videos delete {}", placeholder("id", "<video_id>")),
+
         ActionId::VideosDotsSummary => format!("motions videos dots-summary {}", placeholder("id", "<video_id>")),
         ActionId::ExtractDots => {
             let mut cmd = "motions extract".to_string();
-            if !val(values, "video_ids").is_empty() {
-                cmd.push_str(&format!(" --video-ids {}", val(values, "video_ids")));
-            }
-            if is_true(values, "skip_existing") {
-                cmd.push_str(" --skip-existing");
-            }
-            cmd.push_str(" --wait");
+            push_opt(&mut cmd, values, "video_ids", "--video-ids");
+            push_opt(&mut cmd, values, "pose_model_path", "--pose-model-path");
+            push_opt(&mut cmd, values, "pose_model_id", "--pose-model-id");
+            if is_true(values, "reextract_mismatched") { cmd.push_str(" --reextract-mismatched"); }
+            if is_true(values, "skip_existing") { cmd.push_str(" --skip-existing"); }
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
+            cmd
+        }
+        ActionId::DotsImport => {
+            let mut cmd = format!(
+                "motions dots import --video-id {} --file {}",
+                placeholder("video_id", "<video_id>"),
+                placeholder("file", "<landmarks.json>"),
+            );
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
             cmd
         }
         ActionId::SplitsAuto => {
             let mut cmd = "motions splits auto".to_string();
             for (k, f) in [("train_ratio", "--train-ratio"), ("val_ratio", "--val-ratio"), ("seed", "--seed")] {
-                if !val(values, k).is_empty() {
-                    cmd.push_str(&format!(" {f} {}", val(values, k)));
-                }
+                push_opt(&mut cmd, values, k, f);
             }
             cmd
         }
         ActionId::SplitsLock => "motions splits lock".to_string(),
+
         ActionId::RepsPropose => {
             let mut cmd = "motions reps propose".to_string();
-            if !val(values, "video_id").is_empty() {
-                cmd.push_str(&format!(" --video-id {}", val(values, "video_id")));
-            }
-            if !val(values, "keyframes").is_empty() {
-                cmd.push_str(&format!(" --keyframes {}", val(values, "keyframes")));
-            }
-            if is_true(values, "overwrite") {
-                cmd.push_str(" --overwrite");
-            }
-            cmd.push_str(" --wait");
+            push_opt(&mut cmd, values, "video_id", "--video-id");
+            push_opt(&mut cmd, values, "video_ids", "--video-ids");
+            push_opt(&mut cmd, values, "keyframes", "--keyframes");
+            push_opt(&mut cmd, values, "segmentation", "--segmentation");
+            push_opt(&mut cmd, values, "intervals", "--intervals");
+            if is_true(values, "overwrite") { cmd.push_str(" --overwrite"); }
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
+            cmd
+        }
+        ActionId::RepsList => {
+            let mut cmd = "motions reps list".to_string();
+            push_opt(&mut cmd, values, "video_id", "--video-id");
+            push_opt(&mut cmd, values, "exercise_id", "--exercise-id");
+            push_opt(&mut cmd, values, "split", "--split");
+            cmd.push_str(&format!(" --limit {}", val(values, "limit").parse::<usize>().unwrap_or(50)));
             cmd
         }
         ActionId::RepsInspect => {
-            let mut cmd = format!("motions reps inspect {}", placeholder("rep_id", "<rep_id>"));
-            if is_true(values, "include_metrics") {
-                cmd.push_str(" --include-metrics");
-            }
+            let rid = val(values, "rep_id");
+            let mut cmd = if !rid.is_empty() {
+                format!("motions reps inspect {}", shell_arg(rid))
+            } else {
+                let vid = placeholder("video_id", "<video_id>");
+                let start = if val(values, "start_ms").is_empty() { "0".to_string() } else { val(values, "start_ms").to_string() };
+                let end = if val(values, "end_ms").is_empty() { "1000".to_string() } else { val(values, "end_ms").to_string() };
+                let mut c = format!("motions reps inspect --video-id {vid} --start-ms {start} --end-ms {end}");
+                push_opt(&mut c, values, "keyframes", "--keyframes");
+                c
+            };
+            if is_true(values, "include_metrics") { cmd.push_str(" --include-metrics"); }
+            if is_true(values, "include_signals") { cmd.push_str(" --include-signals"); }
+            if is_true(values, "include_labels") { cmd.push_str(" --include-labels"); }
             cmd
         }
-        ActionId::LabelAutolabel => {
-            let mut cmd = format!(
-                "motions label autolabel --provider {} --model {} --api-key-env {}",
-                placeholder("provider", "gemini"),
-                placeholder("model", "gemini-2.5-flash"),
-                placeholder("api_key_env", "GEMINI_API_KEY"),
-            );
-            for (k, f) in [("base_url", "--base-url"), ("exercise_id", "--exercise-id"), ("max_tasks", "--max-tasks")] {
-                if !val(values, k).is_empty() {
-                    cmd.push_str(&format!(" {f} {}", shell_arg(val(values, k))));
+        ActionId::RepsFile => {
+            let rep_raw = if val(values, "rep_id").is_empty() { "<rep_id>" } else { val(values, "rep_id") };
+            let name = val(values, "name");
+            let name = if name.is_empty() { "grid.png" } else { name };
+            let out = val(values, "out");
+            let out_str = if out.is_empty() {
+                shell_arg(&format!("./{rep_raw}/{name}"))
+            } else {
+                shell_arg(out)
+            };
+            format!(
+                "motions reps file {} {} --out {}",
+                placeholder("rep_id", "<rep_id>"),
+                shell_arg(name),
+                out_str
+            )
+        }
+
+        ActionId::LabelNext => {
+            let mut cmd = format!("motions label next --model {}", placeholder("model", "human:tui"));
+            push_opt(&mut cmd, values, "exercise_id", "--exercise-id");
+            push_opt(&mut cmd, values, "split", "--split");
+            push_opt(&mut cmd, values, "tags", "--tags");
+            cmd
+        }
+        ActionId::LabelSubmit => {
+            let rep_id = val(values, "rep_id");
+            let rep_id = if rep_id.is_empty() { "<rep_id>" } else { rep_id };
+            match label_submit_body_from_values(values) {
+                Ok(body) => {
+                    let compact = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+                    format!("motions label submit {} --json {}", shell_arg(rep_id), shell_arg(&compact))
                 }
+                Err(_) => format!("motions label submit {} --file <answer.json>", shell_arg(rep_id)),
             }
-            cmd.push_str(" --wait");
+        }
+        ActionId::LabelCreate => {
+            let mut cmd = format!(
+                "motions labels create --video-id {} --start-ms {} --end-ms {} --quality {}",
+                placeholder("video_id", "<video_id>"),
+                val(values, "start_ms").parse::<u64>().unwrap_or(1000),
+                val(values, "end_ms").parse::<u64>().unwrap_or(3000),
+                placeholder("quality", "good"),
+            );
+            let fj = val(values, "fault_joints");
+            if !fj.is_empty() {
+                cmd.push_str(&format!(" --fault-joints {}", shell_arg(fj)));
+            }
+            push_opt(&mut cmd, values, "fault_verdicts", "--fault-verdicts");
+            push_opt(&mut cmd, values, "notes", "--notes");
+            push_opt(&mut cmd, values, "person_id", "--person-id");
+            push_opt(&mut cmd, values, "exercise_id", "--exercise-id");
+            push_opt(&mut cmd, values, "status", "--status");
+            cmd
+        }
+        ActionId::LabelsTag => {
+            let ids: Vec<String> = crate::parse_csv_tags(val(values, "label_ids"))
+                .into_iter()
+                .map(|s| shell_arg(&s))
+                .collect();
+            let ids_str = if ids.is_empty() {
+                "<label_id>".to_string()
+            } else {
+                ids.join(" ")
+            };
+            let mut cmd = format!("motions labels tag {ids_str}");
+            push_opt(&mut cmd, values, "add", "--add");
+            push_opt(&mut cmd, values, "remove", "--remove");
+            push_opt(&mut cmd, values, "set", "--set");
             cmd
         }
         ActionId::LabelResolve => {
@@ -974,213 +1596,639 @@ pub fn build_cli_command(id: ActionId, values: &BTreeMap<String, String>) -> Str
                 placeholder("overall", "good"),
                 placeholder("status", "accepted"),
             );
-            if !val(values, "notes").is_empty() {
-                cmd.push_str(&format!(" --notes {}", shell_arg(val(values, "notes"))));
-            }
+            push_opt(&mut cmd, values, "notes", "--notes");
+            push_opt(&mut cmd, values, "fault_verdicts", "--fault-verdicts");
             cmd
         }
         ActionId::LabelRelease => {
             let mut cmd = format!("motions label release {}", placeholder("rep_id", "<rep_id>"));
-            if !val(values, "model").is_empty() {
-                cmd.push_str(&format!(" --model {}", shell_arg(val(values, "model"))));
+            push_opt(&mut cmd, values, "model", "--model");
+            cmd
+        }
+        ActionId::LabelAutolabel => {
+            let mut cmd = format!(
+                "motions label autolabel --provider {} --model {} --api-key-env {}",
+                placeholder("provider", "gemini"),
+                placeholder("model", "gemini-2.5-flash"),
+                placeholder("api_key_env", "GEMINI_API_KEY"),
+            );
+            for (k, f) in [
+                ("base_url", "--base-url"), ("exercise_id", "--exercise-id"),
+                ("tags", "--tags"),
+                ("max_tasks", "--max-tasks"), ("max_retries", "--max-retries"), ("delay_ms", "--delay-ms"),
+            ] {
+                push_opt(&mut cmd, values, k, f);
             }
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
             cmd
         }
         ActionId::LabelImportGold => format!("motions label import-gold --file {}", placeholder("file", "<gold.json>")),
         ActionId::LabelCalibrate => {
             let mut cmd = "motions label calibrate".to_string();
-            for (k, f) in [("exercise_id", "--exercise-id"), ("kappa_threshold", "--kappa-threshold"), ("min_samples", "--min-samples")] {
-                if !val(values, k).is_empty() {
-                    cmd.push_str(&format!(" {f} {}", val(values, k)));
-                }
-            }
-            if is_true(values, "apply") {
-                cmd.push_str(" --apply");
-            }
+            push_opt(&mut cmd, values, "exercise_id", "--exercise-id");
+            push_opt(&mut cmd, values, "kappa_threshold", "--kappa-threshold");
+            push_opt(&mut cmd, values, "min_samples", "--min-samples");
+            push_opt(&mut cmd, values, "seed", "--seed");
+            if is_true(values, "apply") { cmd.push_str(" --apply"); }
             cmd
         }
         ActionId::LabelCalibrationGet => "motions label calibration".to_string(),
         ActionId::LabelDelete => format!("motions labels delete {}", placeholder("id", "<label_id>")),
+        ActionId::RubricGet => format!("motions rubrics get {}", placeholder("exercise_id", "squat")),
+        ActionId::RubricList => "motions rubrics list".to_string(),
         ActionId::RubricSetFault => format!(
             "motions rubrics set-fault {} {} --enabled {}",
             placeholder("exercise_id", "squat"),
             placeholder("fault_id", "<fault_id>"),
             if is_true(values, "enabled") { "true" } else { "false" }
         ),
+        ActionId::ExerciseList => "motions exercises list".to_string(),
+        ActionId::ExerciseGet => format!("motions exercises get {}", placeholder("exercise_id", "squat")),
+        ActionId::ExerciseSave => {
+            let file = val(values, "file");
+            let json = val(values, "json");
+            if !file.is_empty() {
+                format!("motions exercises save --file {}", shell_arg(file))
+            } else if !json.is_empty() {
+                format!("motions exercises save --json {}", shell_arg(json))
+            } else {
+                format!("motions exercises save --json {}", shell_arg("{\"exercise_id\":\"sample_exercise\",\"faults\":[]}"))
+            }
+        }
+        ActionId::SignalsCompute => {
+            let mut cmd = format!(
+                "motions signals compute --video-id {} --signals {}",
+                placeholder("video_id", "<video_id>"),
+                placeholder("signals", "[{\"kind\":\"builtin\",\"name\":\"mean_knee\"}]"),
+            );
+            push_opt(&mut cmd, values, "max_points", "--max-points");
+            if is_true(values, "compare_reference") { cmd.push_str(" --compare-reference"); }
+            push_opt(&mut cmd, values, "reference_segment_id", "--reference-segment-id");
+            cmd
+        }
+
+        ActionId::MethodsList => "motions methods list".to_string(),
+        ActionId::MethodsSave => {
+            let mut cmd = format!(
+                "motions methods save --name {} --train-file {} --export-file {}",
+                placeholder("name", "<method_name>"),
+                placeholder("train_file", "<train.py>"),
+                placeholder("export_file", "<export.py>"),
+            );
+            push_opt(&mut cmd, values, "description", "--description");
+            push_opt(&mut cmd, values, "packages", "--packages");
+            cmd
+        }
         ActionId::TrainStart => {
             let mut cmd = "motions train".to_string();
-            if !val(values, "epochs").is_empty() {
-                cmd.push_str(&format!(" --epochs {}", val(values, "epochs")));
+            push_opt(&mut cmd, values, "epochs", "--epochs");
+            let device = val(values, "device");
+            if !device.is_empty() && !device.eq_ignore_ascii_case("auto") {
+                cmd.push_str(&format!(" --device {}", shell_arg(device)));
             }
-            if is_true(values, "force_promote") {
-                cmd.push_str(" --force-promote");
-            }
-            cmd.push_str(" --wait");
+            if is_true(values, "force_promote") { cmd.push_str(" --force-promote"); }
+            if is_true(values, "allow_mixed_pose_models") { cmd.push_str(" --allow-mixed-pose-models"); }
+            push_opt(&mut cmd, values, "method", "--method");
+            push_opt(&mut cmd, values, "config", "--config");
+            if is_true(values, "acknowledge_test_reuse") { cmd.push_str(" --acknowledge-test-reuse"); }
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
+            cmd
+        }
+        ActionId::RunGet => format!("motions runs get {}", placeholder("id", "<run_id>")),
+        ActionId::RunEvaluate => {
+            let mut cmd = format!(
+                "motions runs evaluate {} --split {}",
+                placeholder("run_id", "<run_id>"),
+                placeholder("split", "val"),
+            );
+            if is_true(values, "acknowledge_test_reuse") { cmd.push_str(" --acknowledge-test-reuse"); }
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
             cmd
         }
         ActionId::RunPromote => format!("motions runs promote {}", placeholder("id", "<run_id>")),
         ActionId::RunDelete => format!("motions runs delete {}", placeholder("id", "<run_id>")),
+        ActionId::BenchmarkGet => "motions benchmark".to_string(),
+
         ActionId::BundleVerify => {
-            if val(values, "dir").is_empty() {
-                "motions bundle verify".to_string()
-            } else {
+            if val(values, "dir").is_empty() { "motions bundle verify".into() } else {
                 format!("motions bundle verify --dir {}", shell_arg(val(values, "dir")))
             }
         }
         ActionId::BundleLoad => {
-            if val(values, "dir").is_empty() {
-                "motions bundle load".to_string()
-            } else {
+            if val(values, "dir").is_empty() { "motions bundle load".into() } else {
                 format!("motions bundle load --dir {}", shell_arg(val(values, "dir")))
             }
         }
-        ActionId::BundleBench => format!(
-            "motions bundle bench --dir {} --iters {}",
-            placeholder("dir", "bundle"),
-            placeholder("iters", "50")
-        ),
-        ActionId::BenchmarkGet => "motions benchmark".to_string(),
-        ActionId::TestingImport => format!(
-            "motions testing import --path {} --exercise-id {}",
-            placeholder("path", "<video.mp4>"),
-            placeholder("exercise_id", "squat")
-        ),
-        ActionId::TestingExtract => format!("motions testing extract {} --wait", placeholder("id", "<testvid_id>")),
+        ActionId::BundleBench => {
+            let mut c = format!("motions bundle bench --dir {}", placeholder("dir", "bundle"));
+            c.push_str(&format!(" --iters {}", val(values, "iters").parse::<usize>().unwrap_or(50)));
+            c
+        }
+
+        ActionId::TestingImport => {
+            let mut cmd = format!(
+                "motions testing import --path {} --exercise-id {}",
+                placeholder("path", "<video.mp4>"),
+                placeholder("exercise_id", "squat"),
+            );
+            if is_true(values, "auto_extract") { cmd.push_str(" --extract"); }
+            cmd
+        }
+        ActionId::TestingExtract => {
+            let mut cmd = format!("motions testing extract {}", placeholder("id", "<testvid_id>"));
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
+            cmd
+        }
         ActionId::TestingEval => {
             let mut cmd = format!("motions testing eval {}", placeholder("id", "<testvid_id>"));
-            if !val(values, "engine").is_empty() {
-                cmd.push_str(&format!(" --engine {}", val(values, "engine")));
-            }
-            if !val(values, "exercise_id").is_empty() {
-                cmd.push_str(&format!(" --exercise-id {}", val(values, "exercise_id")));
-            }
+            push_opt(&mut cmd, values, "engine", "--engine");
+            push_opt(&mut cmd, values, "exercise_id", "--exercise-id");
             cmd
         }
         ActionId::TestingDelete => format!("motions testing delete {}", placeholder("id", "<testvid_id>")),
+
         ActionId::JobCancel => format!("motions jobs cancel {}", placeholder("id", "<job_id>")),
+        ActionId::JobGet => format!("motions jobs get {}", placeholder("id", "<job_id>")),
+
         ActionId::ServerStart => "motions server start".to_string(),
         ActionId::ServerRestart => {
-            if is_true(values, "force") {
-                "motions server restart --force".to_string()
-            } else {
-                "motions server restart".to_string()
-            }
+            if is_true(values, "force") { "motions server restart --force".into() } else { "motions server restart".into() }
         }
         ActionId::ServerStop => {
-            if is_true(values, "force") {
-                "motions server stop --force".to_string()
-            } else {
-                "motions server stop".to_string()
-            }
+            if is_true(values, "force") { "motions server stop --force".into() } else { "motions server stop".into() }
         }
+        ActionId::McpStatus => "motions mcp status".to_string(),
         ActionId::McpInstall => {
-            let mut cmd = format!("motions mcp install --transport {}", placeholder("transport", "stdio"));
-            if !val(values, "clients").is_empty() {
-                cmd.push_str(&format!(" --clients {}", val(values, "clients")));
+            let clients = val(values, "clients");
+            let all = is_true(values, "all") || clients.eq_ignore_ascii_case("all");
+            let mut cmd = "motions mcp install".to_string();
+            push_opt(&mut cmd, values, "transport", "--transport");
+            if !clients.is_empty() && !clients.eq_ignore_ascii_case("all") {
+                cmd.push_str(&format!(" --clients {}", shell_arg(clients)));
             }
-            if is_true(values, "dry_run") {
-                cmd.push_str(" --dry-run");
-            }
+            if all { cmd.push_str(" --all"); }
+            if is_true(values, "dry_run") { cmd.push_str(" --dry-run"); }
             cmd
         }
         ActionId::McpUninstall => {
+            let clients = val(values, "clients");
+            let all = is_true(values, "all") || clients.eq_ignore_ascii_case("all");
             let mut cmd = "motions mcp uninstall".to_string();
-            if !val(values, "clients").is_empty() {
-                cmd.push_str(&format!(" --clients {}", val(values, "clients")));
+            if !clients.is_empty() && !clients.eq_ignore_ascii_case("all") {
+                cmd.push_str(&format!(" --clients {}", shell_arg(clients)));
             }
-            if is_true(values, "dry_run") {
-                cmd.push_str(" --dry-run");
-            }
+            if all { cmd.push_str(" --all"); }
+            if is_true(values, "dry_run") { cmd.push_str(" --dry-run"); }
             cmd
         }
         ActionId::McpConfig => "motions mcp config".to_string(),
+        ActionId::ServiceStatus => "motions service status".to_string(),
         ActionId::ServiceInstall => {
-            if is_true(values, "dry_run") {
-                "motions service install --dry-run".to_string()
-            } else {
-                "motions service install".to_string()
-            }
+            if is_true(values, "dry_run") { "motions service install --dry-run".into() } else { "motions service install".into() }
         }
         ActionId::ServiceUninstall => {
-            if is_true(values, "dry_run") {
-                "motions service uninstall --dry-run".to_string()
-            } else {
-                "motions service uninstall".to_string()
-            }
+            if is_true(values, "dry_run") { "motions service uninstall --dry-run".into() } else { "motions service uninstall".into() }
         }
+        ActionId::PathStatus => "motions path status".to_string(),
         ActionId::PathInstall => {
-            if is_true(values, "dry_run") {
-                "motions path install --dry-run".to_string()
-            } else {
-                "motions path install".to_string()
-            }
+            let mut c = "motions path install".to_string();
+            if is_true(values, "force") { c.push_str(" --force"); }
+            if is_true(values, "dry_run") { c.push_str(" --dry-run"); }
+            c
         }
         ActionId::PathUninstall => {
-            if is_true(values, "dry_run") {
-                "motions path uninstall --dry-run".to_string()
-            } else {
-                "motions path uninstall".to_string()
-            }
+            if is_true(values, "dry_run") { "motions path uninstall --dry-run".into() } else { "motions path uninstall".into() }
         }
         ActionId::SettingSet => {
-            let mut cmd = format!(
-                "motions settings set {}={}",
-                placeholder("key", "<key>"),
-                placeholder("value", "<value>")
-            );
-            if is_true(values, "dry_run") {
-                cmd.push_str(" --dry-run");
-            }
+            let key = if val(values, "key").is_empty() { "<key>" } else { val(values, "key") };
+            let value = val(values, "value");
+            let mut cmd = format!("motions settings set {}", shell_arg(&format!("{key}={value}")));
+            if is_true(values, "dry_run") { cmd.push_str(" --dry-run"); }
             cmd
         }
+        ActionId::SettingsSchema => "motions settings schema".to_string(),
         ActionId::SettingsReset => "motions settings reset".to_string(),
         ActionId::StressTest => {
-            if val(values, "bundle").is_empty() {
-                "motions stress-test".to_string()
-            } else {
+            if val(values, "bundle").is_empty() { "motions stress-test".into() } else {
                 format!("motions stress-test --bundle {}", shell_arg(val(values, "bundle")))
             }
         }
+        ActionId::UpdateStatus => "motions update status".to_string(),
         ActionId::UpdateCheck => {
-            if is_true(values, "force") {
-                "motions update check --force --human".to_string()
-            } else {
-                "motions update check --human".to_string()
+            if is_true(values, "force") { "motions update check --force".into() } else { "motions update check".into() }
+        }
+        ActionId::UpdatePrefs => {
+            let mut c = "motions update prefs".to_string();
+            let ac = val(values, "auto_check");
+            if ac == "true" || ac == "false" {
+                c.push_str(&format!(" --auto-check {ac}"));
             }
+            push_opt(&mut c, values, "dismiss", "--dismiss");
+            if is_true(values, "clear_dismissed") { c.push_str(" --clear-dismissed"); }
+            c
         }
         ActionId::UpdateInstall => {
-            let mut cmd = format!("motions update install --target {}", placeholder("target", "cli"));
-            if is_true(values, "dry_run") {
-                cmd.push_str(" --dry-run");
-            }
-            cmd
+            let mut c = format!("motions update install --target {}", placeholder("target", "auto"));
+            push_opt(&mut c, values, "version", "--version");
+            if is_true(values, "dry_run") { c.push_str(" --dry-run"); }
+            c
         }
         ActionId::SetupPython => {
             let mut cmd = format!(
                 "motions setup python --cuda {}",
                 if val(values, "cuda").is_empty() { "auto" } else { val(values, "cuda") }
             );
-            if is_true(values, "recreate") {
-                cmd.push_str(" --recreate");
+            let channel = val(values, "cuda_channel");
+            if !channel.is_empty() && !channel.eq_ignore_ascii_case("auto") {
+                cmd.push_str(&format!(" --cuda-channel {}", shell_arg(channel)));
             }
-            if !val(values, "python_bin").is_empty() {
-                cmd.push_str(&format!(" --python-bin {}", shell_arg(val(values, "python_bin"))));
-            }
-            cmd.push_str(" --wait");
+            if is_true(values, "recreate") { cmd.push_str(" --recreate"); }
+            if is_true(values, "allow_downgrade") { cmd.push_str(" --allow-downgrade"); }
+            push_opt(&mut cmd, values, "python_bin", "--python-bin");
+            if is_true(values, "wait") { cmd.push_str(" --wait"); }
             cmd
         }
+        ActionId::AcceleratorCheck => "motions setup check".to_string(),
         ActionId::Guide => {
-            let topic = if val(values, "topic").is_empty() {
-                "all"
-            } else {
-                val(values, "topic")
-            };
+            let topic = if val(values, "topic").is_empty() { "all" } else { val(values, "topic") };
             format!("motions guide {topic} --human")
         }
     }
 }
 
-/// Outcome returned by executing an action on the background worker thread.
+// ---------------------------------------------------------------------------
+// Dynamic form builders
+// ---------------------------------------------------------------------------
+
+/// Data returned by worker to open a pre-built form on the UI thread without blocking.
+#[derive(Debug, Clone)]
+pub struct NextFormData {
+    pub spec: ActionSpec,
+    pub values: BTreeMap<String, String>,
+    pub note: Vec<String>,
+    pub title: Option<String>,
+}
+
+fn clean_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Builds the interactive per-fault `LabelSubmit` form for a specific task card.
+pub fn build_label_submit_form(
+    rep_id: &str,
+    default_model: &str,
+    task: &Value,
+    metrics: Option<&Value>,
+    rubric: &Value,
+    lease: Option<&Value>,
+) -> NextFormData {
+    let exercise = task.get("exercise_id").and_then(Value::as_str).unwrap_or("-");
+    let split = task.get("split").and_then(Value::as_str).unwrap_or("-");
+    let person = task.get("person_id").and_then(Value::as_str).unwrap_or("-");
+    let rep_obj = task.get("rep").unwrap_or(&Value::Null);
+    let start_ms = rep_obj.get("start_ms").and_then(Value::as_u64).unwrap_or(0);
+    let end_ms = rep_obj.get("end_ms").and_then(Value::as_u64).unwrap_or(0);
+
+    let num_keyframes = metrics
+        .and_then(|m| m.get("keyframes").and_then(Value::as_array).map(|a| a.len()))
+        .unwrap_or(9)
+        .max(1);
+
+    let rubric_version = rubric.get("rubric_version").and_then(Value::as_str).unwrap_or("");
+    let card_sha = task.get("card_sha256").and_then(Value::as_str).unwrap_or("");
+
+    let mut note = Vec::new();
+    note.push(format!(
+        "Rep {rep_id} · {exercise} · split {split} · person {person} · {start_ms}–{end_ms} ms"
+    ));
+    if let Some(l) = lease {
+        note.push(format!(
+            "Lease held by model '{}' (actor '{}') until ts {}",
+            l.get("model").and_then(Value::as_str).unwrap_or(default_model),
+            l.get("actor").and_then(Value::as_str).unwrap_or("-"),
+            l.get("expires_at_ms").and_then(Value::as_u64).unwrap_or(0),
+        ));
+    }
+    if let Some(kfs) = metrics.and_then(|m| m.get("keyframes").and_then(Value::as_array)) {
+        let tiles: Vec<String> = kfs.iter().filter_map(|k| {
+            let t = k.get("tile").and_then(Value::as_u64)?;
+            let ph = k.get("phase").and_then(Value::as_str).unwrap_or("");
+            Some(format!("{t}:{ph}"))
+        }).collect();
+        if !tiles.is_empty() {
+            note.push(format!("Tiles: {}", tiles.join("  ")));
+        }
+    }
+    if let Some(code_faults) = task.pointer("/rubric/code_faults").and_then(Value::as_array) {
+        for cf in code_faults {
+            note.push(format!(
+                "Code check {}: {} ({})",
+                cf.get("fault_id").and_then(Value::as_str).unwrap_or("-"),
+                cf.get("verdict").and_then(Value::as_str).unwrap_or("-"),
+                clean_line(cf.get("reason").and_then(Value::as_str).unwrap_or("")),
+            ));
+        }
+    }
+
+    let empty_faults = Vec::new();
+    let faults_arr = rubric
+        .get("faults")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_faults);
+    let llm_faults: Vec<&Value> = faults_arr
+        .iter()
+        .filter(|f| {
+            f.get("decided_by").and_then(Value::as_str) == Some("llm")
+                && f.get("auto_label_enabled").and_then(Value::as_bool).unwrap_or(true)
+        })
+        .collect();
+
+    note.push(format!(
+        "Rubric {rubric_version} — {} active LLM fault(s). Rules: every fault needs a reason (>=5 chars); verdict 'yes' also needs tile 1..={num_keyframes}.",
+        llm_faults.len()
+    ));
+
+    let mut fields = vec![
+        txt("model", "Reviewer / Model", "human:tui", default_model, true),
+        choice("overall", "Overall Quality", &["good", "needs_work"], "good", true),
+        flag("boundaries_ok", "Boundaries capture 1 rep", true),
+        txt("notes", "Overall Notes (optional)", "", "", false),
+    ];
+
+    for (i, f) in llm_faults.iter().enumerate() {
+        let fid = f.get("id").and_then(Value::as_str).unwrap_or("fault");
+        let title = clean_line(f.get("title").and_then(Value::as_str).unwrap_or(fid));
+        let desc = clean_line(f.get("description").and_then(Value::as_str).unwrap_or(""));
+        note.push(format!("F{} [{fid}] {title}: {desc}", i + 1));
+        if let Some(good) = f.get("good_example").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            note.push(format!("    good: {}", clean_line(good)));
+        }
+        if let Some(bad) = f.get("bad_example").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            note.push(format!("    bad:  {}", clean_line(bad)));
+        }
+
+        let short: String = fid.chars().take(14).collect();
+        fields.push(choice(
+            &format!("f{i}_verdict"),
+            &format!("F{} {short} verdict", i + 1),
+            &["no", "yes", "cant_tell"],
+            "no",
+            true,
+        ));
+        fields.push(txt(
+            &format!("f{i}_frame"),
+            &format!("F{} {short} tile#", i + 1),
+            &format!("tile 1..={num_keyframes} (if yes)"),
+            "",
+            false,
+        ));
+        fields.push(txt(
+            &format!("f{i}_conf"),
+            &format!("F{} {short} conf", i + 1),
+            "0.0..1.0",
+            "0.9",
+            true,
+        ));
+        fields.push(txt(
+            &format!("f{i}_reason"),
+            &format!("F{} {short} reason", i + 1),
+            "reason (>=5 chars)",
+            "Reviewed on task card",
+            true,
+        ));
+    }
+
+    let mut values = default_values(&label_submit_base_spec(vec![]));
+    for f in &fields {
+        values.insert(f.key.clone(), f.default_value.clone());
+    }
+    values.insert("model".to_string(), default_model.to_string());
+    values.insert("rep_id".to_string(), rep_id.to_string());
+    let fault_ids: Vec<String> = llm_faults.iter().map(|f| f.get("id").and_then(Value::as_str).unwrap_or("").to_string()).collect();
+    values.insert("_ctx_faults".to_string(), serde_json::to_string(&fault_ids).unwrap_or_else(|_| "[]".into()));
+    values.insert("_ctx_num_keyframes".to_string(), num_keyframes.to_string());
+    values.insert("_ctx_leased".to_string(), if lease.is_some() { "1".to_string() } else { "0".to_string() });
+    values.insert("_ctx_rubric_version".to_string(), rubric_version.to_string());
+    values.insert("_ctx_card_sha256".to_string(), card_sha.to_string());
+
+    NextFormData {
+        spec: label_submit_base_spec(fields),
+        values,
+        note,
+        title: Some(format!("Label Rep {rep_id}")),
+    }
+}
+
+/// Builds the `SettingSet` form pre-filled and constrained from `/api/settings/schema`.
+pub fn build_setting_edit_form(entry: &Value, current_val: &str) -> (ActionSpec, BTreeMap<String, String>, Vec<String>) {
+    let key = entry.get("key").and_then(Value::as_str).unwrap_or("");
+    let kind = entry.get("type").and_then(Value::as_str).unwrap_or("string");
+    let default = entry.get("default").map(|v| match v { Value::String(s) => s.clone(), other => other.to_string() }).unwrap_or_default();
+    let cur = if current_val.is_empty() { default.as_str() } else { current_val };
+
+    let min_s = entry.get("min").filter(|v| !v.is_null()).map(|v| v.to_string()).unwrap_or("-inf".into());
+    let max_s = entry.get("max").filter(|v| !v.is_null()).map(|v| v.to_string()).unwrap_or("+inf".into());
+    let desc = entry.get("description").and_then(Value::as_str).unwrap_or("");
+
+    let value_field = if kind == "enum" {
+        let opts: Vec<String> = entry
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        choice_vec("value", "Value", opts, cur, true)
+    } else {
+        txt("value", &format!("Value ({kind})"), &format!("range {min_s} .. {max_s}"), cur, true)
+    };
+
+    let spec = spec(
+        ActionId::SettingSet,
+        "Edit setting",
+        "Update this setting with server-side range validation (enable Dry Run to preview the diff without saving).",
+        vec![
+            {
+                let mut kf = txt("key", "Setting Key", key, key, true);
+                kf.read_only = true;
+                kf
+            },
+            value_field,
+            flag("dry_run", "Dry Run (preview only)", false),
+        ],
+        false,
+        None,
+    );
+    let mut values = default_values(&spec);
+    values.insert("key".to_string(), key.to_string());
+    values.insert("value".to_string(), cur.to_string());
+    let note = vec![
+        format!("Key: {key}  ·  Type: {kind}  ·  Range: {min_s} .. {max_s}  ·  Default: {default}"),
+        clean_line(desc),
+    ];
+    (spec, values, note)
+}
+
+/// Formats a rich plain-text rep card inspection (task + metrics + live rubric) for the viewer modal.
+pub fn format_rep_inspection(
+    rep_id: &str,
+    task: &Value,
+    metrics: Option<&Value>,
+    rubric: &Value,
+    server_url: &str,
+) -> String {
+    let mut out = String::new();
+    let mut p = |s: String| {
+        out.push_str(&s);
+        out.push('\n');
+    };
+    p(format!("Rep Card: {rep_id}"));
+    p(format!("Exercise: {}   Split: {}   Person: {}", task.get("exercise_id").and_then(Value::as_str).unwrap_or("-"), task.get("split").and_then(Value::as_str).unwrap_or("-"), task.get("person_id").and_then(Value::as_str).unwrap_or("-")));
+    let seg_kind = task.get("segment_kind").and_then(Value::as_str).unwrap_or("-");
+    let profile_mode = rubric.pointer("/segmentation/mode").and_then(Value::as_str).unwrap_or("-");
+    p(format!("Segment kind: {seg_kind}   ·   Profile segmentation: {profile_mode}"));
+    let rep = task.get("rep").unwrap_or(&Value::Null);
+    p(format!("Window: {} ms .. {} ms (peak {} ms)  ·  primary {}: {}°..{}°",
+        rep.get("start_ms").and_then(Value::as_u64).unwrap_or(0),
+        rep.get("end_ms").and_then(Value::as_u64).unwrap_or(0),
+        rep.get("peak_ms").and_then(Value::as_u64).unwrap_or(0),
+        rep.get("primary_signal").and_then(Value::as_str).unwrap_or("-"),
+        rep.get("primary_min_deg").and_then(Value::as_f64).unwrap_or(0.0),
+        rep.get("primary_max_deg").and_then(Value::as_f64).unwrap_or(0.0),
+    ));
+    p(format!("Card SHA-256: {}", task.get("card_sha256").and_then(Value::as_str).unwrap_or("-")));
+    if let Some(warnings) = task.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
+        p(format!("Warnings: {:?}", warnings));
+    }
+    p("".to_string());
+    let base = format!("{}/api/label-tasks/{}/files", server_url.trim_end_matches('/'), encode_path_segment(rep_id));
+    p("Visual evidence (open in GUI/browser or press Download Card File):".to_string());
+    p(format!("  grid:  {base}/grid.png"));
+    p(format!("  chart: {base}/chart.png"));
+
+    if let Some(m) = metrics {
+        p("".to_string());
+        p("Metrics (metrics.json):".to_string());
+        if let Some(metrics_inner) = m.get("metrics") {
+            p(format!("  duration_ms: {}", metrics_inner.get("duration_ms").and_then(Value::as_u64).unwrap_or(0)));
+            p(format!("  descent/ascent ms: {} / {}", metrics_inner.get("descent_ms").and_then(Value::as_u64).unwrap_or(0), metrics_inner.get("ascent_ms").and_then(Value::as_u64).unwrap_or(0)));
+            p(format!("  low_confidence_fraction: {:.3}", metrics_inner.get("low_confidence_fraction").and_then(Value::as_f64).unwrap_or(0.0)));
+            if let Some(pa) = metrics_inner.get("per_angle").and_then(Value::as_object) {
+                p("  Joint angles (min / max / range °):".to_string());
+                for (k, v) in pa {
+                    p(format!("    {k:<24} {:.1} / {:.1} / {:.1}",
+                        v.get("min").and_then(Value::as_f64).unwrap_or(0.0),
+                        v.get("max").and_then(Value::as_f64).unwrap_or(0.0),
+                        v.get("range").and_then(Value::as_f64).unwrap_or(0.0),
+                    ));
+                }
+            }
+        }
+        if let Some(kfs) = m.get("keyframes").and_then(Value::as_array) {
+            p("  Keyframe tiles:".to_string());
+            for k in kfs {
+                p(format!("    tile {:>2}: frame {:>4} @ {:>6} ms  ({})",
+                    k.get("tile").and_then(Value::as_u64).unwrap_or(0),
+                    k.get("frame_index").and_then(Value::as_u64).unwrap_or(0),
+                    k.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0),
+                    k.get("phase").and_then(Value::as_str).unwrap_or("-"),
+                ));
+            }
+        }
+    }
+
+    p("".to_string());
+    p(format!("Rubric {} (version {}):", rubric.get("exercise_id").and_then(Value::as_str).unwrap_or(""), rubric.get("rubric_version").and_then(Value::as_str).unwrap_or("")));
+    if let Some(code_faults) = task.pointer("/rubric/code_faults").and_then(Value::as_array) {
+        p("  Code-measured results on this card:".to_string());
+        for cf in code_faults {
+            p(format!("    [{}] {} — {}",
+                cf.get("verdict").and_then(Value::as_str).unwrap_or("-"),
+                cf.get("fault_id").and_then(Value::as_str).unwrap_or("-"),
+                clean_line(cf.get("reason").and_then(Value::as_str).unwrap_or("")),
+            ));
+        }
+    }
+    if let Some(faults) = rubric.get("faults").and_then(Value::as_array) {
+        p("  Fault checklist:".to_string());
+        for f in faults {
+            let by = f.get("decided_by").and_then(Value::as_str).unwrap_or("?");
+            let on = f.get("auto_label_enabled").and_then(Value::as_bool).unwrap_or(true);
+            p(format!("    {:<20} [{}] {} — {}",
+                f.get("id").and_then(Value::as_str).unwrap_or(""),
+                by,
+                if on { "enabled " } else { "DISABLED" },
+                clean_line(f.get("title").and_then(Value::as_str).unwrap_or("")),
+            ));
+        }
+    }
+    out
+}
+
+/// Ready-to-paste AI-agent handoff prompt for the current screen (Desktop's `Ask AI agent` in TUI).
+pub fn build_agent_handoff_markdown(route: TuiRoute, pipeline: &Value, server_url: &str) -> String {
+    let next = pipeline.get("next_action").unwrap_or(&Value::Null);
+    let next_reason = next.get("explanation").and_then(Value::as_str).unwrap_or("Inspect pipeline_status first.");
+    let next_cmd = next.get("command").and_then(Value::as_str).unwrap_or("motions status");
+    let next_tool = next.get("mcp_tool").and_then(Value::as_str).unwrap_or("pipeline_status");
+
+    let (focus_line, tools_line) = match route {
+        TuiRoute::Train(TrainView::Overview) => (
+            "Help me run the 8-step motions-lab training pipeline from where it stands now.".to_string(),
+            "pipeline_status, server_health, models_download, dataset_import, videos_import, extract_dots, splits_auto, reps_propose, label_next_task, label_submit, label_autolabel, train_start, bundle_verify, bundle_load".to_string(),
+        ),
+        TuiRoute::Train(v) => {
+            let step_id = v.step_id().unwrap_or("overview");
+            let tools = match v.step_number() {
+                1 => "models_catalog, models_list, models_download, models_register, models_use".to_string(),
+                2 => "videos_list, videos_import, dataset_import, videos_update, videos_delete".to_string(),
+                3 => "extract_dots, videos_dots_summary, jobs_list, jobs_wait, jobs_cancel".to_string(),
+                4 => "splits_auto, splits_lock, videos_list, videos_update".to_string(),
+                5 => "reps_propose, reps_list, reps_inspect, jobs_list, jobs_wait".to_string(),
+                6 => "label_summary, label_next_task, label_submit, label_release, reps_inspect, label_autolabel, label_disputed, label_resolve, rubrics_get, rubrics_set_fault, label_calibrate".to_string(),
+                7 => "pipeline_status, server_health, train_start, jobs_wait, jobs_get, jobs_cancel, runs_list, runs_get, runs_promote, runs_delete, benchmark_get".to_string(),
+                _ => "bundle_verify, bundle_load, runs_list, runs_promote, benchmark_get".to_string(),
+            };
+            (format!("Help me work on Training Step {} ({}, step_id `{step_id}`).", v.step_number(), v.title()), tools)
+        }
+        TuiRoute::Testing => (
+            "Help me evaluate local movement clips in the isolated Testing sandbox (clips must never enter Training).".to_string(),
+            "testing_videos_list, testing_videos_import (extract=true), testing_videos_extract, testing_videos_evaluate (engine 'onnx' or 'baseline'), testing_videos_delete, bundle_verify, bundle_load".to_string(),
+        ),
+        TuiRoute::Settings(sv) => (
+            format!("Help me configure motions-lab in Settings › {}.", sv.label()),
+            "settings_get, settings_schema, settings_set (dry_run first), server_health, environment_setup_python, models_list, models_use, models_download, updates_status, updates_check, updates_prefs".to_string(),
+        ),
+        TuiRoute::Activity => (
+            "Help me inspect and manage background jobs and recent agent activity.".to_string(),
+            "jobs_list, jobs_get, jobs_wait, jobs_cancel, agent_log, pipeline_status".to_string(),
+        ),
+    };
+
+    format!(
+        "# motions-lab Agent Handoff — {}\n\n\
+         Copy the prompt block below and paste it to your MCP-connected AI agent.\n\n\
+         --- BEGIN PROMPT ---\n\
+         {focus_line}\n\n\
+         Workbench HTTP MCP endpoint: {server_url}/mcp\n\
+         Relevant MCP tools: {tools_line}\n\n\
+         Current pipeline state (from GET /api/pipeline/status):\n\
+         - Recommended next action: {next_reason}\n\
+         - Recommended MCP tool: {next_tool}\n\
+         - Recommended CLI equivalent: {next_cmd}\n\n\
+         Guardrails:\n\
+         - Read `motions_guide` (topic `overview` or `quickstart`) if you are new to motions-lab.\n\
+         - Video never leaves this machine. Keep person-level train/val/test splits strict (`person_id` never shared across splits).\n\
+         - Never fall back silently to Angle Rules when a trained ONNX model is requested; report missing bundle clearly.\n\
+         - Confirm with me before irreversible steps (`splits_lock`, `train_start`, `videos_delete`, `labels_delete`, `runs_promote`, `runs_delete`, `label_calibrate` with apply=true).\n\
+         - Prefer `wait: false` on slow jobs and track them with `jobs_wait` / `jobs_get`.\n\
+         --- END PROMPT ---\n",
+        route.title(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Action execution on the background worker thread
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone)]
 pub struct ActionOutcome {
     pub id: ActionId,
@@ -1190,6 +2238,178 @@ pub struct ActionOutcome {
     pub viewer_title: Option<String>,
     pub refresh_needed: bool,
     pub switch_tab: Option<TuiTab>,
+    pub switch_route: Option<TuiRoute>,
+    pub next_form: Option<Box<NextFormData>>,
+}
+
+fn outcome_ok(summary: String, detail: Option<Value>, refresh: bool) -> ActionOutcome {
+    ActionOutcome {
+        id: ActionId::RefreshStatus,
+        ok: true,
+        summary,
+        detail_json: detail,
+        viewer_title: None,
+        refresh_needed: refresh,
+        switch_tab: None,
+        switch_route: None,
+        next_form: None,
+    }
+}
+
+/// Converts an optional lease query from `LabelNext` into the dynamic per-fault form.
+fn label_submit_form_outcome(
+    action_id: ActionId,
+    client: &Client,
+    rep_id: &str,
+    model_hint: &str,
+    lease: Option<&Value>,
+    route_on_open: Option<TuiRoute>,
+) -> ActionOutcome {
+    let base = format!("/api/label-tasks/{}/files", encode_path_segment(rep_id));
+    let task = match client.get(&format!("{base}/task.json")) {
+        Ok(t) => t,
+        Err(e) => return err_outcome(action_id, err_text(&e)),
+    };
+    let metrics = client.get(&format!("{base}/metrics.json")).ok();
+    let exercise = task.get("exercise_id").and_then(Value::as_str).unwrap_or("");
+    let live_rubric = if !exercise.is_empty() {
+        client.get(&format!("/api/rubrics/{}", encode_path_segment(exercise))).ok()
+    } else {
+        None
+    };
+    let rubric = live_rubric
+        .or_else(|| task.get("rubric").cloned().filter(|r| r.get("faults").and_then(Value::as_array).is_some()))
+        .unwrap_or_else(|| json!({ "faults": [], "rubric_version": "", "exercise_id": exercise }));
+
+    let model = if model_hint.trim().is_empty() { "human:tui" } else { model_hint.trim() };
+    let nf = build_label_submit_form(rep_id, model, &task, metrics.as_ref(), &rubric, lease);
+    ActionOutcome {
+        id: action_id,
+        ok: true,
+        summary: format!("Loaded {rep_id} for labeling — fill verdicts and press Enter."),
+        detail_json: None,
+        viewer_title: None,
+        refresh_needed: false,
+        switch_tab: None,
+        switch_route: route_on_open,
+        next_form: Some(Box::new(nf)),
+    }
+}
+
+fn err_outcome(id: ActionId, msg: String) -> ActionOutcome {
+    ActionOutcome {
+        id,
+        ok: false,
+        summary: msg,
+        detail_json: None,
+        viewer_title: None,
+        refresh_needed: false,
+        switch_tab: None,
+        switch_route: None,
+        next_form: None,
+    }
+}
+
+fn err_text(e: &ClientError) -> String {
+    let j = e.to_json();
+    let msg = j.get("error").and_then(Value::as_str).unwrap_or("request failed");
+    let status = j.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status > 0 {
+        format!("{msg} (HTTP {status})")
+    } else {
+        msg.to_string()
+    }
+}
+
+fn format_settings_schema_text(schema: &[Value]) -> String {
+    let mut out = String::from("Editable Workbench Settings Schema (GET /api/settings/schema)\n\n");
+    for entry in schema {
+        let key = entry.get("key").and_then(Value::as_str).unwrap_or("?");
+        let ty = entry.get("type").and_then(Value::as_str).unwrap_or("?");
+        let min_s = entry.get("min").filter(|v| !v.is_null()).map(|v| v.to_string()).unwrap_or("-inf".into());
+        let max_s = entry.get("max").filter(|v| !v.is_null()).map(|v| v.to_string()).unwrap_or("+inf".into());
+        let def = entry.get("default").map(|v| v.to_string()).unwrap_or_default();
+        let desc = entry.get("description").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!("• {key} ({ty}, {min_s}..{max_s}, default={def})\n  {desc}\n"));
+        if let Some(opts) = entry.get("options").and_then(Value::as_array) {
+            let names: Vec<&str> = opts.iter().filter_map(Value::as_str).collect();
+            out.push_str(&format!("  options: {}\n", names.join(" | ")));
+        }
+    }
+    out
+}
+
+fn format_rubric_text(r: &Value) -> String {
+    let mut out = String::new();
+    let mode = r
+        .pointer("/segmentation/mode")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let contract = r
+        .get("profile_contract")
+        .and_then(Value::as_u64)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "-".into());
+    let source = r.get("source").and_then(Value::as_str).unwrap_or("-");
+    out.push_str(&format!(
+        "Rubric: {} (v{}) — {}\n{}\nSegmentation: {mode} · profile_contract: {contract} · source: {source}\n\nFaults (ID | decider | auto_label | title):\n",
+        r.get("exercise_id").and_then(Value::as_str).unwrap_or("-"),
+        r.get("rubric_version").and_then(Value::as_str).unwrap_or("-"),
+        r.get("title").and_then(Value::as_str).unwrap_or("-"),
+        r.get("summary").and_then(Value::as_str).unwrap_or(""),
+    ));
+    if let Some(faults) = r.get("faults").and_then(Value::as_array) {
+        for f in faults {
+            let on = f.get("auto_label_enabled").and_then(Value::as_bool).unwrap_or(true);
+            out.push_str(&format!(
+                "\n• {}  [{}]  auto_label={}  {}",
+                f.get("id").and_then(Value::as_str).unwrap_or("-"),
+                f.get("decided_by").and_then(Value::as_str).unwrap_or("-"),
+                if on { "on" } else { "off" },
+                f.get("title").and_then(Value::as_str).unwrap_or("-"),
+            ));
+            let desc = f.get("description").and_then(Value::as_str).unwrap_or("");
+            if !desc.trim().is_empty() {
+                out.push_str(&format!("\n    {}", clean_line(desc)));
+            }
+        }
+    }
+    out
+}
+
+fn format_agent_log_text(v: &Value) -> String {
+    let arr = v.as_array().cloned().unwrap_or_else(|| v.get("entries").and_then(Value::as_array).cloned().unwrap_or_default());
+    let mut out = format!("Agent Audit Log ({} entries, newest first)\n\n", arr.len());
+    for e in arr.iter().take(200) {
+        let actor = e.get("actor").and_then(Value::as_str).unwrap_or("-");
+        let method = e.get("method").and_then(Value::as_str).unwrap_or("");
+        let path = e.get("path").and_then(Value::as_str).unwrap_or("");
+        let status = e.get("status").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+        let summary = e.get("summary").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!("• [{status}] {actor}  {method} {path}  {summary}\n"));
+    }
+    out
+}
+
+fn local_mcp_clients_fallback(server_url: &str) -> Value {
+    let env = mcp_install::PlatformEnv::current();
+    let clients = mcp_install::list_client_statuses_for_server(&env, Some(server_url));
+    let detected = clients.iter().filter(|c| c.detected).count();
+    let installed = clients.iter().filter(|c| c.installed).count();
+    let unhealthy = clients.iter().filter(|c| c.installed && !c.healthy).count();
+    json!({
+        "os": env.os,
+        "motions_bin": mcp_install::resolve_motions_binary(),
+        "cli_available": true,
+        "default_transport": "stdio",
+        "server_url": server_url,
+        "mcp_http_url": format!("{}/mcp", server_url.trim_end_matches('/')),
+        "detected_count": detected,
+        "installed_count": installed,
+        "unhealthy_count": unhealthy,
+        "clients": clients,
+        "offline_local": true,
+    })
 }
 
 /// Executes one action against the server or local helpers.
@@ -1200,23 +2420,16 @@ pub fn execute_action(
     id: ActionId,
     values: &BTreeMap<String, String>,
 ) -> ActionOutcome {
-    let ok_msg = |summary: String, detail: Option<Value>, refresh: bool| ActionOutcome {
-        id,
-        ok: true,
-        summary,
-        detail_json: detail,
-        viewer_title: None,
-        refresh_needed: refresh,
-        switch_tab: None,
+    let ok_msg = |summary: String, detail: Option<Value>, refresh: bool| {
+        let mut o = outcome_ok(summary, detail, refresh);
+        o.id = id;
+        o
     };
-    let ok_view = |title: &'static str, summary: String, detail: Value| ActionOutcome {
-        id,
-        ok: true,
-        summary,
-        detail_json: Some(detail),
-        viewer_title: Some(title.to_string()),
-        refresh_needed: false,
-        switch_tab: None,
+    let ok_view = |title: &'static str, summary: String, detail: Value| {
+        let mut o = outcome_ok(summary, Some(detail), false);
+        o.id = id;
+        o.viewer_title = Some(title.to_string());
+        o
     };
     let err_msg = |msg: String| ActionOutcome {
         id,
@@ -1226,13 +2439,22 @@ pub fn execute_action(
         viewer_title: None,
         refresh_needed: false,
         switch_tab: None,
+        switch_route: None,
+        next_form: None,
     };
+    if let Err(msg) = validate_form_values(&get_action_for_values(id, values), values) {
+        return err_msg(msg);
+    }
 
     match id {
         ActionId::RefreshStatus => ok_msg("Refreshed workspace state.".into(), None, true),
         ActionId::ShowHealth => match client.get("/api/health") {
             Ok(v) => ok_view("Server Health", "Loaded /api/health.".into(), v),
-            Err(e) => err_msg(e.to_json()["error"].as_str().unwrap_or("health failed").to_string()),
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::ProjectIndex => match client.get("/api/index") {
+            Ok(v) => ok_view("Project Index", "Loaded project_index.json.".into(), v),
+            Err(e) => err_msg(err_text(&e)),
         },
         ActionId::OpenGui => {
             let desktop = autostart::find_desktop_app();
@@ -1248,38 +2470,51 @@ pub fn execute_action(
         }
         ActionId::OpenBrowser => {
             let view = val(values, "view");
-            let url = if view.is_empty() {
-                server_url.to_string()
-            } else {
-                format!("{}/#{view}", server_url.trim_end_matches('/'))
-            };
+            let url = if view.is_empty() { server_url.to_string() } else { format!("{}/#{view}", server_url.trim_end_matches('/')) };
             if crate::open_url_in_browser(&url) {
                 ok_msg(format!("Opened {url} in browser."), None, false)
             } else {
                 err_msg(format!("Could not launch browser. Open {url}"))
             }
         }
+        ActionId::AskAgent => {
+            let route_name = val(values, "_ctx_route");
+            let route = TuiRoute::from_name(route_name).unwrap_or(TuiRoute::Train(TrainView::Overview));
+            match client.get("/api/pipeline/status") {
+                Ok(p) => {
+                    let md = build_agent_handoff_markdown(route, &p, server_url);
+                    ok_view("AI Agent Handoff Prompt", "Ready-to-copy AI agent prompt prepared.".into(), Value::String(md))
+                }
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+        ActionId::AgentLog => {
+            let limit = val(values, "limit").parse::<usize>().unwrap_or(50);
+            match client.get_with_query("/api/agent-log", &[("limit", &limit.to_string())]) {
+                Ok(v) => ok_view("Agent Audit Log", "Loaded agent audit log.".into(), Value::String(format_agent_log_text(&v))),
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+
+        // Step 1 · Models
         ActionId::ModelDownload => {
             let cid = val(values, "catalog_id");
-            match client.post("/api/models/download", &json!({ "model_id": cid })) {
-                Ok(v) => ActionOutcome {
-                    id,
-                    ok: true,
-                    summary: format!("Started download job for {cid}."),
-                    detail_json: Some(v),
-                    viewer_title: None,
-                    refresh_needed: true,
-                    switch_tab: Some(TuiTab::Jobs),
-                },
-                Err(e) => err_msg(err_text(&e)),
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post("/api/models/download", &json!({ "model_id": cid })), wait, 3600) {
+                (motions_workbench::ExitClass::Success, v) => {
+                    let msg = if wait {
+                        format!("Seeing model {cid} download finished.")
+                    } else {
+                        format!("Started seeing model download for {cid} — watch live job strip (cancels via Activity).")
+                    };
+                    ok_msg(msg, Some(v), true)
+                }
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Model download failed.").to_string()),
             }
         }
         ActionId::ModelRegister => {
             let mid = val(values, "model_id");
             let lp = val(values, "local_path");
-            if mid.is_empty() || lp.is_empty() {
-                return err_msg("Model ID and ONNX file path are required.".into());
-            }
             let name = if val(values, "name").is_empty() { mid } else { val(values, "name") };
             let mut body = json!({
                 "model_id": mid,
@@ -1289,6 +2524,9 @@ pub fn execute_action(
                 "licence": if val(values, "licence").is_empty() { "Apache-2.0" } else { val(values, "licence") },
                 "commercial_ok": is_true(values, "commercial_ok"),
             });
+            if !val(values, "expected_sha256").is_empty() {
+                body["expected_sha256"] = json!(val(values, "expected_sha256"));
+            }
             if !val(values, "output_format").is_empty() {
                 body["output_format"] = json!(val(values, "output_format"));
             }
@@ -1302,18 +2540,45 @@ pub fn execute_action(
                     _ => return err_msg("Input shape must be 4 comma-separated integers (e.g. 1,192,192,3).".into()),
                 }
             }
+            if !val(values, "joint_map").is_empty() {
+                match crate::parse_joint_map_arg(val(values, "joint_map")) {
+                    Ok(v) => body["joint_map"] = v,
+                    Err(e) => return err_msg(e),
+                }
+            }
+            if !val(values, "source_keypoint_count").is_empty() {
+                match val(values, "source_keypoint_count").parse::<usize>() {
+                    Ok(n) if n >= 1 => body["source_keypoint_count"] = json!(n),
+                    _ => return err_msg("source_keypoint_count must be an integer >= 1.".into()),
+                }
+            }
             match client.post("/api/models/register", &body) {
-                Ok(v) => ok_msg(format!("Registered seeing model {mid}."), Some(v), true),
+                Ok(v) => ok_msg(format!("Registered seeing model {mid} and set it active."), Some(v), true),
                 Err(e) => err_msg(err_text(&e)),
             }
         }
-        ActionId::ModelUse => {
-            let mid = val(values, "model_id");
-            match client.put("/api/models/active", &json!({ "model_id": mid })) {
-                Ok(v) => ok_msg(format!("Active seeing model set to {mid}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
+        ActionId::ModelUse => match client.put("/api/models/active", &json!({ "model_id": val(values, "model_id") })) {
+            Ok(v) => ok_msg(format!("Active seeing model set to {}.", val(values, "model_id")), Some(v), true),
+            Err(e) => err_msg(err_text(&e)),
+        },
+
+        ActionId::Shootout => {
+            let clips: Vec<PathBuf> = val(values, "clips").split(',').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+            let models: Vec<PathBuf> = val(values, "pose_models").split(',').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+            if clips.is_empty() || models.is_empty() {
+                return err_msg("Shootout needs at least one clip path and one pose ONNX path (comma-separated).".into());
+            }
+            let max_frames = if val(values, "max_frames").is_empty() { None } else { val(values, "max_frames").parse::<usize>().ok() };
+            let out_path = if val(values, "out").is_empty() { None } else { Some(PathBuf::from(val(values, "out"))) };
+            let (cls, v) = crate::run_local_shootout(&clips, &models, out_path.as_deref(), max_frames);
+            if cls == motions_workbench::ExitClass::Success {
+                ok_view("Seeing-Model Shootout Results", "Shootout completed.".into(), v)
+            } else {
+                err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Shootout failed — see JSON output.").to_string())
             }
         }
+
+        // Step 2 · Videos
         ActionId::VideosImport => {
             let mut body = json!({
                 "path": val(values, "path"),
@@ -1321,6 +2586,7 @@ pub fn execute_action(
                 "exercise_id": val(values, "exercise_id"),
                 "is_reference": is_true(values, "is_reference"),
                 "commercial_ok": is_true(values, "commercial_ok"),
+                "skip_existing": is_true(values, "skip_existing"),
             });
             for k in ["camera_view", "dataset", "licence"] {
                 if !val(values, k).is_empty() {
@@ -1328,44 +2594,72 @@ pub fn execute_action(
                 }
             }
             match client.post("/api/videos/import", &body) {
-                Ok(v) => ok_msg(format!("Imported {}.", v["video_id"].as_str().unwrap_or("video")), Some(v), true),
+                Ok(v) => {
+                    if v.get("skipped").and_then(Value::as_bool) == Some(true) {
+                        ok_msg("Path already imported — skipped cleanly.".into(), Some(v), true)
+                    } else {
+                        ok_msg(format!("Imported {}.", v["video_id"].as_str().unwrap_or("video")), Some(v), true)
+                    }
+                }
                 Err(e) => err_msg(err_text(&e)),
             }
         }
         ActionId::DatasetImport => {
             let manifest = val(values, "manifest");
-            match client.post("/api/datasets/import", &json!({ "manifest_path": manifest })) {
-                Ok(v) => ok_view("Dataset Import Result", "Imported dataset manifest.".into(), v),
-                Err(e) => err_msg(err_text(&e)),
+            let skip_missing = is_true(values, "skip_missing");
+            match client.post("/api/datasets/import", &json!({ "manifest_path": manifest, "skip_missing": skip_missing })) {
+                Ok(v) => {
+                    let count = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.len()).or_else(|| v.get(k).and_then(Value::as_u64).map(|n| n as usize)).unwrap_or(0);
+                    let mut o = ok_view(
+                        "Dataset Import Result",
+                        format!("Dataset import: {} imported, {} already present skipped, {} missing skipped.", count("imported"), count("skipped"), count("skipped_missing")),
+                        v,
+                    );
+                    o.refresh_needed = true;
+                    o
+                }
+                Err(e) => {
+                    let mut o = err_msg(err_text(&e));
+                    o.detail_json = Some(e.to_json());
+                    o
+                }
             }
         }
         ActionId::VideosUpdate => {
             let vid = val(values, "id");
             let mut body = Map::new();
-            for k in ["person_id", "exercise_id", "split", "camera_view", "licence"] {
+            for k in ["person_id", "exercise_id", "split", "camera_view", "dataset", "licence"] {
                 if !val(values, k).is_empty() {
                     body.insert(k.to_string(), json!(val(values, k)));
                 }
             }
-            if values.contains_key("is_reference") {
-                body.insert("is_reference".to_string(), json!(is_true(values, "is_reference")));
+            let tags = crate::parse_csv_tags(val(values, "tags"));
+            if !tags.is_empty() {
+                body.insert("tags".to_string(), json!(tags));
+            }
+            for k in ["is_reference", "commercial_ok"] {
+                let v = val(values, k);
+                if v == "true" || v == "false" {
+                    body.insert(k.to_string(), json!(v == "true"));
+                }
+            }
+            if body.is_empty() {
+                return err_msg("No fields to update — change at least one field away from blank/keep.".into());
             }
             match client.patch(&format!("/api/videos/{}", encode_path_segment(vid)), &Value::Object(body)) {
                 Ok(v) => ok_msg(format!("Updated video {vid}."), Some(v), true),
                 Err(e) => err_msg(err_text(&e)),
             }
         }
-        ActionId::VideosDelete => {
-            let vid = val(values, "id");
-            match client.delete(&format!("/api/videos/{}", encode_path_segment(vid))) {
-                Ok(v) => ok_msg(format!("Deleted video {vid}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
-            }
-        }
+        ActionId::VideosDelete => match client.delete(&format!("/api/videos/{}", encode_path_segment(val(values, "id")))) {
+            Ok(v) => ok_msg(format!("Deleted video {}.", val(values, "id")), Some(v), true),
+            Err(e) => err_msg(err_text(&e)),
+        },
+
+        // Step 3 · Body Dots
         ActionId::VideosDotsSummary => {
-            let vid = val(values, "id");
-            match client.get(&format!("/api/videos/{}/dots/summary", encode_path_segment(vid))) {
-                Ok(v) => ok_view("Dot Table Summary", format!("Loaded dots summary for {vid}."), v),
+            match client.get(&format!("/api/videos/{}/dots/summary", encode_path_segment(val(values, "id")))) {
+                Ok(v) => ok_view("Dot Table Summary", format!("Loaded dots summary for {}.", val(values, "id")), v),
                 Err(e) => err_msg(err_text(&e)),
             }
         }
@@ -1379,40 +2673,58 @@ pub fn execute_action(
             if !ids.is_empty() {
                 body.insert("video_ids".to_string(), json!(ids));
             }
+            if !val(values, "pose_model_path").is_empty() {
+                body.insert("pose_model_path".to_string(), json!(val(values, "pose_model_path")));
+            }
+            if !val(values, "pose_model_id").is_empty() {
+                body.insert("pose_model_id".to_string(), json!(val(values, "pose_model_id")));
+            }
+            if is_true(values, "reextract_mismatched") {
+                body.insert("reextract_mismatched".to_string(), json!(true));
+            }
             if is_true(values, "skip_existing") {
                 body.insert("skip_existing".to_string(), json!(true));
             }
-            match client.post("/api/jobs/extract", &Value::Object(body)) {
-                Ok(v) => ActionOutcome {
-                    id,
-                    ok: true,
-                    summary: "Started body-dot extraction job.".into(),
-                    detail_json: Some(v),
-                    viewer_title: None,
-                    refresh_needed: true,
-                    switch_tab: Some(TuiTab::Jobs),
-                },
-                Err(e) => err_msg(err_text(&e)),
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post("/api/jobs/extract", &Value::Object(body)), wait, 3600) {
+                (motions_workbench::ExitClass::Success, v) => ok_msg(
+                    if wait { "Body-dot extraction finished.".into() } else { "Started body-dot extraction job (staying on this screen — see live job bar).".into() },
+                    Some(v), true,
+                ),
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Extraction failed.").to_string()),
             }
         }
+        ActionId::DotsImport => {
+            let video_id = val(values, "video_id");
+            let file = PathBuf::from(val(values, "file"));
+            let wait = is_true(values, "wait");
+            let (cls, v) = crate::run_dots_import(client, video_id, &file, wait, 3600);
+            if cls == motions_workbench::ExitClass::Success {
+                ok_msg(
+                    if wait { "External landmarks imported.".into() } else { "Started landmark import job (see live job bar).".into() },
+                    Some(v), true,
+                )
+            } else {
+                err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Landmark import failed.").to_string())
+            }
+        }
+
+        // Step 4 · Splits
         ActionId::SplitsAuto => {
             let mut body = Map::new();
-            if !val(values, "train_ratio").is_empty() {
-                match val(values, "train_ratio").parse::<f32>() {
-                    Ok(n) => { body.insert("train_ratio".to_string(), json!(n)); }
-                    Err(_) => return err_msg("Invalid train_ratio number.".into()),
-                }
-            }
-            if !val(values, "val_ratio").is_empty() {
-                match val(values, "val_ratio").parse::<f32>() {
-                    Ok(n) => { body.insert("val_ratio".to_string(), json!(n)); }
-                    Err(_) => return err_msg("Invalid val_ratio number.".into()),
-                }
-            }
-            if !val(values, "seed").is_empty() {
-                match val(values, "seed").parse::<u64>() {
-                    Ok(n) => { body.insert("seed".to_string(), json!(n)); }
-                    Err(_) => return err_msg("Invalid seed integer.".into()),
+            for (k, is_float) in [("train_ratio", true), ("val_ratio", true), ("seed", false)] {
+                if !val(values, k).is_empty() {
+                    if is_float {
+                        match val(values, k).parse::<f32>() {
+                            Ok(n) if n.is_finite() => { body.insert(k.to_string(), json!(n)); }
+                            _ => return err_msg(format!("Invalid {k} number.")),
+                        }
+                    } else {
+                        match val(values, k).parse::<u64>() {
+                            Ok(n) => { body.insert(k.to_string(), json!(n)); }
+                            Err(_) => return err_msg(format!("Invalid {k} integer.")),
+                        }
+                    }
                 }
             }
             match client.post("/api/splits/auto", &Value::Object(body)) {
@@ -1424,10 +2736,21 @@ pub fn execute_action(
             Ok(v) => ok_msg("Locked test split.".into(), Some(v), true),
             Err(e) => err_msg(err_text(&e)),
         },
+
+        // Step 5 · Rep Cards
         ActionId::RepsPropose => {
             let mut body = Map::new();
             if !val(values, "video_id").is_empty() {
                 body.insert("video_id".to_string(), json!(val(values, "video_id")));
+            }
+            let ids: Vec<String> = val(values, "video_ids")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !ids.is_empty() {
+                body.insert("video_ids".to_string(), json!(ids));
             }
             if !val(values, "keyframes").is_empty() {
                 match val(values, "keyframes").parse::<usize>() {
@@ -1435,33 +2758,332 @@ pub fn execute_action(
                     Err(_) => return err_msg("Keyframes must be an integer between 5 and 12.".into()),
                 }
             }
+            for (key, label) in [("segmentation", "segmentation"), ("intervals", "intervals")] {
+                let raw = val(values, key);
+                if raw.is_empty() {
+                    continue;
+                }
+                match crate::parse_json_or_at_file(raw, label) {
+                    Ok(v @ Value::Object(_)) => { body.insert(key.to_string(), v); }
+                    Ok(_) => return err_msg(format!("{label} must be a JSON object.")),
+                    Err(e) => return err_msg(e),
+                }
+            }
             body.insert("overwrite".to_string(), json!(is_true(values, "overwrite")));
-            match client.post("/api/jobs/reps", &Value::Object(body)) {
-                Ok(v) => ActionOutcome {
-                    id,
-                    ok: true,
-                    summary: "Started rep task-card job.".into(),
-                    detail_json: Some(v),
-                    viewer_title: None,
-                    refresh_needed: true,
-                    switch_tab: Some(TuiTab::Jobs),
-                },
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post("/api/jobs/reps", &Value::Object(body)), wait, 3600) {
+                (motions_workbench::ExitClass::Success, v) => ok_msg(
+                    if wait { "Rep task-card proposal finished.".into() } else { "Started rep task-card job (watch live job strip; press r or auto-refresh to update cards).".into() },
+                    Some(v), true,
+                ),
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Rep proposal failed.").to_string()),
+            }
+        }
+        ActionId::RepsList => {
+            let limit_s = val(values, "limit").parse::<usize>().unwrap_or(50).to_string();
+            let mut q: Vec<(&str, &str)> = vec![("limit", limit_s.as_str())];
+            for (k, qk) in [("video_id", "video_id"), ("exercise_id", "exercise_id"), ("split", "split")] {
+                let v = val(values, k);
+                if !v.is_empty() {
+                    q.push((qk, v));
+                }
+            }
+            match client.get_with_query("/api/reps", &q) {
+                Ok(v) => ok_view("Rep Task Cards", "Loaded rep task cards.".into(), v),
                 Err(e) => err_msg(err_text(&e)),
             }
         }
         ActionId::RepsInspect => {
             let rid = val(values, "rep_id");
-            let task = match client.get(&format!("/api/label-tasks/{}/files/task.json", encode_path_segment(rid))) {
-                Ok(v) => v,
-                Err(e) => return err_msg(err_text(&e)),
-            };
-            let mut obj = json!({ "rep_id": rid, "task": task });
-            if is_true(values, "include_metrics")
-                && let Ok(m) = client.get(&format!("/api/label-tasks/{}/files/metrics.json", encode_path_segment(rid)))
-            {
-                obj["metrics"] = m;
+            let include_metrics = is_true(values, "include_metrics");
+            let include_signals = is_true(values, "include_signals");
+            let include_labels = is_true(values, "include_labels");
+            if !rid.is_empty() {
+                let q = [
+                    ("include_images", "false".to_string()),
+                    ("include_metrics", include_metrics.to_string()),
+                    ("include_signals", include_signals.to_string()),
+                    ("include_labels", include_labels.to_string()),
+                ];
+                let q: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let resp = match client.get_with_query(&format!("/api/reps/{}", encode_path_segment(rid)), &q) {
+                    Ok(v) => v,
+                    Err(e) => return err_msg(err_text(&e)),
+                };
+                let task = resp.get("task").cloned().unwrap_or(Value::Null);
+                let metrics = if include_metrics { resp.get("metrics").cloned() } else { None };
+                let exercise = task.get("exercise_id").and_then(Value::as_str).unwrap_or("");
+                let rubric = client.get(&format!("/api/rubrics/{}", encode_path_segment(exercise))).ok()
+                    .or_else(|| resp.get("rubric").cloned().filter(|v| !v.is_null()))
+                    .or_else(|| task.get("rubric").cloned())
+                    .unwrap_or(json!({}));
+                let mut text = format_rep_inspection(rid, &task, metrics.as_ref(), &rubric, server_url);
+                if let Some(signals) = resp.get("signals") {
+                    text.push_str(&format!("\nSignals: {}\n", serde_json::to_string_pretty(signals).unwrap_or_default()));
+                }
+                if let Some(labels) = resp.get("labels") {
+                    text.push_str(&format!("\nOverlapping labels: {}\n", serde_json::to_string_pretty(labels).unwrap_or_default()));
+                }
+                ok_view("Rep Card Inspection", format!("Loaded card {rid} (no lease taken)."), Value::String(text))
+            } else {
+                let vid = val(values, "video_id");
+                let start = val(values, "start_ms").parse::<u64>();
+                let end = val(values, "end_ms").parse::<u64>();
+                let (Ok(start_ms), Ok(end_ms)) = (start, end) else {
+                    return err_msg("Interval inspection needs video_id, start_ms and end_ms (integers).".into());
+                };
+                if vid.is_empty() {
+                    return err_msg("Interval inspection needs video_id, start_ms and end_ms.".into());
+                }
+                let mut body = json!({
+                    "video_id": vid,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "inline": false,
+                    "include_signals": include_signals,
+                    "include_labels": include_labels,
+                });
+                if !val(values, "keyframes").is_empty() {
+                    match val(values, "keyframes").parse::<usize>() {
+                        Ok(n) => body["keyframes"] = json!(n),
+                        Err(_) => return err_msg("keyframes must be a positive integer.".into()),
+                    }
+                }
+                match client.post("/api/intervals/inspect", &body) {
+                    Ok(v) => ok_view(
+                        "Interval Inspection",
+                        format!("Inspected {vid} {start_ms}–{end_ms} ms (no lease taken)."),
+                        v,
+                    ),
+                    Err(e) => err_msg(err_text(&e)),
+                }
             }
-            ok_view("Rep Card Inspection", format!("Loaded card {rid}."), obj)
+        }
+        ActionId::RepsFile => {
+            let rid = val(values, "rep_id");
+            let name = if val(values, "name").is_empty() { "grid.png" } else { val(values, "name") };
+            let out_str = if val(values, "out").is_empty() {
+                format!("./{rid}/{name}")
+            } else {
+                val(values, "out").to_string()
+            };
+            let out_path = PathBuf::from(&out_str);
+            let path = format!(
+                "/api/label-tasks/{}/files/{}",
+                encode_path_segment(rid),
+                encode_path_segment(name)
+            );
+            match client.download_to_file(&path, &out_path) {
+                Ok(info) => {
+                    let bytes = info.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                    ok_msg(format!("Saved {name} to {out_str} ({bytes} bytes)."), Some(info), false)
+                }
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+
+        ActionId::SignalsCompute => {
+            let video_id = val(values, "video_id");
+            if video_id.is_empty() {
+                return err_msg("Video ID is required for signals compute.".into());
+            }
+            let signals = match crate::parse_json_or_at_file(val(values, "signals"), "signals") {
+                Ok(v @ Value::Array(_)) => v,
+                Ok(_) => return err_msg("signals must be a JSON array of SignalSpec objects.".into()),
+                Err(e) => return err_msg(e),
+            };
+            let mut body = json!({ "video_id": video_id, "signals": signals });
+            if !val(values, "max_points").is_empty() {
+                match val(values, "max_points").parse::<usize>() {
+                    Ok(n) => body["max_points"] = json!(n),
+                    Err(_) => return err_msg("max_points must be a positive integer (1..=1000).".into()),
+                }
+            }
+            if is_true(values, "compare_reference") {
+                body["compare_reference"] = json!(true);
+            }
+            if !val(values, "reference_segment_id").is_empty() {
+                body["reference_segment_id"] = json!(val(values, "reference_segment_id"));
+            }
+            match client.post("/api/signals/compute", &body) {
+                Ok(v) => ok_view("Signal Curves", format!("Computed signal curves for {video_id}."), v),
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+
+        // Step 6 · Labels & Rubrics
+        ActionId::LabelNext => {
+            let model = val(values, "model");
+            if model.is_empty() {
+                return err_msg("Reviewer model name is required for label next.".into());
+            }
+            let mut q: Vec<(&str, &str)> = vec![("model", model)];
+            if !val(values, "exercise_id").is_empty() { q.push(("exercise_id", val(values, "exercise_id"))); }
+            if !val(values, "split").is_empty() { q.push(("split", val(values, "split"))); }
+            let tags_owned = crate::parse_csv_tags(val(values, "tags")).join(",");
+            if !tags_owned.is_empty() { q.push(("tags", tags_owned.as_str())); }
+            match client.get_with_query("/api/label-tasks/next", &q) {
+                Ok(resp) => {
+                    let rid = resp.pointer("/lease/rep_id").and_then(Value::as_str)
+                        .or_else(|| resp.pointer("/task/rep_id").and_then(Value::as_str));
+                    if let Some(rid) = rid {
+                        let lease = resp.get("lease");
+                        let lease_model = lease.and_then(|l| l.get("model")).and_then(Value::as_str).unwrap_or(model);
+                        let mut out = label_submit_form_outcome(id, client, rid, lease_model, lease, Some(TuiRoute::Train(TrainView::Step(6))));
+                        out.refresh_needed = true;
+                        out
+                    } else {
+                        ok_view("Label Queue Empty — Diagnostics", "No leasable rep card right now — see diagnostics.".into(), resp)
+                    }
+                }
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+        ActionId::LabelSubmit => {
+            if values.contains_key("_ctx_faults") || !val(values, "faults_json").is_empty() {
+                let rep_id = val(values, "rep_id");
+                let body = match label_submit_body_from_values(values) {
+                    Ok(b) => b,
+                    Err(msg) => return err_msg(msg),
+                };
+                if values.get("_ctx_faults").is_some()
+                    && let Err(msg) = validate_form_values(&label_submit_base_spec(vec![]), values)
+                {
+                    return err_msg(msg);
+                }
+                match client.post(&format!("/api/label-tasks/{}/submit", encode_path_segment(rep_id)), &body) {
+                    Ok(v) => {
+                        let status = v.get("status").and_then(Value::as_str)
+                            .or_else(|| v.pointer("/label/status").and_then(Value::as_str))
+                            .unwrap_or("submitted");
+                        let contra = v.get("contradictions").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                        let mut msg = format!("Submitted label for {rep_id} → {status}.");
+                        if contra > 0 {
+                            msg.push_str(&format!(" ({contra} code contradiction(s) flagged)"));
+                        }
+                        ok_msg(msg, Some(v), true)
+                    }
+                    Err(e) => {
+                        let j = e.to_json();
+                        let extra = j.get("validation_errors").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str);
+                        let msg = match extra {
+                            Some(first) => format!("{}: {first}", j.get("error").and_then(Value::as_str).unwrap_or("submission rejected")),
+                            None => err_text(&e),
+                        };
+                        err_msg(msg)
+                    }
+                }
+            } else {
+                label_submit_form_outcome(
+                    id,
+                    client,
+                    val(values, "rep_id"),
+                    if val(values, "model").is_empty() { "human:tui" } else { val(values, "model") },
+                    None,
+                    None,
+                )
+            }
+        }
+        ActionId::LabelCreate => {
+            let s = val(values, "start_ms").parse::<u64>();
+            let e = val(values, "end_ms").parse::<u64>();
+            let (Ok(start_ms), Ok(end_ms)) = (s, e) else {
+                return err_msg("start_ms and end_ms must be non-negative integers (milliseconds).".into());
+            };
+            let fj: Vec<String> = val(values, "fault_joints")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let fv_raw = val(values, "fault_verdicts");
+            let status = val(values, "status");
+            let (cls, v) = crate::run_labels_create(
+                client,
+                val(values, "video_id"),
+                Some(val(values, "person_id")),
+                Some(val(values, "exercise_id")),
+                start_ms,
+                end_ms,
+                val(values, "quality"),
+                &fj,
+                (!fv_raw.is_empty()).then_some(fv_raw),
+                val(values, "notes"),
+                (!status.is_empty()).then_some(status),
+            );
+            if cls == motions_workbench::ExitClass::Success {
+                let lid = v.get("label_id").and_then(Value::as_str).unwrap_or("");
+                let st = v.get("status").and_then(Value::as_str).unwrap_or("created");
+                ok_msg(format!("Created {st} label {lid} ({}–{} ms).", start_ms, end_ms), Some(v), true)
+            } else {
+                err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Label creation failed.").to_string())
+            }
+        }
+        ActionId::LabelsTag => {
+            let ids = crate::parse_csv_tags(val(values, "label_ids"));
+            let add = crate::parse_csv_tags(val(values, "add"));
+            let remove = crate::parse_csv_tags(val(values, "remove"));
+            let set = crate::parse_csv_tags(val(values, "set"));
+            let set_opt = (!set.is_empty()).then_some(set.as_slice());
+            let (cls, v) = crate::run_labels_tag(
+                client,
+                &ids,
+                Some(add.as_slice()),
+                Some(remove.as_slice()),
+                set_opt,
+            );
+            if cls == motions_workbench::ExitClass::Success {
+                let updated = v.get("updated").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+                let failed = v.get("errors").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+                let summary = if failed > 0 {
+                    format!("Updated tags on {updated} label(s); {failed} failed — see details.")
+                } else {
+                    format!("Updated tags on {updated} label(s).")
+                };
+                let mut o = ok_msg(summary, Some(v), true);
+                if failed > 0 {
+                    o.ok = false;
+                }
+                o
+            } else {
+                err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Label tag update failed.").to_string())
+            }
+        }
+        ActionId::LabelResolve => {
+            let lid = val(values, "label_id");
+            let mut body = json!({
+                "overall": val(values, "overall"),
+                "status": val(values, "status"),
+            });
+            if !val(values, "notes").is_empty() {
+                body["notes"] = json!(val(values, "notes"));
+            }
+            if !val(values, "fault_verdicts").is_empty() {
+                match crate::parse_fault_verdicts_arg(val(values, "fault_verdicts")) {
+                    Ok(arr) => body["fault_verdicts"] = arr,
+                    Err(msg) => return err_msg(msg),
+                }
+            }
+            match client.post(&format!("/api/labels/{}/resolve", encode_path_segment(lid)), &body) {
+                Ok(v) => ok_msg(format!("Resolved label {lid} as {}.", val(values, "status")), Some(v), true),
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+        ActionId::LabelRelease => {
+            let rid = val(values, "rep_id");
+            let mut body = Map::new();
+            if !val(values, "model").is_empty() {
+                body.insert("model".to_string(), json!(val(values, "model")));
+            }
+            match client.post(&format!("/api/label-tasks/{}/release", encode_path_segment(rid)), &Value::Object(body)) {
+                Ok(v) => {
+                    let rel = v.get("released").and_then(Value::as_bool).unwrap_or(false);
+                    ok_msg(
+                        if rel { format!("Released lease on {rid}.") } else { format!("No matching active lease on {rid} to release.") },
+                        Some(v), true,
+                    )
+                }
+                Err(e) => err_msg(err_text(&e)),
+            }
         }
         ActionId::LabelAutolabel => {
             let mut body = json!({
@@ -1474,67 +3096,51 @@ pub fn execute_action(
                     body[k] = json!(val(values, k));
                 }
             }
-            if !val(values, "max_tasks").is_empty()
-                && let Ok(n) = val(values, "max_tasks").parse::<usize>()
-            {
-                body["max_tasks"] = json!(n);
+            let tags = crate::parse_csv_tags(val(values, "tags"));
+            if !tags.is_empty() {
+                body["tags"] = json!(tags);
             }
-            match client.post("/api/jobs/autolabel", &body) {
-                Ok(v) => ActionOutcome {
-                    id,
-                    ok: true,
-                    summary: "Started batch auto-labeler job.".into(),
-                    detail_json: Some(v),
-                    viewer_title: None,
-                    refresh_needed: true,
-                    switch_tab: Some(TuiTab::Jobs),
-                },
-                Err(e) => err_msg(err_text(&e)),
+            for k in ["max_tasks", "max_retries", "delay_ms"] {
+                if !val(values, k).is_empty() {
+                    match val(values, k).parse::<u64>() {
+                        Ok(n) => body[k] = json!(n),
+                        Err(_) => return err_msg(format!("{k} must be a non-negative integer.")),
+                    }
+                }
             }
-        }
-        ActionId::LabelResolve => {
-            let lid = val(values, "label_id");
-            let mut body = json!({
-                "overall": val(values, "overall"),
-                "status": val(values, "status"),
-            });
-            if !val(values, "notes").is_empty() {
-                body["notes"] = json!(val(values, "notes"));
-            }
-            match client.post(&format!("/api/labels/{}/resolve", encode_path_segment(lid)), &body) {
-                Ok(v) => ok_msg(format!("Resolved label {lid}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
-            }
-        }
-        ActionId::LabelRelease => {
-            let rid = val(values, "rep_id");
-            let mut body = Map::new();
-            if !val(values, "model").is_empty() {
-                body.insert("model".to_string(), json!(val(values, "model")));
-            }
-            match client.post(&format!("/api/label-tasks/{}/release", encode_path_segment(rid)), &Value::Object(body)) {
-                Ok(v) => ok_msg(format!("Released lease on {rid}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post("/api/jobs/autolabel", &body), wait, 3600) {
+                (motions_workbench::ExitClass::Success, v) => ok_msg(
+                    if wait { "Batch auto-labeler finished.".into() } else { "Started batch auto-labeler job.".into() },
+                    Some(v), true,
+                ),
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Auto-label failed.").to_string()),
             }
         }
         ActionId::LabelImportGold => match client.post("/api/labels/gold/import", &json!({ "path": val(values, "file") })) {
-            Ok(v) => ok_msg(format!("Imported {} gold labels.", v["imported"].as_u64().unwrap_or(0)), Some(v), true),
+            Ok(v) => ok_msg(format!("Imported {} gold labels.", v["imported"].as_u64().or_else(|| v.get("imported").and_then(Value::as_array).map(|a| a.len() as u64)).unwrap_or(0)), Some(v), true),
             Err(e) => err_msg(err_text(&e)),
         },
         ActionId::LabelCalibrate => {
-            let mut body = json!({ "apply": is_true(values, "apply") });
+            let apply = is_true(values, "apply");
+            let mut body = json!({ "apply": apply });
             if !val(values, "exercise_id").is_empty() {
                 body["exercise_id"] = json!(val(values, "exercise_id"));
             }
-            if !val(values, "kappa_threshold").is_empty()
-                && let Ok(n) = val(values, "kappa_threshold").parse::<f32>()
-            {
-                body["kappa_threshold"] = json!(n);
-            }
-            if !val(values, "min_samples").is_empty()
-                && let Ok(n) = val(values, "min_samples").parse::<usize>()
-            {
-                body["min_samples"] = json!(n);
+            for (k, is_float) in [("kappa_threshold", true), ("min_samples", false), ("seed", false)] {
+                if !val(values, k).is_empty() {
+                    if is_float {
+                        match val(values, k).parse::<f32>() {
+                            Ok(n) => body[k] = json!(n),
+                            Err(_) => return err_msg(format!("Invalid {k} number.")),
+                        }
+                    } else {
+                        match val(values, k).parse::<u64>() {
+                            Ok(n) => body[k] = json!(n),
+                            Err(_) => return err_msg(format!("Invalid {k} integer.")),
+                        }
+                    }
+                }
             }
             match client.post("/api/label-tasks/calibrate", &body) {
                 Ok(v) => ok_view("Calibration Report", "Computed calibration against gold labels.".into(), v),
@@ -1543,15 +3149,44 @@ pub fn execute_action(
         }
         ActionId::LabelCalibrationGet => match client.get("/api/label-tasks/calibration") {
             Ok(v) => ok_view("Calibration Report", "Loaded latest calibration report.".into(), v),
+            Err(e) => {
+                let s = err_text(&e);
+                if s.contains("404") || s.contains("not found") || s.contains("not generated") {
+                    ok_view("Calibration Report", "No calibration report saved yet.".into(), json!({ "note": "No calibration report saved yet. Import gold labels (G) and run Calibrate (c) first." }))
+                } else {
+                    err_msg(s)
+                }
+            }
+        },
+        ActionId::LabelDelete => match client.delete(&format!("/api/labels/{}", encode_path_segment(val(values, "id")))) {
+            Ok(v) => ok_msg(format!("Deleted label {}.", val(values, "id")), Some(v), true),
             Err(e) => err_msg(err_text(&e)),
         },
-        ActionId::LabelDelete => {
-            let lid = val(values, "id");
-            match client.delete(&format!("/api/labels/{}", encode_path_segment(lid))) {
-                Ok(v) => ok_msg(format!("Deleted label {lid}."), Some(v), true),
+        ActionId::RubricGet => {
+            let ex = val(values, "exercise_id");
+            match client.get(&format!("/api/rubrics/{}", encode_path_segment(ex))) {
+                Ok(v) => ok_view("Rubric Checklist", format!("Loaded {ex} rubric."), Value::String(format_rubric_text(&v))),
                 Err(e) => err_msg(err_text(&e)),
             }
         }
+        ActionId::RubricList => match client.get("/api/rubrics") {
+            Ok(v) => {
+                let mut lines = String::from("Loaded Rubrics\n\n");
+                if let Some(arr) = v.as_array() {
+                    for r in arr {
+                        lines.push_str(&format!(
+                            "• {} v{} — {} ({} faults)\n",
+                            r.get("exercise_id").and_then(Value::as_str).unwrap_or("-"),
+                            r.get("rubric_version").and_then(Value::as_str).unwrap_or("-"),
+                            r.get("title").and_then(Value::as_str).unwrap_or("-"),
+                            r.get("faults").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                        ));
+                    }
+                }
+                ok_view("Rubrics List", "Loaded rubrics list.".into(), Value::String(lines))
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
         ActionId::RubricSetFault => {
             let ex = val(values, "exercise_id");
             let fault = val(values, "fault_id");
@@ -1564,63 +3199,200 @@ pub fn execute_action(
                 Err(e) => err_msg(err_text(&e)),
             }
         }
+        ActionId::ExerciseList => match client.get("/api/exercises") {
+            Ok(v) => {
+                let txt = |e: &Value, key: &str| {
+                    e.get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or("-")
+                        .to_string()
+                };
+                let mut lines = String::from("Exercise Profiles (GET /api/exercises)\n\n");
+                if let Some(arr) = v.get("exercises").and_then(Value::as_array) {
+                    for e in arr {
+                        lines.push_str(&format!(
+                            "• {} [mode={} source={} clips={}] {}\n",
+                            txt(e, "exercise_id"),
+                            txt(e, "segmentation_mode"),
+                            txt(e, "profile_source"),
+                            e.get("clip_count").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                            txt(e, "title"),
+                        ));
+                    }
+                }
+                ok_view("Exercise Profiles", "Loaded exercise profiles.".into(), Value::String(lines))
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::ExerciseGet => {
+            let ex = val(values, "exercise_id");
+            match client.get(&format!("/api/exercises/{}", encode_path_segment(ex))) {
+                Ok(v) => ok_view("Exercise Profile", format!("Loaded exercise profile {ex}."), v),
+                Err(e) => err_msg(err_text(&e)),
+            }
+        }
+        ActionId::ExerciseSave => {
+            let file = val(values, "file");
+            let inline = val(values, "json");
+            let raw = if !file.is_empty() {
+                match std::fs::read_to_string(file) {
+                    Ok(s) => s,
+                    Err(e) => return err_msg(format!("Cannot read profile file {file}: {e}")),
+                }
+            } else if !inline.is_empty() {
+                inline.to_string()
+            } else {
+                return err_msg("Provide a profile JSON file path or inline JSON.".into());
+            };
+            let body: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => return err_msg(format!("Invalid profile JSON: {e}")),
+            };
+            let (cls, v) = crate::run_exercises_save_body(client, body);
+            if cls == motions_workbench::ExitClass::Success {
+                let ex = v.pointer("/profile/exercise_id").and_then(Value::as_str).unwrap_or("-");
+                let ver = v.get("new_rubric_version").and_then(Value::as_str).unwrap_or("-");
+                ok_msg(format!("Saved exercise profile {ex} (v{ver})."), Some(v), true)
+            } else {
+                err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Exercise profile save failed.").to_string())
+            }
+        }
+
+        // Step 7 · Train & Runs
+        ActionId::MethodsList => match client.get("/api/methods") {
+            Ok(v) => {
+                let mut lines = String::from("Custom Training Methods (GET /api/methods)\n\n");
+                if let Some(arr) = v.get("methods").and_then(Value::as_array) {
+                    for m in arr {
+                        lines.push_str(&format!(
+                            "• {} [contract={}] {}\n",
+                            m.get("name").and_then(Value::as_str).unwrap_or("-"),
+                            m.get("method_contract").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                            m.get("description").and_then(Value::as_str).unwrap_or(""),
+                        ));
+                    }
+                }
+                ok_view("Custom Training Methods", "Loaded custom methods.".into(), Value::String(lines))
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::MethodsSave => {
+            let name = val(values, "name");
+            let train_file = PathBuf::from(val(values, "train_file"));
+            let export_file = PathBuf::from(val(values, "export_file"));
+            let packages = crate::parse_csv_tags(val(values, "packages"));
+            let (cls, v) = crate::run_methods_save(
+                client,
+                name,
+                &train_file,
+                &export_file,
+                if val(values, "description").is_empty() { None } else { Some(val(values, "description")) },
+                &packages,
+            );
+            if cls == motions_workbench::ExitClass::Success {
+                ok_msg(format!("Saved custom training method {name}."), Some(v), true)
+            } else {
+                err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Method save failed.").to_string())
+            }
+        }
         ActionId::TrainStart => {
             let mut body = Map::new();
             if !val(values, "epochs").is_empty() {
                 match val(values, "epochs").parse::<u32>() {
-                    Ok(n) => { body.insert("epochs".to_string(), json!(n)); }
-                    Err(_) => return err_msg("Epochs must be a positive integer.".into()),
+                    Ok(n) if n >= 1 => { body.insert("epochs".to_string(), json!(n)); }
+                    _ => return err_msg("Epochs must be a positive integer (1..=200).".into()),
                 }
             }
             if is_true(values, "force_promote") {
                 body.insert("force_promote".to_string(), json!(true));
             }
-            match client.post("/api/jobs/train", &Value::Object(body)) {
-                Ok(v) => ActionOutcome {
-                    id,
-                    ok: true,
-                    summary: "Started training & benchmark job.".into(),
-                    detail_json: Some(v),
-                    viewer_title: None,
-                    refresh_needed: true,
-                    switch_tab: Some(TuiTab::Jobs),
-                },
-                Err(e) => err_msg(err_text(&e)),
+            if is_true(values, "allow_mixed_pose_models") {
+                body.insert("allow_mixed_pose_models".to_string(), json!(true));
+            }
+            let device = if val(values, "device").is_empty() { "auto" } else { val(values, "device") };
+            body.insert("device".to_string(), json!(device));
+            let method = if val(values, "method").is_empty() { "builtin" } else { val(values, "method") };
+            body.insert("method".to_string(), json!(method));
+            if !val(values, "config").is_empty() {
+                match crate::parse_json_or_at_file(val(values, "config"), "config") {
+                    Ok(v @ Value::Object(_)) => { body.insert("config".to_string(), v); }
+                    Ok(_) => return err_msg("config must be a JSON object.".into()),
+                    Err(e) => return err_msg(e),
+                }
+            }
+            if is_true(values, "acknowledge_test_reuse") {
+                body.insert("acknowledge_test_reuse".to_string(), json!(true));
+            }
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post("/api/jobs/train", &Value::Object(body)), wait, 3600) {
+                (motions_workbench::ExitClass::Success, v) => {
+                    let base = if wait { "Training & benchmark completed.".to_string() } else { "Training started — live progress shown in left dock (staying on this screen).".to_string() };
+                    let summary = match v.pointer("/stats/gpu_warning").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        Some(warn) => format!("{base} GPU warning: {warn}"),
+                        None => base,
+                    };
+                    let mut o = ok_msg(summary, Some(v), true);
+                    o.switch_route = Some(TuiRoute::Train(TrainView::Step(7)));
+                    o
+                }
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Training failed to start.").to_string()),
             }
         }
-        ActionId::RunPromote => {
-            let rid = val(values, "id");
-            match client.post(&format!("/api/runs/{}/promote", encode_path_segment(rid)), &json!({})) {
-                Ok(v) => ok_msg(format!("Promoted run {rid} to live bundle."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
+        ActionId::RunGet => match client.get(&format!("/api/runs/{}", encode_path_segment(val(values, "id")))) {
+            Ok(v) => {
+                // Cache report on Step 7 if present via a lightweight marker field.
+                ok_view("Saved Run Details", format!("Loaded run {}.", val(values, "id")), v)
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::RunEvaluate => {
+            let run_id = val(values, "run_id");
+            let split = if val(values, "split").is_empty() { "val" } else { val(values, "split") };
+            let mut body = json!({ "run_id": run_id, "split": split });
+            if is_true(values, "acknowledge_test_reuse") {
+                body["acknowledge_test_reuse"] = json!(true);
+            }
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post("/api/jobs/evaluate-run", &body), wait, 3600) {
+                (motions_workbench::ExitClass::Success, v) => ok_msg(
+                    if wait { format!("Evaluated run {run_id} on split '{split}'.") } else { format!("Started evaluation of {run_id} on split '{split}' (see live job bar).") },
+                    Some(v), true,
+                ),
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Run evaluation failed to start.").to_string()),
             }
         }
-        ActionId::RunDelete => {
-            let rid = val(values, "id");
-            match client.delete(&format!("/api/runs/{}", encode_path_segment(rid))) {
-                Ok(v) => ok_msg(format!("Deleted archived run {rid}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
+        ActionId::RunPromote => match client.post(&format!("/api/runs/{}/promote", encode_path_segment(val(values, "id"))), &json!({})) {
+            Ok(v) => ok_msg(format!("Promoted run {} to live bundle in Testing.", val(values, "id")), Some(v), true),
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::RunDelete => match client.delete(&format!("/api/runs/{}", encode_path_segment(val(values, "id")))) {
+            Ok(v) => ok_msg(format!("Deleted archived run {}.", val(values, "id")), Some(v), true),
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::BenchmarkGet => match client.get("/api/benchmark") {
+            Ok(v) => ok_view("Benchmark Report", "Loaded latest benchmark report.".into(), v),
+            Err(e) => {
+                let s = err_text(&e);
+                if s.contains("404") { ok_view("Benchmark Report", "No benchmark report yet.".into(), json!({"note": "No benchmark report generated yet. Run Step 7 training first."})) } else { err_msg(s) }
             }
-        }
+        },
+
+        // Step 8 · Bundle
         ActionId::BundleVerify => {
-            let query: Vec<(&str, &str)> = if val(values, "dir").is_empty() {
-                vec![]
-            } else {
-                vec![("dir", val(values, "dir"))]
-            };
+            let query: Vec<(&str, &str)> = if val(values, "dir").is_empty() { vec![] } else { vec![("dir", val(values, "dir"))] };
             match client.get_with_query("/api/bundle/verify", &query) {
                 Ok(v) => ok_view("Bundle Verification", "Verified ONNX bundle.".into(), v),
-                Err(e) => err_msg(err_text(&e)),
+                Err(e) => {
+                    // Bundle verify can return structured JSON report on non-200 or error string; surface cleanly.
+                    let j = e.to_json();
+                    ok_view("Bundle Verification Issues", format!("Bundle verification reported issues: {}", j.get("error").and_then(Value::as_str).unwrap_or("failed")), j)
+                }
             }
         }
         ActionId::BundleLoad => {
-            let body = if val(values, "dir").is_empty() {
-                json!({})
-            } else {
-                json!({ "dir": val(values, "dir") })
-            };
+            let body = if val(values, "dir").is_empty() { json!({}) } else { json!({ "dir": val(values, "dir") }) };
             match client.post("/api/bundle/load", &body) {
-                Ok(v) => ok_msg("Loaded ONNX bundle into server.".into(), Some(v), true),
+                Ok(v) => ok_msg("Loaded ONNX bundle into server (Testing now uses trained model).".into(), Some(v), true),
                 Err(e) => err_msg(err_text(&e)),
             }
         }
@@ -1628,38 +3400,41 @@ pub fn execute_action(
             let dir = PathBuf::from(if val(values, "dir").is_empty() { "bundle" } else { val(values, "dir") });
             let iters = val(values, "iters").parse::<usize>().unwrap_or(50);
             match motions_inference::benchmark_bundle(&dir, iters) {
-                Ok(rep) => ok_view(
-                    "Bundle Latency Benchmark",
-                    format!("Benchmarked {} ({iters} iters).", dir.display()),
-                    serde_json::to_value(rep).unwrap_or(Value::Null),
-                ),
+                Ok(rep) => ok_view("Bundle Latency Benchmark", format!("Benchmarked {} ({iters} iters).", dir.display()), serde_json::to_value(rep).unwrap_or(Value::Null)),
                 Err(e) => err_msg(e.to_string()),
             }
         }
-        ActionId::BenchmarkGet => match client.get("/api/benchmark") {
-            Ok(v) => ok_view("Benchmark Report", "Loaded latest benchmark report.".into(), v),
-            Err(e) => err_msg(err_text(&e)),
-        },
+
+        // Testing sandbox
         ActionId::TestingImport => {
             let ex = if val(values, "exercise_id").is_empty() { "squat" } else { val(values, "exercise_id") };
-            match client.post("/api/testing/videos/import", &json!({ "path": val(values, "path"), "exercise_id": ex })) {
-                Ok(v) => ok_msg(format!("Added Testing clip {}.", v["video_id"].as_str().unwrap_or("")), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
+            let auto_extract = is_true(values, "auto_extract");
+            let (cls, v) = crate::run_testing_import(client, val(values, "path"), ex, auto_extract, false, 3600);
+            if cls == motions_workbench::ExitClass::Success {
+                if auto_extract {
+                    let vid = v.pointer("/video/video_id").and_then(Value::as_str).unwrap_or("");
+                    ok_msg(format!("Added Testing clip {vid} and started dot extraction (watch live job bar, then press Enter)."), Some(v), true)
+                } else {
+                    let vid = v.get("video_id").and_then(Value::as_str).unwrap_or("");
+                    ok_msg(format!("Added Testing clip {vid}. Extract dots with 'e' when ready."), Some(v), true)
+                }
+            } else {
+                let mut o = err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Testing import failed.").to_string());
+                // Even if extraction failed to start, the clip may have imported — refresh list!
+                o.refresh_needed = v.get("video").is_some();
+                o.detail_json = Some(v);
+                o
             }
         }
         ActionId::TestingExtract => {
             let vid = val(values, "id");
-            match client.post(&format!("/api/testing/videos/{}/extract", encode_path_segment(vid)), &json!({})) {
-                Ok(v) => ActionOutcome {
-                    id,
-                    ok: true,
-                    summary: format!("Started dot extraction for Testing clip {vid}."),
-                    detail_json: Some(v),
-                    viewer_title: None,
-                    refresh_needed: true,
-                    switch_tab: Some(TuiTab::Jobs),
-                },
-                Err(e) => err_msg(err_text(&e)),
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post(&format!("/api/testing/videos/{}/extract", encode_path_segment(vid)), &json!({})), wait, 3600) {
+                (motions_workbench::ExitClass::Success, v) => ok_msg(
+                    if wait { format!("Dot extraction for Testing clip {vid} finished.") } else { format!("Started dot extraction for Testing clip {vid} (staying on Testing).") },
+                    Some(v), true,
+                ),
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Testing extract failed.").to_string()),
             }
         }
         ActionId::TestingEval => {
@@ -1672,37 +3447,48 @@ pub fn execute_action(
                 body.insert("exercise_id".to_string(), json!(val(values, "exercise_id")));
             }
             match client.post(&format!("/api/testing/videos/{}/evaluate", encode_path_segment(vid)), &Value::Object(body)) {
-                Ok(v) => ok_msg(
-                    format!("Evaluated {vid} ({} reps).", v["rep_count"].as_u64().unwrap_or(0)),
-                    Some(v),
-                    true,
-                ),
+                Ok(v) => {
+                    let reps = v.get("rep_count").and_then(Value::as_u64).unwrap_or(0);
+                    let eng = v.get("engine").and_then(Value::as_str).unwrap_or("");
+                    let mut o = ok_msg(format!("Evaluated {vid} with {eng}: {reps} rep(s)."), Some(v), true);
+                    // Also ensure Testing result panel refreshes immediately without switching view.
+                    o.switch_tab = None;
+                    o
+                }
                 Err(e) => err_msg(err_text(&e)),
             }
         }
-        ActionId::TestingDelete => {
-            let vid = val(values, "id");
-            match client.delete(&format!("/api/testing/videos/{}", encode_path_segment(vid))) {
-                Ok(v) => ok_msg(format!("Deleted Testing clip {vid}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
+        ActionId::TestingDelete => match client.delete(&format!("/api/testing/videos/{}", encode_path_segment(val(values, "id")))) {
+            Ok(v) => ok_msg(format!("Deleted Testing clip {}.", val(values, "id")), Some(v), true),
+            Err(e) => err_msg(err_text(&e)),
+        },
+
+        // Jobs
+        ActionId::JobCancel => match client.post(&format!("/api/jobs/{}/cancel", encode_path_segment(val(values, "id"))), &json!({})) {
+            Ok(v) => ok_msg(format!("Cancel requested for {}.", val(values, "id")), Some(v), true),
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::JobGet => match client.get(&format!("/api/jobs/{}", encode_path_segment(val(values, "id")))) {
+            Ok(v) => ok_view("Background Job Details", format!("Loaded job {}.", val(values, "id")), v),
+            Err(e) => err_msg(err_text(&e)),
+        },
+
+        // Settings / System
+        ActionId::ServerStart => match autostart::ensure_default_server_running(server_port(server_url), autostart_cfg) {
+            Ok((url, started)) => {
+                let mut o = ok_msg(
+                    if started { format!("Started server at {url}.") } else { format!("Server already running at {url}.") },
+                    Some(json!({ "url": url })), true,
+                );
+                o.switch_route = None;
+                o
             }
-        }
-        ActionId::JobCancel => {
-            let jid = val(values, "id");
-            match client.post(&format!("/api/jobs/{}/cancel", encode_path_segment(jid)), &json!({})) {
-                Ok(v) => ok_msg(format!("Cancel requested for {jid}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
-            }
-        }
-        ActionId::ServerStart => match autostart::ensure_default_server_running(8765, autostart_cfg) {
-            Ok((url, started)) => ok_msg(
-                if started { format!("Started server at {url}.") } else { format!("Server already running at {url}.") },
-                None,
-                true,
-            ),
             Err(e) => err_msg(e),
         },
         ActionId::ServerStop => {
+            if !autostart::is_workbench_healthy(server_url) {
+                return ok_msg("Server is already stopped.".into(), None, true);
+            }
             match client.post("/api/shutdown", &json!({ "force": is_true(values, "force") })) {
                 Ok(v) => ok_msg("Requested server shutdown.".into(), Some(v), true),
                 Err(e) => err_msg(err_text(&e)),
@@ -1715,86 +3501,172 @@ pub fn execute_action(
                 return err_msg(err_text(&e));
             }
             for _ in 0..40 {
-                if !autostart::is_workbench_healthy(server_url) {
-                    break;
-                }
+                if !autostart::is_workbench_healthy(server_url) { break; }
                 std::thread::sleep(std::time::Duration::from_millis(75));
             }
-            match autostart::ensure_default_server_running(8765, autostart_cfg) {
-                Ok((url, _)) => ok_msg(format!("Restarted server at {url}."), None, true),
+            match autostart::ensure_default_server_running(server_port(server_url), autostart_cfg) {
+                Ok((url, _)) => ok_msg(format!("Restarted server at {url}."), Some(json!({ "url": url })), true),
                 Err(e) => err_msg(e),
             }
         }
+        ActionId::McpStatus => match client.get("/api/mcp/clients") {
+            Ok(v) => ok_view("MCP Client Status", "Loaded MCP client statuses from server.".into(), v),
+            Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                ok_view("MCP Client Status (local offline check)", "Server offline — computed locally.".into(), local_mcp_clients_fallback(server_url))
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
         ActionId::McpInstall => {
-            let env = mcp_install::PlatformEnv::current();
-            let tr = mcp_install::McpTransport::parse(val(values, "transport")).unwrap_or(mcp_install::McpTransport::Stdio);
-            let list: Vec<String> = val(values, "clients").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            let selected = match mcp_install::select_target_clients(&env, &list, false, false) {
-                Ok(s) => s,
-                Err(e) => return err_msg(e.to_string()),
+            let clients_s = val(values, "clients");
+            let all = is_true(values, "all") || clients_s.eq_ignore_ascii_case("all");
+            let list: Vec<String> = if clients_s.eq_ignore_ascii_case("all") { vec![] } else {
+                clients_s.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
             };
-            let target = mcp_install::InstallTarget {
-                motions_bin: mcp_install::resolve_motions_binary(),
-                server_url: server_url.to_string(),
-                transport: tr,
-                cli_available: true,
-            };
-            let dry = is_true(values, "dry_run");
-            let results: Vec<_> = selected.iter().map(|&c| mcp_install::install_for_client(&env, c, &target, dry)).collect();
-            ok_view("MCP Install Result", format!("Processed {} AI agent config(s).", results.len()), json!(results))
+            let tr = val(values, "transport");
+            let mut body = json!({
+                "clients": list,
+                "all": all,
+                "dry_run": is_true(values, "dry_run"),
+            });
+            if !tr.is_empty() {
+                body["transport"] = json!(tr);
+            }
+            match client.post("/api/mcp/install", &body) {
+                Ok(v) => {
+                    let mut o = ok_view("MCP Connect / Repair Result", format!("Processed {} agent config(s).", v.get("selected_count").and_then(Value::as_u64).unwrap_or(0)), v);
+                    o.refresh_needed = true;
+                    o
+                }
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    let env = mcp_install::PlatformEnv::current();
+                    let tr_parsed = if tr.is_empty() { mcp_install::McpTransport::Stdio } else {
+                        match mcp_install::McpTransport::parse(tr) {
+                            Some(t) => t,
+                            None => return err_msg(format!("Invalid transport '{tr}'.")),
+                        }
+                    };
+                    let selected = match mcp_install::select_target_clients(&env, &list, all, false) {
+                        Ok(s) => s,
+                        Err(er) => return err_msg(er.to_string()),
+                    };
+                    let target = mcp_install::InstallTarget {
+                        motions_bin: mcp_install::resolve_motions_binary(),
+                        server_url: server_url.to_string(),
+                        transport: tr_parsed,
+                        cli_available: true,
+                    };
+                    let dry = is_true(values, "dry_run");
+                    let results: Vec<_> = selected.iter().map(|&c| mcp_install::install_for_client(&env, c, &target, dry)).collect();
+                    ok_view("MCP Install Result (local offline)", format!("Processed {} AI agent config(s) locally.", results.len()), json!(results))
+                }
+                Err(e) => err_msg(err_text(&e)),
+            }
         }
         ActionId::McpUninstall => {
-            let env = mcp_install::PlatformEnv::current();
-            let list: Vec<String> = val(values, "clients").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            let selected = match mcp_install::select_target_clients(&env, &list, false, true) {
-                Ok(s) => s,
-                Err(e) => return err_msg(e.to_string()),
+            let clients_s = val(values, "clients");
+            let all = is_true(values, "all") || clients_s.eq_ignore_ascii_case("all");
+            let list: Vec<String> = if clients_s.eq_ignore_ascii_case("all") { vec![] } else {
+                clients_s.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
             };
-            let dry = is_true(values, "dry_run");
-            let results: Vec<_> = selected.iter().map(|&c| mcp_install::uninstall_for_client(&env, c, dry)).collect();
-            ok_view("MCP Uninstall Result", format!("Processed {} AI agent config(s).", results.len()), json!(results))
+            let body = json!({ "clients": list, "all": all, "dry_run": is_true(values, "dry_run") });
+            match client.post("/api/mcp/uninstall", &body) {
+                Ok(v) => {
+                    let mut o = ok_view("MCP Uninstall Result", format!("Processed {} agent config(s).", v.get("selected_count").and_then(Value::as_u64).unwrap_or(0)), v);
+                    o.refresh_needed = true;
+                    o
+                }
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    let env = mcp_install::PlatformEnv::current();
+                    let selected = match mcp_install::select_target_clients(&env, &list, all, true) {
+                        Ok(s) => s,
+                        Err(er) => return err_msg(er.to_string()),
+                    };
+                    let dry = is_true(values, "dry_run");
+                    let results: Vec<_> = selected.iter().map(|&c| mcp_install::uninstall_for_client(&env, c, dry)).collect();
+                    ok_view("MCP Uninstall Result (local offline)", format!("Processed {} AI agent config(s) locally.", results.len()), json!(results))
+                }
+                Err(e) => err_msg(err_text(&e)),
+            }
         }
-        ActionId::McpConfig => {
-            let (_, val) = crate::build_mcp_config_json(server_url);
-            ok_view("MCP Config Snippets", "Generated stdio & HTTP MCP configs.".into(), val)
-        }
+        ActionId::McpConfig => match client.get("/api/mcp/config") {
+            Ok(v) => ok_view("MCP Config Snippets", "Loaded MCP config snippets from server.".into(), v),
+            Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                let (_, v) = crate::build_mcp_config_json(server_url);
+                ok_view("MCP Config Snippets (local)", "Generated local MCP config snippets.".into(), v)
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
+        ActionId::ServiceStatus => match client.get("/api/service/status") {
+            Ok(v) => ok_view("Login Auto-Start Status", "Loaded service status.".into(), v),
+            Err(_) => {
+                let env = mcp_install::PlatformEnv::current();
+                let st = service::service_status(&env, &service::ServiceOptions { port: server_port(server_url), ..service::ServiceOptions::default() });
+                ok_view("Login Auto-Start Status (local)", "Loaded local service status.".into(), serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+        },
         ActionId::ServiceInstall => {
-            let env = mcp_install::PlatformEnv::current();
-            let opts = service::ServiceOptions {
-                dry_run: is_true(values, "dry_run"),
-                apply_os_commands: true,
-                ..service::ServiceOptions::default()
-            };
-            match service::install_service(&env, &opts) {
-                Ok(res) => ok_view("Login Auto-Start Installed", "Updated login auto-start service.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
-                Err(e) => err_msg(e.to_string()),
+            let dry = is_true(values, "dry_run");
+            match client.post("/api/service/install", &json!({ "dry_run": dry })) {
+                Ok(v) => ok_view("Login Auto-Start Enabled", "Background Server Auto-Start updated.".into(), v),
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    let env = mcp_install::PlatformEnv::current();
+                    let opts = service::ServiceOptions { port: server_port(server_url), dry_run: dry, apply_os_commands: true, ..service::ServiceOptions::default() };
+                    match service::install_service(&env, &opts) {
+                        Ok(res) => ok_view("Login Auto-Start Enabled (local)", "Enabled login auto-start locally.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
+                        Err(er) => err_msg(er.to_string()),
+                    }
+                }
+                Err(e) => err_msg(err_text(&e)),
             }
         }
         ActionId::ServiceUninstall => {
-            let env = mcp_install::PlatformEnv::current();
-            match service::uninstall_service(&env, &service::ServiceOptions { dry_run: is_true(values, "dry_run"), ..service::ServiceOptions::default() }) {
-                Ok(res) => ok_view("Login Auto-Start Removed", "Removed login auto-start service.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
-                Err(e) => err_msg(e.to_string()),
+            let dry = is_true(values, "dry_run");
+            match client.post("/api/service/uninstall", &json!({ "dry_run": dry })) {
+                Ok(v) => ok_view("Login Auto-Start Disabled", "Disabled Background Server Auto-Start.".into(), v),
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    let env = mcp_install::PlatformEnv::current();
+                    let opts = service::ServiceOptions { port: server_port(server_url), dry_run: dry, apply_os_commands: true, ..service::ServiceOptions::default() };
+                    match service::uninstall_service(&env, &opts) {
+                        Ok(res) => ok_view("Login Auto-Start Removed (local)", "Removed login auto-start locally.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
+                        Err(er) => err_msg(er.to_string()),
+                    }
+                }
+                Err(e) => err_msg(err_text(&e)),
             }
         }
+        ActionId::PathStatus => match client.get("/api/path/status") {
+            Ok(v) => ok_view("CLI PATH Status", "Loaded CLI PATH status.".into(), v),
+            Err(_) => {
+                let st = path_install::path_status(&path_install::PathEnv::current(), None);
+                ok_view("CLI PATH Status (local)", "Loaded local PATH status.".into(), serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+        },
         ActionId::PathInstall => {
-            let env = path_install::PathEnv::current();
-            let opts = path_install::PathOptions {
-                force: true,
-                dry_run: is_true(values, "dry_run"),
-                apply_os_commands: true,
-                ..path_install::PathOptions::default()
-            };
-            match path_install::install_to_path(&env, &opts) {
-                Ok(res) => ok_view("PATH Registration", "Updated `motions` PATH registration.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
-                Err(e) => err_msg(e.to_string()),
+            let force = is_true(values, "force");
+            let dry = is_true(values, "dry_run");
+            match client.post("/api/path/install", &json!({ "force": force, "dry_run": dry })) {
+                Ok(v) => ok_view("PATH Registration", "Updated `motions` PATH registration.".into(), v),
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    let opts = path_install::PathOptions { force, dry_run: dry, apply_os_commands: true, source_bin: std::env::current_exe().ok(), ..path_install::PathOptions::default() };
+                    match path_install::install_to_path(&path_install::PathEnv::current(), &opts) {
+                        Ok(res) => ok_view("PATH Registration (local)", "Updated PATH registration locally.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
+                        Err(er) => err_msg(er.to_string()),
+                    }
+                }
+                Err(e) => err_msg(err_text(&e)),
             }
         }
         ActionId::PathUninstall => {
-            let env = path_install::PathEnv::current();
-            match path_install::uninstall_from_path(&env, is_true(values, "dry_run"), true) {
-                Ok(res) => ok_view("PATH Removed", "Removed `motions` PATH registration.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
-                Err(e) => err_msg(e.to_string()),
+            let dry = is_true(values, "dry_run");
+            match client.post("/api/path/uninstall", &json!({ "dry_run": dry })) {
+                Ok(v) => ok_view("PATH Removed", "Removed managed `motions` PATH entry.".into(), v),
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    match path_install::uninstall_from_path(&path_install::PathEnv::current(), dry, true) {
+                        Ok(res) => ok_view("PATH Removed (local)", "Removed PATH entry locally.".into(), serde_json::to_value(res).unwrap_or(Value::Null)),
+                        Err(er) => err_msg(er.to_string()),
+                    }
+                }
+                Err(e) => err_msg(err_text(&e)),
             }
         }
         ActionId::SettingSet => {
@@ -1808,122 +3680,549 @@ pub fn execute_action(
             if let Err(e) = crate::set_dotted_key(&mut current, key, parsed_val) {
                 return err_msg(e.to_string());
             }
-            let query: &[(&str, &str)] = if is_true(values, "dry_run") { &[("dry_run", "true")] } else { &[] };
+            let dry = is_true(values, "dry_run");
+            let query: &[(&str, &str)] = if dry { &[("dry_run", "true")] } else { &[] };
             match client.put_with_query("/api/settings", query, &current) {
-                Ok(v) => ok_msg(format!("Updated setting {key}."), Some(v), true),
-                Err(e) => err_msg(err_text(&e)),
+                Ok(v) => {
+                    if dry {
+                        ok_view("Settings Dry-Run Preview", format!("Dry run OK for {key} — no changes saved."), v)
+                    } else {
+                        ok_msg(format!("Updated setting {key}."), Some(v), true)
+                    }
+                }
+                Err(e) => {
+                    if dry {
+                        // 400 with dry_run JSON includes changes and validation error — show in viewer
+                        ok_view("Settings Dry-Run Validation", "Dry run found validation issues (nothing saved).".into(), e.to_json())
+                    } else {
+                        err_msg(err_text(&e))
+                    }
+                }
             }
         }
+        ActionId::SettingsSchema => match client.get("/api/settings/schema") {
+            Ok(v) => {
+                let arr = v.as_array().cloned().unwrap_or_default();
+                ok_view("Settings Schema & Ranges", "Loaded settings schema.".into(), Value::String(format_settings_schema_text(&arr)))
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
         ActionId::SettingsReset => match client.post("/api/settings/reset", &json!({})) {
             Ok(v) => ok_msg("Reset settings to defaults.".into(), Some(v), true),
             Err(e) => err_msg(err_text(&e)),
         },
         ActionId::StressTest => {
-            let bundle = if val(values, "bundle").is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(val(values, "bundle")))
-            };
+            let bundle = if val(values, "bundle").is_empty() { None } else { Some(PathBuf::from(val(values, "bundle"))) };
             match motions_inference::run_stress_suite(bundle.as_deref()) {
-                Ok(rep) => ok_view(
-                    "Phase 5 Stress Tests",
-                    if rep.all_passed { "All stress tests passed.".into() } else { "One or more stress tests failed.".into() },
-                    serde_json::to_value(rep).unwrap_or(Value::Null),
-                ),
+                Ok(rep) => ok_view("Phase 5 Stress Tests", if rep.all_passed { "All stress tests passed.".into() } else { "One or more stress tests failed.".into() }, serde_json::to_value(rep).unwrap_or(Value::Null)),
                 Err(e) => err_msg(e.to_string()),
             }
         }
+        ActionId::UpdateStatus => match client.get("/api/updates/status") {
+            Ok(v) => ok_view("Update Status", "Loaded cached update status.".into(), v),
+            Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                let (st, _) = updater::get_cached_status(&autostart_cfg.data_dir.clone().unwrap_or_else(autostart::default_user_data_dir));
+                ok_view("Update Status (local cache)", "Loaded local cached update status.".into(), serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
         ActionId::UpdateCheck => {
-            let dir = autostart::default_user_data_dir();
-            let st = updater::check_for_updates(&dir, is_true(values, "force"));
-            let summary = if st.update_available {
-                format!("Update available: {}", st.latest_tag.as_deref().unwrap_or("newer version"))
-            } else if let Some(ref e) = st.error {
-                format!("Update check failed: {e}")
-            } else {
-                "You are up to date.".to_string()
+            let force = is_true(values, "force");
+            let st_res = match client.post("/api/updates/check", &json!({ "force": force })) {
+                Ok(v) => Ok(v),
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    let dir = autostart_cfg.data_dir.clone().unwrap_or_else(autostart::default_user_data_dir);
+                    serde_json::to_value(updater::check_for_updates(&dir, force)).map_err(|er| er.to_string())
+                }
+                Err(e) => Err(err_text(&e)),
             };
-            ok_view("Software Updates", summary, serde_json::to_value(st).unwrap_or(Value::Null))
+            match st_res {
+                Ok(st) => {
+                    let summary = if st.get("update_available").and_then(Value::as_bool) == Some(true) {
+                        format!("Update available: {}", st.get("latest_tag").and_then(Value::as_str).unwrap_or("newer version"))
+                    } else if let Some(err) = st.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        format!("Update check note: {err}")
+                    } else {
+                        "You are up to date.".to_string()
+                    };
+                    let mut o = ok_view("Software Updates", summary, st);
+                    o.refresh_needed = true;
+                    o
+                }
+                Err(msg) => err_msg(msg),
+            }
+        }
+        ActionId::UpdatePrefs => {
+            let ac = val(values, "auto_check");
+            let mut body = Map::new();
+            if ac == "true" || ac == "false" {
+                body.insert("auto_check".to_string(), json!(ac == "true"));
+            }
+            if !val(values, "dismiss").is_empty() {
+                body.insert("dismissed_version".to_string(), json!(val(values, "dismiss")));
+            }
+            if is_true(values, "clear_dismissed") {
+                body.insert("clear_dismissed".to_string(), json!(true));
+            }
+            if body.is_empty() {
+                return err_msg("Pick auto_check true/false, enter a dismiss tag, or enable clear_dismissed.".into());
+            }
+            let res = match client.put("/api/updates/prefs", &Value::Object(body.clone())) {
+                Ok(v) => Ok(v),
+                Err(e) if e.exit_class() == motions_workbench::ExitClass::Unreachable => {
+                    let dir = autostart_cfg.data_dir.clone().unwrap_or_else(autostart::default_user_data_dir);
+                    let ac_opt = ac.parse::<bool>().ok();
+                    let d_opt: Option<Option<String>> = if is_true(values, "clear_dismissed") {
+                        Some(None)
+                    } else if !val(values, "dismiss").is_empty() {
+                        Some(Some(val(values, "dismiss").to_string()))
+                    } else {
+                        None
+                    };
+                    updater::update_prefs(&dir, ac_opt, d_opt)
+                        .and_then(|st| serde_json::to_value(st).map_err(Into::into))
+                        .map_err(|e: anyhow::Error| e.to_string())
+                }
+                Err(e) => Err(err_text(&e)),
+            };
+            match res {
+                Ok(v) => ok_msg("Updated software update preferences.".into(), Some(v), false),
+                Err(msg) => err_msg(msg),
+            }
         }
         ActionId::UpdateInstall => {
-            let dir = autostart::default_user_data_dir();
-            let opts = updater::ApplyUpdateOptions {
-                target: if val(values, "target").is_empty() { "cli".into() } else { val(values, "target").into() },
-                dry_run: is_true(values, "dry_run"),
-                launch_installer: true,
-                ..updater::ApplyUpdateOptions::default()
-            };
-            match updater::apply_update(&dir, &opts, |_, _| {}, || false) {
-                Ok(res) => ok_view(
-                    "Update Install Result",
-                    res.next_step.clone(),
-                    serde_json::to_value(res).unwrap_or(Value::Null),
-                ),
-                Err(e) => err_msg(e.to_string()),
+            let (cls, v) = crate::execute_update_command(
+                Some(crate::UpdateCommand::Install {
+                    target: if val(values, "target").is_empty() { "auto".into() } else { val(values, "target").into() },
+                    version: if val(values, "version").is_empty() { None } else { Some(val(values, "version").into()) },
+                    dry_run: is_true(values, "dry_run"),
+                    no_launch: false,
+                    no_restart: false,
+                    target_path: None,
+                    data_dir: autostart_cfg.data_dir.clone(),
+                }),
+                client,
+                Some(server_url),
+                client.actor(),
+            );
+            if cls == motions_workbench::ExitClass::Success {
+                let summary = v.get("next_step").and_then(Value::as_str).unwrap_or("Update action completed.").to_string();
+                ok_view("Update Install Result", summary, v)
+            } else {
+                err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Update install failed.").to_string())
             }
         }
         ActionId::SetupPython => {
-            let mut body = serde_json::Map::new();
-            let cuda = if val(values, "cuda").is_empty() { "auto" } else { val(values, "cuda") };
-            body.insert("cuda".to_string(), json!(cuda));
+            let mut body = Map::new();
+            body.insert("cuda".to_string(), json!(if val(values, "cuda").is_empty() { "auto" } else { val(values, "cuda") }));
+            body.insert("cuda_channel".to_string(), json!(if val(values, "cuda_channel").is_empty() { "auto" } else { val(values, "cuda_channel") }));
             body.insert("recreate".to_string(), json!(is_true(values, "recreate")));
+            body.insert("allow_downgrade".to_string(), json!(is_true(values, "allow_downgrade")));
             if !val(values, "python_bin").is_empty() {
                 body.insert("python_bin".to_string(), json!(val(values, "python_bin")));
             }
-            match client.post("/api/environment/setup-python", &Value::Object(body)) {
-                Ok(v) => ok_msg(
-                    format!(
-                        "Started Python setup job {}.",
-                        v.get("job_id").and_then(Value::as_str).unwrap_or("-")
-                    ),
-                    Some(v),
-                    true,
-                ),
-                Err(e) => err_msg(err_text(&e)),
+            let wait = is_true(values, "wait");
+            match crate::start_job(client, client.post("/api/environment/setup-python", &Value::Object(body)), wait, 1200) {
+                (motions_workbench::ExitClass::Success, v) => {
+                    let label = v
+                        .pointer("/stats/accelerator/label")
+                        .or_else(|| v.pointer("/accelerator/label"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let summary = match (wait, label) {
+                        (true, Some(l)) => format!("Python training environment setup finished — {l}"),
+                        (true, None) => "Python training environment setup finished.".into(),
+                        (false, Some(l)) => format!("Started Python environment setup job (watch live job strip) — {l}"),
+                        (false, None) => "Started Python environment setup job (watch live job strip).".into(),
+                    };
+                    ok_msg(summary, Some(v), true)
+                }
+                (_, v) => err_msg(v.get("error").and_then(Value::as_str).unwrap_or("Python setup failed.").to_string()),
             }
         }
+        ActionId::AcceleratorCheck => match client.post("/api/environment/accelerator/check", &json!({})) {
+            Ok(v) => {
+                let acc = v.get("accelerator");
+                let label = acc
+                    .and_then(|a| a.get("label"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("CPU only");
+                let state = acc
+                    .and_then(|a| a.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                if state == "usable" {
+                    ok_msg(format!("Accelerator checked: {label}"), Some(v), true)
+                } else {
+                    let mut msg = format!("Accelerator checked: {label}");
+                    if let Some(detail) = acc
+                        .and_then(|a| a.get("detail"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        msg.push_str(&format!(" — {detail}"));
+                    }
+                    msg.push_str(" (re-check: motions setup check)");
+                    ok_msg(msg, Some(v), true)
+                }
+            }
+            Err(e) => err_msg(err_text(&e)),
+        },
         ActionId::Guide => {
-            let topic = if val(values, "topic").is_empty() {
-                "all"
-            } else {
-                val(values, "topic")
-            };
+            let topic = if val(values, "topic").is_empty() { "all" } else { val(values, "topic") };
             match crate::guide::render_guide_markdown(topic) {
-                Ok(md) => ok_view(
-                    "motions-lab Guide",
-                    format!("Opened guide topic '{topic}'."),
-                    Value::String(md),
-                ),
+                Ok(md) => ok_view("motions-lab Guide", format!("Opened guide topic '{topic}'."), Value::String(md)),
                 Err(e) => err_msg(e),
             }
         }
     }
 }
 
-fn err_text(e: &motions_workbench::client::ClientError) -> String {
-    e.to_json()
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("request failed")
-        .to_string()
+fn server_port(server_url: &str) -> u16 {
+    server_url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.split('/').next().unwrap_or("8765").parse::<u16>().ok())
+        .unwrap_or(8765)
+}
+
+/// Resolves which field spec to validate against (dynamic specs pass their own field list via sentinel).
+fn get_action_for_values(id: ActionId, values: &BTreeMap<String, String>) -> ActionSpec {
+    // Dynamic LabelSubmit forms carry dynamic f{i}_ fields; build matching specs on the fly.
+    if id == ActionId::LabelSubmit
+        && let Some(ctx) = values.get("_ctx_faults")
+        && let Ok(ids) = serde_json::from_str::<Vec<String>>(ctx)
+    {
+        let mut fields = vec![
+            txt("model", "Reviewer", "", "human:tui", true),
+            choice("overall", "Overall", &["good", "needs_work"], "good", true),
+        ];
+        for (i, fid) in ids.iter().enumerate() {
+            fields.push(txt(&format!("f{i}_reason"), fid, "", "placeholder", true));
+        }
+        return label_submit_base_spec(fields);
+    }
+    get_action(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
-    fn every_action_builds_non_empty_cli_command_and_filters_cleanly() {
+    fn every_action_id_has_exactly_one_spec_and_builds_parseable_cli() {
         let all = all_actions();
-        assert!(all.len() >= 40, "expected broad registry coverage");
-        for spec in &all {
-            let cmd = build_cli_command(spec.id, &default_values(spec));
-            assert!(cmd.starts_with("motions "), "action {:?} built bad command: {cmd}", spec.id);
+        assert_eq!(all.len(), ActionId::ALL.len(), "all_actions count mismatch with ActionId::ALL");
+        for &id in ActionId::ALL {
+            assert_eq!(all.iter().filter(|a| a.id == id).count(), 1, "missing or duplicate spec for {id:?}");
         }
-        assert!(filter_actions("extract").iter().any(|a| a.id == ActionId::ExtractDots));
-        assert!(filter_actions("mcp").iter().any(|a| a.id == ActionId::McpInstall));
-        assert!(filter_actions("testing").iter().any(|a| a.id == ActionId::TestingEval));
-        assert!(filter_actions("promote").iter().any(|a| a.id == ActionId::RunPromote));
-        assert!(filter_actions("bench").iter().any(|a| a.id == ActionId::BundleBench));
+
+        for spec in &all {
+            // Build realistic sample values for each field type/key so CLI flags pass clap's value_parser.
+            let mut values = default_values(spec);
+            for f in &spec.fields {
+                let sample = match &f.kind {
+                    FieldKind::Bool => f.default_value.clone(),
+                    FieldKind::Enum(opts) => {
+                        let non_empty: Vec<&String> = opts.iter().filter(|s| !s.is_empty()).collect();
+                        if f.default_value.is_empty() && non_empty.is_empty() {
+                            String::new()
+                        } else if !f.default_value.is_empty() {
+                            f.default_value.clone()
+                        } else {
+                            non_empty.first().map(|s| (*s).clone()).unwrap_or_default()
+                        }
+                    }
+                    FieldKind::Text => sample_text_for_key(&f.key, &f.default_value),
+                };
+                // For default-blank optional text fields, sample non-blank to exercise flag branches.
+                values.insert(f.key.clone(), sample);
+            }
+            let cmd = build_cli_command(spec.id, &values);
+            assert!(cmd.starts_with("motions "), "action {:?} built bad command: {cmd}", spec.id);
+            let words = shell_words_for_test(&cmd);
+            let parsed = crate::Cli::try_parse_from(&words);
+            assert!(parsed.is_ok(), "built CLI for {:?} failed clap parse:\n  cmd: {cmd}\n  err: {}", spec.id, parsed.err().map(|e| e.to_string()).unwrap_or_default());
+        }
+    }
+
+    fn sample_text_for_key(key: &str, default_val: &str) -> String {
+        if !default_val.is_empty() {
+            return default_val.to_string();
+        }
+        match key {
+            "start_ms" => "100".into(),
+            "end_ms" => "1500".into(),
+            "train_ratio" => "0.7".into(),
+            "val_ratio" => "0.15".into(),
+            "seed" => "42".into(),
+            "keyframes" | "max_frames" | "max_points" => "9".into(),
+            "epochs" => "12".into(),
+            "max_tasks" | "max_retries" | "delay_ms" | "iters" | "limit" => "10".into(),
+            "kappa_threshold" => "0.6".into(),
+            "min_samples" => "5".into(),
+            "input_size" => "1,192,192,3".into(),
+            "joint_map" => "{\"left_shoulder\":5,\"right_shoulder\":6,\"left_hip\":11,\"right_hip\":12}".into(),
+            "source_keypoint_count" => "17".into(),
+            "path" => "/tmp/clip.mp4".into(),
+            "manifest" => "/tmp/manifest.json".into(),
+            "file" => "/tmp/gold.json".into(),
+            "json" => "{\"exercise_id\":\"sample_exercise\",\"faults\":[]}".into(),
+            "run_id" => "run_0001".into(),
+            "train_file" => "/tmp/train.py".into(),
+            "export_file" => "/tmp/export.py".into(),
+            "packages" => "numpy,torch".into(),
+            "config" => "{\"epochs\":12}".into(),
+            "video_ids" => "vid_a,vid_b".into(),
+            "label_ids" => "lbl_a,lbl_b".into(),
+            "segmentation" => "{\"mode\":\"intervals\"}".into(),
+            "intervals" => "{\"vid_a\":[{\"start_ms\":0,\"end_ms\":1000}]}".into(),
+            "signals" => "[{\"kind\":\"builtin\",\"name\":\"mean_knee\"}]".into(),
+            "local_path" => "/tmp/model.onnx".into(),
+            "out" => "/tmp/out.json".into(),
+            "clips" => "/tmp/a.mp4,/tmp/b.mp4".into(),
+            "pose_models" => "/tmp/m1.onnx".into(),
+            "value" => "42".into(),
+            "key" => "split_seed".into(),
+            _ => "sample_value".into(),
+        }
+    }
+
+    fn shell_words_for_test(input: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_s = false;
+        let mut in_d = false;
+        let mut started = false;
+        let mut chars = input.chars().peekable();
+        while let Some(c) = chars.next() {
+            if in_s {
+                if c == '\'' { in_s = false; } else { cur.push(c); }
+            } else if in_d {
+                if c == '"' { in_d = false; } else { cur.push(c); }
+            } else {
+                match c {
+                    '\'' => { in_s = true; started = true; }
+                    '"' => { in_d = true; started = true; }
+                    '\\' if chars.peek() == Some(&'\'') => { cur.push(chars.next().unwrap()); started = true; }
+                    c if c.is_whitespace() => {
+                        if started || !cur.is_empty() {
+                            out.push(std::mem::take(&mut cur));
+                            started = false;
+                        }
+                    }
+                    _ => { cur.push(c); started = true; }
+                }
+            }
+        }
+        if started || !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    #[test]
+    fn label_create_and_resolve_validate_fault_verdicts_json_locally() {
+        let create_spec = get_action(ActionId::LabelCreate);
+        let mut values = default_values(&create_spec);
+        values.insert("video_id".into(), "vid_1".into());
+        values.insert("start_ms".into(), "0".into());
+        values.insert("end_ms".into(), "1500".into());
+        values.insert("fault_verdicts".into(), "not json".into());
+        assert!(validate_form_values(&create_spec, &values).is_err());
+
+        values.insert(
+            "fault_verdicts".into(),
+            "[{\"fault_id\":\"knee_valgus\",\"verdict\":\"yes\"}]".into(),
+        );
+        assert!(validate_form_values(&create_spec, &values).is_ok());
+
+        values.insert("fault_verdicts".into(), "".into());
+        assert!(validate_form_values(&create_spec, &values).is_ok());
+
+        let resolve_spec = get_action(ActionId::LabelResolve);
+        let mut rv = default_values(&resolve_spec);
+        rv.insert("label_id".into(), "lbl_1".into());
+        rv.insert("fault_verdicts".into(), "{bad".into());
+        assert!(validate_form_values(&resolve_spec, &rv).is_err());
+    }
+
+    #[test]
+    fn route_parsing_handles_new_and_legacy_tab_names() {
+        assert_eq!(TuiRoute::from_name("overview"), Some(TuiRoute::Train(TrainView::Overview)));
+        assert_eq!(TuiRoute::from_name("dataset"), Some(TuiRoute::Train(TrainView::Step(2))));
+        assert_eq!(TuiRoute::from_name("review"), Some(TuiRoute::Train(TrainView::Step(6))));
+        assert_eq!(TuiRoute::from_name("models"), Some(TuiRoute::Train(TrainView::Step(7))));
+        assert_eq!(TuiRoute::from_name("system"), Some(TuiRoute::Settings(SettingsView::AiAgents)));
+        assert_eq!(TuiRoute::from_name("jobs"), Some(TuiRoute::Activity));
+        assert_eq!(TuiRoute::from_name("step8"), Some(TuiRoute::Train(TrainView::Step(8))));
+        assert_eq!(TuiRoute::from_name("testing"), Some(TuiRoute::Testing));
+        assert_eq!(TrainView::Step(6).browser_hash(), "#training/labels");
+    }
+
+    #[test]
+    fn dynamic_label_submit_form_requires_reason_and_tile_on_yes() {
+        let task = json!({
+            "rep_id": "vid_1_r0", "video_id": "vid_1", "exercise_id": "squat",
+            "person_id": "p1", "split": "train", "card_sha256": "abc",
+            "rep": {"start_ms": 100, "end_ms": 1500, "peak_ms": 800},
+            "rubric": {"code_faults": [{"fault_id":"depth","verdict":"no","reason":"Knee angle within target"}]}
+        });
+        let rubric = json!({
+            "exercise_id": "squat", "rubric_version": "1.0.0",
+            "faults": [
+                {"id": "knee_valgus", "title": "Knee valgus", "description": "Knees cave in", "decided_by": "llm", "auto_label_enabled": true},
+                {"id": "depth_code", "title": "Depth", "description": "Angle rule", "decided_by": "code", "auto_label_enabled": true}
+            ]
+        });
+        let nf = build_label_submit_form("vid_1_r0", "human:tui", &task, None, &rubric, None);
+        assert!(nf.values.contains_key("_ctx_faults"));
+        assert_eq!(nf.values["_ctx_faults"], json!(["knee_valgus"]).to_string());
+        assert!(validate_form_values(&nf.spec, &nf.values).is_ok());
+
+        let mut v = nf.values.clone();
+        v.insert("f0_verdict".into(), "yes".into());
+        assert!(validate_form_values(&nf.spec, &v).is_err(), "yes without tile must fail");
+        v.insert("f0_frame".into(), "3".into());
+        assert!(validate_form_values(&nf.spec, &v).is_ok(), "yes with tile must pass");
+        v.insert("f0_reason".into(), "bad".into());
+        assert!(validate_form_values(&nf.spec, &v).is_err(), "short reason must fail");
+    }
+
+    #[test]
+    fn setting_edit_form_uses_enum_options_from_schema() {
+        let entry = json!({
+            "key": "default_judging_engine", "type": "enum", "options": ["baseline", "onnx"],
+            "default": "onnx", "description": "Default engine"
+        });
+        let (spec, values, note) = build_setting_edit_form(&entry, "baseline");
+        assert_eq!(values["value"], "baseline");
+        assert!(!note.is_empty());
+        assert!(matches!(spec.fields[1].kind, FieldKind::Enum(_)));
+    }
+
+    #[test]
+    fn adr036_tui_accelerator_setup_and_device_previews_parse() {
+        let train_spec = get_action(ActionId::TrainStart);
+        assert!(train_spec.fields.iter().any(|f| f.key == "device"));
+        let mut train_vals = default_values(&train_spec);
+        train_vals.insert("device".into(), "mps".into());
+        assert!(validate_form_values(&train_spec, &train_vals).is_ok());
+        let cmd = build_cli_command(ActionId::TrainStart, &train_vals);
+        assert!(cmd.contains("--device mps"), "{cmd}");
+        assert!(crate::Cli::try_parse_from(shell_words_for_test(&cmd)).is_ok(), "{cmd}");
+        let def_cmd = build_cli_command(ActionId::TrainStart, &default_values(&train_spec));
+        assert!(!def_cmd.contains("--device"), "{def_cmd}");
+
+        let setup_spec = get_action(ActionId::SetupPython);
+        assert!(setup_spec.fields.iter().any(|f| f.key == "cuda_channel"));
+        assert!(setup_spec.fields.iter().any(|f| f.key == "allow_downgrade"));
+        let mut setup_vals = default_values(&setup_spec);
+        setup_vals.insert("cuda".into(), "cuda".into());
+        setup_vals.insert("cuda_channel".into(), "cu128".into());
+        setup_vals.insert("allow_downgrade".into(), "true".into());
+        assert!(validate_form_values(&setup_spec, &setup_vals).is_ok());
+        let cmd = build_cli_command(ActionId::SetupPython, &setup_vals);
+        assert!(cmd.contains("--cuda-channel cu128"), "{cmd}");
+        assert!(cmd.contains("--allow-downgrade"), "{cmd}");
+        assert!(crate::Cli::try_parse_from(shell_words_for_test(&cmd)).is_ok(), "{cmd}");
+
+        let check_spec = get_action(ActionId::AcceleratorCheck);
+        let check_cmd = build_cli_command(ActionId::AcceleratorCheck, &default_values(&check_spec));
+        assert_eq!(check_cmd, "motions setup check");
+        assert!(crate::Cli::try_parse_from(shell_words_for_test(&check_cmd)).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adr036_tui_actions_post_device_cuda_options_and_accelerator_check() {
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, body: axum::body::Bytes| {
+                let cap = cap.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    cap.lock().unwrap().push((path.clone(), v));
+                    match path.as_str() {
+                        "/api/environment/accelerator/check" => axum::Json(json!({
+                            "ok": true,
+                            "accelerator": {
+                                "state": "detected_not_usable",
+                                "kind": "cuda",
+                                "label": "NVIDIA GeForce RTX 4070 · detected, not usable — PyTorch is CPU-only",
+                                "detail": "PyTorch is CPU-only — run Set Up Python Env with CUDA"
+                            }
+                        })),
+                        _ => axum::Json(json!({ "job_id": "job_test", "ok": true })),
+                    }
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = motions_workbench::client::Client::new(&url, "agent:tui_test");
+        let cfg = autostart::AutostartConfig::default();
+
+        let setup_spec = get_action(ActionId::SetupPython);
+        let mut setup_vals = default_values(&setup_spec);
+        setup_vals.insert("cuda".into(), "cuda".into());
+        setup_vals.insert("cuda_channel".into(), "cu128".into());
+        setup_vals.insert("allow_downgrade".into(), "true".into());
+        let out = execute_action(&client, &url, &cfg, ActionId::SetupPython, &setup_vals);
+        assert!(out.ok, "{}", out.summary);
+        let setup_req = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == "/api/environment/setup-python")
+            .cloned()
+            .expect("setup-python request captured");
+        assert_eq!(setup_req.1["cuda"], json!("cuda"));
+        assert_eq!(setup_req.1["cuda_channel"], json!("cu128"));
+        assert_eq!(setup_req.1["allow_downgrade"], json!(true));
+
+        let train_spec = get_action(ActionId::TrainStart);
+        let mut train_vals = default_values(&train_spec);
+        train_vals.insert("device".into(), "mps".into());
+        let out = execute_action(&client, &url, &cfg, ActionId::TrainStart, &train_vals);
+        assert!(out.ok, "{}", out.summary);
+        let train_req = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == "/api/jobs/train")
+            .cloned()
+            .expect("train request captured");
+        assert_eq!(train_req.1["device"], json!("mps"));
+
+        let out = execute_action(
+            &client,
+            &url,
+            &cfg,
+            ActionId::AcceleratorCheck,
+            &BTreeMap::new(),
+        );
+        assert!(out.ok, "{}", out.summary);
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p == "/api/environment/accelerator/check")
+        );
+        assert!(out.summary.contains("detected, not usable"), "{}", out.summary);
+        assert!(out.summary.contains("motions setup check"), "{}", out.summary);
+
+        server.abort();
     }
 }

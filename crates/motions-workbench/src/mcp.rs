@@ -47,7 +47,9 @@ fn build_server_instructions(client: &MotionsClient) -> String {
          - For slow background jobs (`models_download`, `extract_dots`, `reps_propose`, `label_autolabel`, `train_start`), prefer `wait: false` (default) and monitor with `jobs_wait` (30s bounded default with `notifications/progress`), `jobs_get`, or `jobs_cancel`.\n\
          - Always pass a non-empty `model` name to `label_next_task`. To save context on multi-rep sessions, pass `include_reference: false` after viewing an exercise reference once and `image_format: \"jpeg\"`. Call `label_release` if you must give back a leased rep.\n\
          - List tools (`videos_list`, `reps_list`, `labels_list`, `label_disputed`, `jobs_list`, `runs_list`) return paginated compact envelopes by default.\n\
-         - Use `reps_inspect` to view `grid.png`/`chart.png` without acquiring a lease, and `rubrics_set_fault` to re-enable any fault disabled by `label_calibrate(apply=true)`. Note: `train_start` permanently locks the test split once pre-flight checks pass, saves a versioned snapshot, and auto-promotes to live `bundle/` only when locked-test `combined_score` beats or ties the active champion (use `runs_list`/`runs_promote` to inspect or roll back).{autostart_note}",
+         - Use `reps_inspect` to view `grid.png`/`chart.png` without acquiring a lease, and `rubrics_set_fault` to re-enable any fault disabled by `label_calibrate(apply=true)`. Note: `train_start` permanently locks the test split once pre-flight checks pass, saves a versioned snapshot, and auto-promotes to live `bundle/` only when locked-test `combined_score` beats or ties the active champion (use `runs_list`/`runs_promote` to inspect or roll back).\n\
+         - Protocol P1 (label consistency): calibrate `code_rule` thresholds from `signals_compute(compare_reference=true)` on reference vs non-reference clips before guessing numbers; run a 20-30 segment pilot via `label_autolabel(max_tasks=30)` or `label_next_task` and check `label_summary.label_quality.per_fault` and `fault_yes_counts` — if any `llm` fault has `cant_tell` rate > 0.30, revise its `description`/`required_views` via `exercises_save` before mass labeling. `label_create` by `agent:*` defaults to `status='proposed'` (human callers default to `'accepted'`). Use `labels_tag` and `tags` filters (`videos_list`, `labels_list`, `label_next_task`, `label_autolabel`) to organize and slice label batches.\n\
+         - Protocol P4 (seeing-model uniformity): `train_start` refuses mixed `pose_model_sha256` dot tables before locking `test` with `reason_code: 'mixed_pose_models'` and `suggested_tools`; follow `suggested_tools` (`extract_dots` with `pose_model_id` and `reextract_mismatched: true`) to re-extract mismatches with one seeing model (override only deliberately with `train_start(allow_mixed_pose_models=true)`).{autostart_note}",
         client.server(),
         client.actor()
     )
@@ -219,6 +221,114 @@ fn prop_int_range(desc: &str, min: Option<i64>, max: Option<i64>) -> Value {
     Value::Object(obj)
 }
 
+fn triple_joint_array_schema(desc: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "minItems": 3,
+        "maxItems": 3,
+        "description": desc
+    })
+}
+
+/// JSON schema for `motions_core::SignalSpec` (`#[serde(tag = "kind", rename_all = "snake_case")]`).
+fn signal_spec_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "SignalSpec tagged by 'kind': angle (joints=[a,b,c]), mean_angle_pair (left=[a,b,c], right=[d,e,f]), distance (from, to, normalize='torso'|'pixels'), torso_tilt, or builtin (name='mean_knee'|'mean_hip'|'bird_dog_extension')",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["angle", "mean_angle_pair", "distance", "torso_tilt", "builtin"],
+                "description": "Signal kind discriminator"
+            },
+            "joints": triple_joint_array_schema("Three joint names [proximal, vertex, distal] for kind='angle'"),
+            "left": triple_joint_array_schema("Left-side three joint names for kind='mean_angle_pair'"),
+            "right": triple_joint_array_schema("Right-side three joint names for kind='mean_angle_pair'"),
+            "from": prop_str("Start joint name for kind='distance'"),
+            "to": prop_str("End joint name for kind='distance'"),
+            "normalize": { "type": "string", "enum": ["torso", "pixels"], "description": "Normalization basis for kind='distance' (required for distance signals)" },
+            "name": { "type": "string", "enum": ["mean_knee", "mean_hip", "bird_dog_extension"], "description": "Built-in preset name for kind='builtin'" }
+        },
+        "required": ["kind"],
+        "additionalProperties": false
+    })
+}
+
+/// JSON schema for `motions_core::SegmentationSpec` (`#[serde(tag = "mode", rename_all = "snake_case")]`).
+fn segmentation_spec_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "SegmentationSpec tagged by 'mode': cycle (signal, polarity='dip'|'rise', min_amplitude_deg, min_rep_duration_ms, hysteresis_deg, smoothing_window), hold (signal, polarity='above'|'below', threshold, min_duration_ms, min_gap_ms, smoothing_window), or intervals ({mode: 'intervals'})",
+        "properties": {
+            "mode": { "type": "string", "enum": ["cycle", "hold", "intervals"], "description": "Segmentation mode" },
+            "signal": signal_spec_schema(),
+            "polarity": { "type": "string", "enum": ["dip", "rise", "above", "below"], "description": "Signal polarity ('dip'/'rise' for cycle; 'above'/'below' for hold)" },
+            "min_amplitude_deg": { "type": "number", "description": "Cycle minimum amplitude in degrees (> 0, default 20)" },
+            "min_rep_duration_ms": prop_int_range("Cycle minimum repetition duration in ms (>= 100, default 600)", Some(0), None),
+            "hysteresis_deg": { "type": "number", "description": "Cycle hysteresis band in degrees (> 0 and < min_amplitude_deg, default 10)" },
+            "smoothing_window": prop_int_range("Moving-median smoothing window in frames (>= 1, default 5)", Some(1), None),
+            "threshold": { "type": "number", "description": "Hold activation threshold in signal units (required for hold mode)" },
+            "min_duration_ms": prop_int_range("Hold minimum duration in ms (>= 100, default 2000)", Some(0), None),
+            "min_gap_ms": prop_int_range("Hold gap merge tolerance in ms (< min_duration_ms, default 300)", Some(0), None)
+        },
+        "required": ["mode"],
+        "additionalProperties": false
+    })
+}
+
+fn code_rule_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "metric": prop_str("Measurable metric or '<signal_name>.<stat>'"),
+            "op": { "type": "string", "enum": ["gt", "gte", "lt", "lte"] },
+            "threshold": { "type": "number", "description": "Numeric comparison threshold" },
+            "explanation_template": prop_str("Human-readable explanation template")
+        },
+        "required": ["metric", "op", "threshold", "explanation_template"],
+        "additionalProperties": false
+    })
+}
+
+fn reference_rule_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Optional reference-deviation rule for decided_by='code' faults (mutually exclusive with code_rule: a code fault defines exactly one of code_rule or reference_rule). Compares the segment pose profile against reference profiles (mean deviation_pct must exceed threshold_pct for verdict='yes').",
+        "properties": {
+            "threshold_pct": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 500.0, "description": "Mean reference deviation percentage threshold in (0, 500]" },
+            "top_n": prop_int_range("Number of top feature deviations to record in 'deviations' (1..=10, default 3)", Some(1), Some(10)),
+            "reference_rep_id": prop_str("Optional specific reference rep/segment ID to compare against instead of the exercise/view reference pool")
+        },
+        "required": ["threshold_pct"],
+        "additionalProperties": false
+    })
+}
+
+fn rubric_fault_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "One rubric fault checklist entry",
+        "properties": {
+            "id": prop_str("Unique fault identifier"),
+            "title": prop_str("Short fault title"),
+            "description": prop_str("Fault description for reviewers"),
+            "decided_by": { "type": "string", "enum": ["code", "llm"], "description": "Who decides this fault" },
+            "required_views": { "type": "array", "items": { "type": "string", "enum": ["side", "front", "other"] }, "description": "Camera views where this fault applies" },
+            "focus_phases": { "type": "array", "items": { "type": "string" }, "description": "Movement phases to focus on" },
+            "code_rule": code_rule_schema(),
+            "reference_rule": reference_rule_schema(),
+            "good_example": prop_str("Optional good-form example note"),
+            "bad_example": prop_str("Optional bad-form example note"),
+            "auto_label_enabled": { "type": "boolean", "description": "Whether LLM auto-labeling includes this fault (default true)" },
+            "target_joints": { "type": "array", "items": { "type": "string" }, "description": "Canonical target joints for training loss mapping" }
+        },
+        "required": ["id", "title", "description", "decided_by"],
+        "additionalProperties": false
+    })
+}
+
+
 fn tool_with_hints(
     name: &str,
     description: &str,
@@ -257,17 +367,22 @@ fn tool_destructive(name: &str, description: &str, input_schema: Value, idempote
     tool_with_hints(name, description, input_schema, false, true, idempotent, false)
 }
 
-/// Returns the 61 MCP tool definitions exposed by `tools/list`.
+/// Returns the 70 MCP tool definitions exposed by `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_ro(
             "server_health",
-            "Read workbench server health, loaded bundle metadata, test_split_locked, active_pose_model_id, entity counts, and names-only configured_api_key_envs (GET /api/health).",
-            schema(json!({}), &[]),
+            "Read workbench server health, loaded bundle metadata, test_split_locked, active_pose_model_id, entity counts, names-only configured_api_key_envs, and the single server-side `accelerator` status object (also at `environment.accelerator`; GET /api/health). `accelerator` has state (none | detected_not_usable | usable), kind (cuda | mps | null), name, label (human summary shared by all doors), detail (plain-English reason), fix (machine-readable setup options or \"none\"), selftest (pass | fail | not_run), selftest_error, torch_version, torch_cuda_build, cuda_channel, and setup_warning. Legacy `gpu_available` is true only when `accelerator.state == \"usable\"`. Pass `refresh_accelerator: true` to force a fresh hardware detection and GPU self-test (Try again) before returning health; default false reads the cached probe/self-test result.",
+            schema(
+                json!({
+                    "refresh_accelerator": prop_bool("Force fresh accelerator detection and GPU self-test before returning health (the Try again re-check action; default false uses cached probe/self-test result)", false)
+                }),
+                &[],
+            ),
         ),
         tool_ro(
             "pipeline_status",
-            "Show Training pipeline readiness steps and the exact next action (both CLI command and mcp_tool/mcp_args) via GET /api/pipeline/status.",
+            "Show Training pipeline readiness steps (each with run_state: pending|working|reused|done), active run iteration context (run.current_number, run.current_id, run.phase), and the exact next action (both CLI command and mcp_tool/mcp_args) via GET /api/pipeline/status.",
             schema(json!({}), &[]),
         ),
         tool_ro(
@@ -279,6 +394,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "exercise_id": prop_str("Optional exercise_id filter"),
                     "person_id": prop_str("Optional person_id filter"),
                     "has_dots": prop_bool("Optional filter: true for videos with extracted dot tables, false for those without", false),
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional AND-match tag filter: only videos carrying every listed tag" },
                     "limit": prop_int_range("Max videos to return (default 100, max 500)", Some(1), Some(500)),
                     "offset": prop_int_range("Pagination offset (default 0)", Some(0), None)
                 }),
@@ -317,7 +433,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "camera_view": { "type": "string", "enum": ["side", "front", "other"], "description": "Updated camera view tag" },
                     "dataset": prop_str("Updated dataset name"),
                     "licence": prop_str("Updated licence string"),
-                    "commercial_ok": prop_bool("Updated commercial-use licence flag", false)
+                    "commercial_ok": prop_bool("Updated commercial-use licence flag", false),
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional full replacement list of tags (normalized lowercase, deduped, validated against profile tag_fields; pass [] to clear)" }
                 }),
                 &["video_id"],
             ),
@@ -378,12 +495,78 @@ pub fn tool_definitions() -> Vec<Value> {
                 json!({
                     "video_id": prop_str("Optional single video ID to extract (defaults to all videos with a registered pose model)"),
                     "video_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional non-empty list of video IDs to extract" },
-                    "pose_model_path": prop_str("Optional override path to local ONNX pose model"),
+                    "pose_model_path": prop_str("Optional override path to local ONNX pose model (mutually exclusive with pose_model_id)"),
+                    "pose_model_id": prop_str("Optional registered seeing-model ID to extract with (mutually exclusive with pose_model_path)"),
                     "skip_existing": prop_bool("Skip videos whose dot table already exists on disk", false),
+                    "reextract_mismatched": prop_bool("Re-extract videos whose existing dot table pose_model_sha256 differs from the selected target model (skips matching ones; takes precedence over skip_existing, default false)", false),
                     "wait": prop_bool("Wait for background job to finish (default false; prefer polling jobs_get for slow jobs)", false),
                     "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
                 }),
                 &[],
+            ),
+            false,
+        ),
+        tool_rw(
+            "dots_import",
+            "Import external landmark frames (e.g. MediaPipe 33-pt) into a canonical pixel-space dot table via POST /api/jobs/import-dots. Research/offline-only unless a matching ONNX seeing model is registered (runs trained on unbacked external:* dots cannot be promoted: external_dots_not_shippable). Saves an immutable content-addressed raw sidecar under dots_raw/. Max 20,000 strictly-increasing frames per call (split longer videos into separate clips); coordinates and scores validated server-side (score_divisor required for 0-100 scores). Prefer wait=false and monitor with jobs_wait.",
+            schema(
+                json!({
+                    "video_id": prop_str("Imported training video ID whose dimensions, person_id, and licence are already recorded in the index"),
+                    "source": {
+                        "type": "object",
+                        "description": "External landmark extractor provenance",
+                        "properties": {
+                            "model_id": prop_str("External extractor model ID (e.g. mediapipe_pose_landmarker)"),
+                            "model_version": prop_str("External extractor model version string (non-empty)"),
+                            "licence": prop_str("Landmark/dataset licence string (required non-empty, e.g. CC-BY-4.0 or Apache-2.0)"),
+                            "commercial_ok": prop_bool("Whether source licence permits commercial use (default false — never assume commercial cleanliness)", false),
+                            "model_sha256": prop_str("Optional real source model weights SHA-256 (64 lowercase hex chars). When omitted, pose_model_id becomes 'external:<model_id>' and pose_model_sha256 is a deterministic descriptor hash"),
+                            "source_skeleton_name": prop_str("Source landmark layout name (non-empty, e.g. mediapipe_pose_33)"),
+                            "score_divisor": { "type": "number", "exclusiveMinimum": 0.0, "description": "Positive finite divisor applied to raw keypoint scores to map them into 0..=1 (default 1.0; e.g. 100.0 for 0-100 scores)" }
+                        },
+                        "required": ["model_id", "model_version", "licence", "source_skeleton_name"],
+                        "additionalProperties": false
+                    },
+                    "coordinate_space": { "type": "string", "enum": ["normalized", "pixels"], "description": "Coordinate space of incoming x/y values: 'normalized' (0..1 fractions of video width/height) or 'pixels'" },
+                    "joint_map": {
+                        "type": "object",
+                        "description": "Map from canonical target joint name (target_skeleton_id, default coco17) to 0-based source keypoint index (< keypoints.len() per frame). Unmapped canonical joints get score 0.",
+                        "additionalProperties": { "type": "integer", "minimum": 0 }
+                    },
+                    "target_skeleton_id": { "type": "string", "enum": ["coco17", "halpe26"], "description": "Target canonical skeleton layout (default coco17)" },
+                    "frames": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20000,
+                        "description": "1..=20,000 frames with strictly increasing timestamp_ms (first >= 0) and uniform keypoints array length across all frames",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "timestamp_ms": prop_int_range("Frame timestamp in milliseconds (>= 0, strictly increasing across frames)", Some(0), None),
+                                "keypoints": {
+                                    "type": "array",
+                                    "description": "Source keypoints for this frame (same length across all frames)",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "x": { "type": "number", "description": "Keypoint x in coordinate_space units" },
+                                            "y": { "type": "number", "description": "Keypoint y in coordinate_space units" },
+                                            "score": { "type": "number", "description": "Raw keypoint confidence score (divided by source.score_divisor must land in 0..=1)" }
+                                        },
+                                        "required": ["x", "y", "score"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            },
+                            "required": ["timestamp_ms", "keypoints"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "overwrite": prop_bool("Replace an existing dot table for this video (default false; existing dot table without overwrite is rejected 400)", false),
+                    "wait": prop_bool("Wait for background import job to finish (default false; prefer polling jobs_get)", false),
+                    "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
+                }),
+                &["video_id", "source", "coordinate_space", "joint_map", "frames"],
             ),
             false,
         ),
@@ -406,13 +589,51 @@ pub fn tool_definitions() -> Vec<Value> {
             schema(json!({}), &[]),
             true,
         ),
-        tool_rw(
-            "reps_propose",
-            "Find repetitions and build rep evidence task cards (grid.png, chart.png, metrics.json, task.json) via POST /api/jobs/reps. Prefer wait=false (default) and poll jobs_get; when wait=true, MCP defaults to timeout_secs=120.",
+        tool_ro(
+            "signals_compute",
+            "Compute 1-8 named joint-angle/distance/tilt signal curves (timestamps, values, min/max/mean/std/range stats) on an extracted dot table via POST /api/signals/compute. Useful for calibrating custom exercise segmentation and thresholds.",
             schema(
                 json!({
-                    "video_id": prop_str("Optional video ID to propose reps for (defaults to all videos with dot tables)"),
+                    "video_id": prop_str("Imported (or Testing) video ID that already has an extracted dot table"),
+                    "signals": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "description": "1..=8 SignalSpec objects to evaluate",
+                        "items": signal_spec_schema()
+                    },
+                    "max_points": prop_int_range("Maximum curve points to return per signal after bucket averaging (1..=1000, default 200)", Some(1), Some(1000)),
+                    "compare_reference": prop_bool("Also compute reference_comparison (deviation_pct, comparable_features, top_deviations) comparing this clip's pose profile against a reference pose profile (default false)", false),
+                    "reference_segment_id": prop_str("Optional reference label_id, rep_id, or task segment ID to compare against when compare_reference=true (otherwise uses is_reference:true clips for the exercise/view)")
+                }),
+                &["video_id", "signals"],
+            ),
+        ),
+        tool_rw(
+            "reps_propose",
+            "Find repetitions (or hold/interval segments per exercise profile or explicit overrides) and build evidence task cards (grid.png, chart.png, metrics.json, task.json with segment_kind) via POST /api/jobs/reps. Prefer wait=false (default) and poll jobs_get; when wait=true, MCP defaults to timeout_secs=120.",
+            schema(
+                json!({
+                    "video_id": prop_str("Optional single video ID to propose reps for (defaults to all videos with dot tables when video_ids is empty)"),
+                    "video_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional list of video IDs to propose reps/cards for (merged with video_id)" },
                     "keyframes": prop_int_range("Optional keyframes per card (5..=12)", Some(5), Some(12)),
+                    "segmentation": segmentation_spec_schema(),
+                    "intervals": {
+                        "type": "object",
+                        "description": "Optional explicit time ranges per video_id: {video_id: [{start_ms, end_ms}, ...]} (takes precedence over segmentation for listed videos)",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start_ms": prop_int_range("Interval start timestamp in ms (>= 0)", Some(0), None),
+                                    "end_ms": prop_int_range("Interval end timestamp in ms (> start_ms)", Some(0), None)
+                                },
+                                "required": ["start_ms", "end_ms"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
                     "overwrite": prop_bool("Rebuild existing cards", false),
                     "wait": prop_bool("Wait for background job to finish (default false; prefer polling jobs_get)", false),
                     "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
@@ -438,37 +659,99 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_ro(
             "reps_inspect",
-            "Inspect one rep task card (task.json, optional metrics.json, and optional grid/chart/reference images as MCP image blocks) WITHOUT acquiring a label lease.",
+            "Inspect one rep task card by rep_id OR any stateless time interval by (video_id, start_ms, end_ms) without acquiring a lease. Returns metrics and grid/chart(/reference) images as MCP image blocks; optionally includes per-signal stats and overlapping labels.",
             schema(
                 json!({
-                    "rep_id": prop_str("Rep/task-card ID to inspect (e.g. vid_123_r0)"),
-                    "include_images": prop_bool("Download and attach card images as MCP image blocks", true),
-                    "include_reference": prop_bool("Include reference image when present on the card (default true; pass false after seeing reference once)", true),
-                    "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Encoding for grid/reference images (default jpeg — 5-10x smaller than png; chart.png stays PNG)" },
-                    "include_metrics": prop_bool("Also include full metrics.json in the text payload", false)
+                    "rep_id": prop_str("Optional rep/task-card ID to inspect (e.g. vid_123_r0). Provide either non-empty rep_id OR video_id + start_ms + end_ms."),
+                    "video_id": prop_str("Video ID for interval mode (required with start_ms and end_ms when rep_id is omitted)"),
+                    "start_ms": prop_int_range("Interval start timestamp in ms (>= 0, must be < end_ms)", Some(0), None),
+                    "end_ms": prop_int_range("Interval end timestamp in ms (> start_ms)", Some(0), None),
+                    "keyframes": prop_int("Optional keyframe count for interval inspection (default 6)"),
+                    "include_images": prop_bool("Attach grid/chart(/reference) images as MCP image blocks (default true)", true),
+                    "include_reference": prop_bool("Include reference image in rep_id card mode when present (default true)", true),
+                    "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Requested encoding for returned images (default jpeg)" },
+                    "include_metrics": prop_bool("Include full metrics.json in the text payload for rep_id mode (default false; interval mode always includes metrics)", false),
+                    "include_signals": prop_bool("Include evaluated signal stats for the interval/rep range (default false)", false),
+                    "include_labels": prop_bool("Include overlapping saved labels for the interval/rep range (default false)", false)
                 }),
-                &["rep_id"],
+                &[],
             ),
         ),
         tool_ro(
             "rubrics_list",
-            "List all versioned exercise rubrics (GET /api/rubrics).",
+            "List all merged exercise profiles / versioned rubrics including segmentation, signals, tag_fields, phase_labels, and source (builtin or project) (GET /api/rubrics).",
             schema(json!({}), &[]),
         ),
         tool_ro(
             "rubrics_get",
-            "Get one exercise rubric by exercise_id (GET /api/rubrics/{exercise_id}).",
+            "Get one merged exercise profile / versioned rubric by exercise_id including segmentation, signals, tag_fields, phase_labels, faults, and source (GET /api/rubrics/{exercise_id}).",
             schema(
-                json!({ "exercise_id": prop_str("Exercise ID, e.g. squat, glute_bridge, bird_dog") }),
+                json!({ "exercise_id": prop_str("Exercise ID (call rubrics_list to see loaded profiles and rubrics)") }),
                 &["exercise_id"],
             ),
+        ),
+        tool_rw(
+            "exercises_save",
+            "Create or update a versioned exercise profile (cycle, hold, or intervals segmentation, named signals, rubric faults, tags, phase labels) saved atomically to <data_dir>/exercises/{exercise_id}.json via PUT /api/exercises/{exercise_id}. Never modifies repo rubrics/.",
+            schema(
+                json!({
+                    "exercise_id": prop_str("Exercise ID to create or update (ASCII letters, digits, '-' or '_')"),
+                    "faults": {
+                        "type": "array",
+                        "description": "Rubric fault checklist for this exercise",
+                        "items": rubric_fault_schema()
+                    },
+                    "segmentation": segmentation_spec_schema(),
+                    "signals": {
+                        "type": "object",
+                        "description": "Optional named auxiliary signals map: {signal_key: SignalSpec} (keys match ^[a-z][a-z0-9_]*$; 'primary' is reserved)",
+                        "additionalProperties": signal_spec_schema()
+                    },
+                    "required_joints": { "type": "array", "items": { "type": "string" }, "description": "Optional required joint names for this skeleton" },
+                    "body_region": { "type": "string", "enum": ["full_body", "upper_body", "lower_body", "core"], "description": "Optional body region hint" },
+                    "rubric_version": prop_str("Optional MAJOR.MINOR.PATCH version (defaults to '1.0.0' for new profiles; server auto-bumps on structural fault/segmentation changes for existing ones)"),
+                    "title": prop_str("Optional exercise display title (defaults to humanized exercise_id or existing title)"),
+                    "summary": prop_str("Optional short exercise summary"),
+                    "phase_labels": {
+                        "type": "object",
+                        "description": "Optional custom movement phase display labels",
+                        "properties": {
+                            "rest": prop_str("Rest phase label"),
+                            "initiating": prop_str("Moving-in phase label"),
+                            "peak": prop_str("Peak/hold phase label"),
+                            "returning": prop_str("Returning phase label")
+                        },
+                        "required": ["rest", "initiating", "peak", "returning"],
+                        "additionalProperties": false
+                    },
+                    "tag_fields": {
+                        "type": "array",
+                        "description": "Optional tag field rules for labeling filters",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": prop_str("Tag field key (lowercase token, no ':')"),
+                                "values": { "type": "array", "items": { "type": "string" }, "description": "Suggested allowed tag values" },
+                                "allow_custom": { "type": "boolean", "description": "Whether custom values outside 'values' are allowed (default true)" }
+                            },
+                            "required": ["key"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "camera_views": { "type": "array", "items": { "type": "string", "enum": ["side", "front", "other"] }, "description": "Optional supported camera views" },
+                    "skeleton_id": { "type": "string", "enum": ["coco17", "halpe26"], "description": "Skeleton layout (default coco17)" },
+                    "profile_contract": prop_int_range("Profile contract version (only 1 is supported)", Some(1), Some(1))
+                }),
+                &["exercise_id", "faults"],
+            ),
+            true,
         ),
         tool_destructive(
             "rubrics_set_fault",
             "Enable or disable auto_label_enabled on one LLM-decided rubric fault in rubrics/<exercise_id>.json on disk (PATCH /api/rubrics/{exercise_id}/faults/{fault_id}). Useful to re-enable a fault disabled by label_calibrate(apply=true).",
             schema(
                 json!({
-                    "exercise_id": prop_str("Exercise ID, e.g. squat, glute_bridge, bird_dog"),
+                    "exercise_id": prop_str("Exercise ID that has a rubric file (call rubrics_list to see loaded rubrics)"),
                     "fault_id": prop_str("LLM-decided fault ID inside that rubric"),
                     "auto_label_enabled": prop_bool("Set true to enable LLM auto-labeling for this fault, or false to disable it", true)
                 }),
@@ -485,6 +768,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "actor": prop_str("Optional actor override (defaults to MCP client actor)"),
                     "exercise_id": prop_str("Optional filter by exercise_id"),
                     "split": { "type": "string", "enum": ["train", "val", "test"], "description": "Optional split filter (e.g. 'test' to label held-out test reps first)" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional AND-match tag filter on video (or existing label) tags: only lease cards carrying every listed tag" },
                     "include_images": prop_bool("Download and attach card images as MCP image blocks", true),
                     "include_reference": prop_bool("Include reference image when present on the card (default true; pass false after seeing reference once)", true),
                     "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Encoding for grid/reference images (default png; jpeg shrinks payload 5-10x)" }
@@ -556,6 +840,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "exercise_id": prop_str("Optional exercise_id filter"),
                     "video_id": prop_str("Optional video_id filter"),
                     "rep_id": prop_str("Optional rep_id filter"),
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional AND-match tag filter: only labels carrying every listed tag" },
                     "include_submissions": prop_bool("Include full individual submissions & raw_response objects (default false; returns submission_count instead)", false),
                     "limit": prop_int_range("Max labels to return (default 50, max 500)", Some(1), Some(500)),
                     "offset": prop_int_range("Pagination offset (default 0)", Some(0), None)
@@ -564,17 +849,48 @@ pub fn tool_definitions() -> Vec<Value> {
             ),
         ),
         tool_rw(
+            "labels_tag",
+            "Add, remove, or replace tags on one or more saved labels (loops over label_ids calling PATCH /api/labels/{id}/tags). Requires at least one non-empty array among add, remove, or set; do not mix non-empty set with add/remove. Returns {updated: [...RepLabel], errors: [{label_id, error, status, ...}]} (isError=true if all fail). Enforces tag grammar and profile tag_fields per label.",
+            schema(
+                json!({
+                    "label_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Label IDs (lbl_...) to update (at least 1)" },
+                    "add": { "type": "array", "items": { "type": "string" }, "description": "Tags to add to each label's existing tags" },
+                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Tags to remove from each label's tags" },
+                    "set": { "type": "array", "items": { "type": "string" }, "description": "Replacement tag list for each label (cannot be combined with non-empty add/remove)" }
+                }),
+                &["label_ids"],
+            ),
+            true,
+        ),
+        tool_rw(
             "label_create",
-            "Directly create an accepted rep label for a video timestamp range (POST /api/labels) — useful escape hatch when reps_propose finds 0 reps on a tricky clip. Auto-fills person_id and exercise_id from video_id when omitted.",
+            "Directly create a rep label for a video timestamp range (POST /api/labels) — useful escape hatch when reps_propose finds 0 reps on a tricky clip. Status default when omitted: human callers 'accepted', agent:* callers 'proposed' (pass status='accepted' as a deliberate escape hatch, or 'proposed'; 'gold' is rejected — use label_import_gold). Auto-fills person_id and exercise_id from video_id when omitted. Non-empty fault_verdicts require a rubric for exercise_id and known fault_ids (agents cannot set code-decided faults); omit fault_verdicts to save quality + notes only for any exercise.",
             schema(
                 json!({
                     "video_id": prop_str("Imported video ID"),
                     "start_ms": prop_int("Rep start timestamp in ms"),
                     "end_ms": prop_int("Rep end timestamp in ms (> start_ms)"),
                     "quality": { "type": "string", "enum": ["good", "needs_work"], "description": "Overall rep quality" },
+                    "status": { "type": "string", "enum": ["proposed", "accepted"], "description": "Optional direct-create status. Default when omitted: human callers -> 'accepted', agent:* callers -> 'proposed' (candidate awaiting consensus/human review, excluded from training until accepted)." },
                     "person_id": prop_str("Optional person_id (auto-filled from video_id when omitted)"),
-                    "exercise_id": prop_str("Optional exercise_id (auto-filled from video_id when omitted)"),
-                    "fault_joints": { "type": "array", "items": { "type": "string" }, "description": "Optional list of fault/joint names" },
+                    "exercise_id": prop_str("Optional exercise_id (auto-filled from video_id when omitted). Query rubrics_list for available rubric IDs. Non-empty fault_verdicts require a rubric for this exercise."),
+                    "fault_joints": { "type": "array", "items": { "type": "string" }, "description": "Optional list of fault/joint names (legacy body-part list, used only when fault_verdicts is omitted or empty)" },
+                    "fault_verdicts": {
+                        "type": "array",
+                        "description": "Optional rubric-based per-fault verdicts: [{fault_id, decided_by, verdict, confidence, evidence_frame?, reason?}]. Non-empty arrays require a rubric for exercise_id and known non-duplicate fault_ids; agents cannot submit code-decided faults. Takes precedence over fault_joints and derives fault_joints from 'yes' verdicts.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "fault_id": prop_str("Rubric fault ID (e.g. shallow_depth)"),
+                                "decided_by": { "type": "string", "enum": ["code", "llm"], "description": "Who decides this fault (normalized from rubric when found)" },
+                                "verdict": { "type": "string", "enum": ["yes", "no", "cant_tell"], "description": "Whether the fault is present" },
+                                "confidence": { "type": "number", "description": "Confidence in 0..=1" },
+                                "evidence_frame": { "type": "integer", "description": "Optional frame index" },
+                                "reason": prop_str("Optional short reason")
+                            },
+                            "required": ["fault_id", "verdict"]
+                        }
+                    },
                     "notes": prop_str("Optional label notes")
                 }),
                 &["video_id", "start_ms", "end_ms", "quality"],
@@ -607,7 +923,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_rw(
             "label_resolve",
-            "Resolve a disputed label (POST /api/labels/{label_id}/resolve). Flags source='agent' for agent:* actors and source='human' otherwise (plus resolved_by). When resolving a fault-level dispute, pass fault_verdicts too so disagreed faults do not remain cant_tell.",
+            "Resolve a disputed label (POST /api/labels/{label_id}/resolve). Flags source='agent' for agent:* actors and source='human' otherwise (plus resolved_by). When resolving a fault-level dispute, pass fault_verdicts too so disagreed faults do not remain cant_tell (non-empty fault_ids are validated against the label's exercise rubric when one exists).",
             schema(
                 json!({
                     "label_id": prop_str("Label ID (lbl_...) to resolve"),
@@ -646,6 +962,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "api_key_env": prop_str("Name of environment variable on the workbench server holding the API key (never pass the secret key itself)"),
                     "base_url": prop_str("Optional custom API base URL"),
                     "exercise_id": prop_str("Optional exercise_id filter"),
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional AND-match tag filter on video/label tags: only auto-label task cards carrying every listed tag" },
                     "max_tasks": prop_int_range("Optional max number of task cards to label (default 50)", Some(1), None),
                     "max_retries": prop_int_range("Optional retries on 429/5xx (default 2)", Some(0), None),
                     "delay_ms": prop_int_range("Optional delay between requests in ms (default 200)", Some(0), None),
@@ -716,13 +1033,42 @@ pub fn tool_definitions() -> Vec<Value> {
             "Read the latest saved calibration report without recomputing (GET /api/label-tasks/calibration).",
             schema(json!({}), &[]),
         ),
+        tool_ro(
+            "methods_list",
+            "List saved custom training methods with method_contract, method_sha256, description, packages, and updated_at_ms (GET /api/methods). Built-in method is named 'builtin' and is not listed here.",
+            schema(json!({}), &[]),
+        ),
+        tool_rw(
+            "methods_save",
+            "Create or atomically overwrite a custom training method under <data_dir>/methods/<name>/ via PUT /api/methods/{name} (method_contract=1). Both scripts are syntax-checked with python -m py_compile without executing user code before swapping into place. Running a custom method via train_start requires a loopback-only server bind AND settings.allow_custom_training_methods=true (ADR-035 trusted local execution).",
+            schema(
+                json!({
+                    "name": prop_str("Method name: non-empty ASCII letters, digits, '-' or '_' ('builtin' is reserved)"),
+                    "train_py": prop_str("Full Python source of train.py (1..=262144 UTF-8 bytes; must pass python -m py_compile)"),
+                    "export_py": prop_str("Full Python source of export.py (1..=262144 UTF-8 bytes; must pass python -m py_compile)"),
+                    "description": prop_str("Optional short description of the training method"),
+                    "packages": {
+                        "type": "array",
+                        "description": "Optional Python package names checked via importlib.util.find_spec at train_start pre-flight (each matching ^[A-Za-z0-9_.-]+$)",
+                        "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" }
+                    }
+                }),
+                &["name", "train_py", "export_py"],
+            ),
+            true,
+        ),
         tool_destructive(
             "train_start",
-            "Start training + benchmark + versioned ONNX bundle snapshot (POST /api/jobs/train). Permanently locks the test split once pre-flight checks pass, saves the snapshot under runs/<run_id>/, and auto-promotes to live bundle/ only when the locked-test score beats or ties the current champion unless force_promote=true. Prefer wait=false (default) and use jobs_wait/jobs_get.",
+            "Start training + benchmark + versioned ONNX bundle snapshot (POST /api/jobs/train). Permanently locks the test split once pre-flight checks pass, saves the snapshot under runs/<run_id>/, and auto-promotes to live bundle/ only when the locked-test score beats or ties the current champion unless force_promote=true. Accepts `device` (auto | cpu | cuda | mps; default auto) and runs a fresh accelerator self-test pre-flight before any side effect: `auto` warns without blocking and continues on CPU (`gpu_warning` recorded in job stats and logs) when an accelerator is detected but not usable; an explicit `device` naming an unusable accelerator (cuda/mps) fails fast pre-lock with GuardrailError reason_code='accelerator_not_usable', details.accelerator, and suggested_tools, leaving test_split_locked unchanged; an unknown device fails with reason_code='invalid_device'. Run provenance records the device actually used (`TrainingRunEntry.device` and `TrainingRunEntry.accelerator`, plus <run_dir>/run_device.json). Custom methods additionally require loopback bind and allow_custom_training_methods=true. Prefer wait=false (default) and use jobs_wait/jobs_get.",
             schema(
                 json!({
                     "epochs": prop_int_range("Optional training epochs override (1..=200)", Some(1), Some(200)),
                     "force_promote": prop_bool("Promote to live bundle/ even if the locked-test score is lower than the current champion (default false)", false),
+                    "allow_mixed_pose_models": prop_bool("Explicitly allow training when contributing dot tables were extracted with different seeing models (pose_model_sha256) or differ from the bundled pose model; stamps run metadata (default false — otherwise train_start fails pre-lock with GuardrailError reason_code='mixed_pose_models' and suggested_tools)", false),
+                    "method": { "type": "string", "default": "builtin", "description": "Training method name: 'builtin' (default) or a custom method saved via methods_save (custom methods require loopback bind + allow_custom_training_methods=true)" },
+                    "config": { "type": "object", "additionalProperties": true, "description": "Optional method configuration JSON object written to method_config.json (default {})" },
+                    "acknowledge_test_reuse": prop_bool("Explicitly allow training when locked-test evaluation budget is exhausted (default false; stamps run test_adaptive_reuse metadata; otherwise fails pre-lock with reason_code='test_budget_exhausted')", false),
+                    "device": { "type": "string", "enum": ["auto", "cpu", "cuda", "mps"], "default": "auto", "description": "Training device (default auto: uses self-test-verified CUDA/MPS else CPU with gpu_warning recorded in job stats when an accelerator is detected but not usable; explicit cuda/mps fail pre-lock with reason_code='accelerator_not_usable' and suggested_tools when not usable)" },
                     "wait": prop_bool("Wait for background job to finish (default false; prefer jobs_wait/jobs_get)", false),
                     "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
                 }),
@@ -748,6 +1094,21 @@ pub fn tool_definitions() -> Vec<Value> {
                 json!({ "run_id": prop_str("Training run ID (e.g. run_0001)") }),
                 &["run_id"],
             ),
+        ),
+        tool_rw(
+            "runs_evaluate",
+            "Evaluate a saved training run snapshot on 'val' (default; updates run last_val_metrics without consuming test budget) or locked 'test' (consumes locked-test budget; blocked with reason_code='test_budget_exhausted' once budget is exhausted unless acknowledge_test_reuse=true). 'train' is never allowed (POST /api/jobs/evaluate-run). Prefer wait=false and poll jobs_wait/jobs_get.",
+            schema(
+                json!({
+                    "run_id": prop_str("Saved training run ID to evaluate (e.g. run_0001)"),
+                    "split": { "type": "string", "enum": ["val", "test"], "default": "val", "description": "Evaluation split: 'val' (default) or 'test' ('train' is rejected)" },
+                    "acknowledge_test_reuse": prop_bool("Explicitly acknowledge locked-test budget reuse when test budget is exhausted (default false)", false),
+                    "wait": prop_bool("Wait for background evaluation job to finish (default false; prefer jobs_wait/jobs_get)", false),
+                    "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
+                }),
+                &["run_id"],
+            ),
+            false,
         ),
         tool_destructive(
             "runs_promote",
@@ -874,7 +1235,13 @@ pub fn tool_definitions() -> Vec<Value> {
                         "minItems": 4,
                         "maxItems": 4,
                         "description": "Optional 4D input tensor shape (e.g. [1, 192, 192, 3] NHWC or [1, 3, 256, 256] NCHW); auto-detected from ONNX when omitted"
-                    }
+                    },
+                    "joint_map": {
+                        "type": "object",
+                        "additionalProperties": { "type": "integer", "minimum": 0 },
+                        "description": "Optional map from canonical target joint name (for skeleton_id) to 0-based source keypoint index for models emitting non-canonical keypoint layouts (e.g. MediaPipe 33 -> coco17). Must include all 4 core bridge anchors (left_shoulder, right_shoulder, left_hip, right_hip); every index must be < source_keypoint_count when given. Unmapped canonical joints get score 0."
+                    },
+                    "source_keypoint_count": prop_int_range("Optional number of keypoints emitted by the source model (>= 1, e.g. 33); joint_map indices must be < this value", Some(1), None)
                 }),
                 &["model_id", "local_path"],
             ),
@@ -943,11 +1310,12 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_rw(
             "testing_videos_import",
-            "Copy a local video file into the isolated Testing-only sandbox (POST /api/testing/videos/import). Never affects Training datasets or splits.",
+            "Copy a local video file into the isolated Testing-only sandbox (POST /api/testing/videos/import). Never affects Training datasets or splits. Pass extract=true to also start body-dot extraction right after importing (like the Testing page Add Video button).",
             schema(
                 json!({
                     "path": prop_str("Path to local video file on disk"),
-                    "exercise_id": prop_str("Exercise ID, e.g. squat, glute_bridge, bird_dog (default squat)")
+                    "exercise_id": prop_str("Exercise ID, e.g. squat, glute_bridge, bird_dog (default squat)"),
+                    "extract": prop_bool("Also start body-dot extraction on the imported Testing clip immediately (default false)", false)
                 }),
                 &["path"],
             ),
@@ -1013,6 +1381,24 @@ pub fn tool_definitions() -> Vec<Value> {
             ),
             false,
         ),
+        tool_ro(
+            "updates_status",
+            "Read cached software update status, auto_check preference, and dismissed_version without forcing a network fetch (GET /api/updates/status). Use updates_check to query GitHub Releases now.",
+            schema(json!({}), &[]),
+        ),
+        tool_rw(
+            "updates_prefs",
+            "Update software update preferences (PUT /api/updates/prefs): enable/disable automatic startup update checks (`auto_check`), dismiss a specific version (`dismissed_version`), or clear the dismissal (`clear_dismissed=true`).",
+            schema(
+                json!({
+                    "auto_check": prop_bool("Enable or disable automatic update checks on startup", true),
+                    "dismissed_version": prop_str("Release tag/version to hide from update prompts (e.g. 'v0.0.7-prototype')"),
+                    "clear_dismissed": prop_bool("Clear any dismissed version so update notifications show again (overrides dismissed_version when true)", false)
+                }),
+                &[],
+            ),
+            true,
+        ),
         tool_open(
             "motions_guide",
             "Read the built-in motions-lab operating manual (overview & rules, 8-step quickstart + dataset manifest schema, rep labeling workflow, or troubleshooting). Call this first if you are unfamiliar with motions-lab.",
@@ -1030,12 +1416,14 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_open(
             "environment_setup_python",
-            "Create or repair the local Python training venv (`training/.venv`), install PyTorch (auto CUDA/MPS/CPU), core deps (`numpy`, `onnx`, `onnxscript`, `onnxruntime`), and the bundled `motions_py` wheel, then verify imports (POST /api/environment/setup-python).",
+            "Create or repair the local Python training venv (`training/.venv`), install PyTorch (auto CUDA/MPS/CPU), core deps (`numpy`, `onnx`, `onnxscript`, `onnxruntime`), and the bundled `motions_py` wheel, then run a real accelerator self-test and verify imports (POST /api/environment/setup-python). CUDA repair is deliberate: an existing CPU-only PyTorch is uninstalled and replaced instead of being skipped as pip 'already satisfied'. `cuda_channel` defaults to `auto` (newest NVIDIA-driver-supported channel with a compatible wheel for this Python/OS, preferring the installed PyTorch version) or an explicit `cu124`..`cu132`. Final success only says GPU/Metal ready when the self-test passes; an `auto` CPU fallback is recorded in `accelerator.setup_warning` (see job `stats.accelerator`). Downgrade protection: if the only compatible GPU wheel is an older PyTorch than installed, setup stops with job `stats.reason_code = \"downgrade_requires_confirmation\"` (with installed_version, candidate_version, channel) unless `allow_downgrade: true` is passed. Apple silicon repairs MPS once (plain PyPI torch) and training children get `PYTORCH_ENABLE_MPS_FALLBACK=1`; Intel Macs stay CPU-only. When `wait=true` or via `jobs_get`, job `stats.accelerator` carries the full accelerator status object.",
             schema(
                 json!({
                     "python_bin": prop_str("Optional path to a Python 3.11+ interpreter"),
                     "cuda": { "type": "string", "enum": ["auto", "cpu", "cuda"], "description": "PyTorch accelerator selection (default auto)" },
+                    "cuda_channel": { "type": "string", "enum": ["auto", "cu124", "cu126", "cu128", "cu129", "cu130", "cu132"], "default": "auto", "description": "CUDA wheel channel (default auto: newest channel supported by NVIDIA driver with a compatible wheel, preferring installed PyTorch version)" },
                     "recreate": prop_bool("Delete and recreate training/.venv from scratch (default false)", false),
+                    "allow_downgrade": prop_bool("Allow replacing an installed newer PyTorch with an older GPU build (default false: stop and ask via downgrade_requires_confirmation)", false),
                     "wait": prop_bool("Wait for setup job to complete (default false)", false),
                     "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
                 }),
@@ -1086,6 +1474,23 @@ fn fail_msg(msg: impl Into<String>) -> Value {
 fn from_api(res: Result<Value, ClientError>) -> Value {
     match res {
         Ok(v) => ok_json(&v),
+        Err(ClientError::Api { status, body }) => {
+            // Preserve every field of the non-2xx HTTP JSON body verbatim (including
+            // GuardrailError `error`, `reason_code`, `details`, `suggested_tools`). Add
+            // `status` only when the server body did not already carry one so existing
+            // status-checking clients keep working without altering server fields.
+            let payload = match &body {
+                Value::Object(map) => {
+                    let mut out = map.clone();
+                    if !out.contains_key("status") {
+                        out.insert("status".to_string(), json!(status));
+                    }
+                    Value::Object(out)
+                }
+                other => crate::client::api_error_json(status, other),
+            };
+            result_from_parts(vec![text_block(compact_json(&payload))], true)
+        }
         Err(e) => err_json(&e),
     }
 }
@@ -1095,6 +1500,30 @@ fn non_empty_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Joins a `tags` array argument into a comma-separated query parameter value
+/// (returns `None` when omitted or containing no non-empty tag strings).
+fn tags_csv_query(args: &Value) -> Option<String> {
+    let items: Vec<&str> = args
+        .get("tags")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(items.join(","))
+    }
+}
+
+fn non_empty_array_arg(args: &Value, key: &str) -> bool {
+    args.get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
 }
 
 fn wait_for_job_id(
@@ -1281,6 +1710,10 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
     }
     if let Some(sp) = non_empty_str(args, "split") {
         query.push(("split", sp));
+    }
+    let tags_csv = tags_csv_query(args);
+    if let Some(t) = tags_csv.as_deref() {
+        query.push(("tags", t));
     }
     let resp = match client.get_with_query("/api/label-tasks/next", &query) {
         Ok(r) => r,
@@ -1517,10 +1950,64 @@ fn label_next_task_tool(client: &MotionsClient, args: &Value) -> Value {
     result_from_parts(content, false)
 }
 
-fn reps_inspect_tool(client: &MotionsClient, args: &Value) -> Value {
-    let Some(rep_id) = non_empty_str(args, "rep_id") else {
-        return fail_msg("reps_inspect requires a non-empty 'rep_id' string");
+fn decode_inline_image(
+    inline: &Value,
+    b64_key: &str,
+    mime_key: &str,
+    fallback_mime: &str,
+) -> Option<(Vec<u8>, String)> {
+    let encoded = inline.get(b64_key).and_then(Value::as_str)?;
+    let bytes = STANDARD.decode(encoded).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mime = inline
+        .get(mime_key)
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_mime)
+        .to_string();
+    Some((bytes, mime))
+}
+
+/// Shared inline-image -> MCP image block path used identically by `reps_inspect`
+/// card (`rep_id`) mode and stateless interval (`video_id` + range) mode.
+fn inline_images_mcp_blocks(
+    resp: &Value,
+    include_images: bool,
+    include_reference: bool,
+    use_jpeg: bool,
+) -> (Vec<Value>, Vec<&'static str>, Vec<String>) {
+    let mut images_attached: Vec<&'static str> = Vec::new();
+    let mut img_blocks: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    if !include_images {
+        return (img_blocks, images_attached, warnings);
+    }
+    let photo_mime = if use_jpeg { "image/jpeg" } else { "image/png" };
+    let Some(inline) = resp.get("inline_images").filter(|v| v.is_object()) else {
+        warnings.push("server did not return inline_images for this inspection".to_string());
+        return (img_blocks, images_attached, warnings);
     };
+    if let Some((bytes, mime)) = decode_inline_image(inline, "grid_base64", "grid_mime", photo_mime) {
+        images_attached.push("grid.png");
+        img_blocks.push(image_block(&bytes, &mime));
+    }
+    if let Some((bytes, mime)) = decode_inline_image(inline, "chart_base64", "chart_mime", "image/png") {
+        images_attached.push("chart.png");
+        img_blocks.push(image_block(&bytes, &mime));
+    }
+    if include_reference
+        && let Some((bytes, mime)) =
+            decode_inline_image(inline, "reference_base64", "reference_mime", photo_mime)
+    {
+        images_attached.push("reference.png");
+        img_blocks.push(image_block(&bytes, &mime));
+    }
+    (img_blocks, images_attached, warnings)
+}
+
+fn reps_inspect_tool(client: &MotionsClient, args: &Value) -> Value {
+    let rep_id = non_empty_str(args, "rep_id");
     let include_images = args
         .get("include_images")
         .and_then(Value::as_bool)
@@ -1530,97 +2017,209 @@ fn reps_inspect_tool(client: &MotionsClient, args: &Value) -> Value {
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let use_jpeg = non_empty_str(args, "image_format").unwrap_or("jpeg") != "png";
-    let photo_mime = if use_jpeg { "image/jpeg" } else { "image/png" };
-    let photo_query: &[(&str, &str)] = if use_jpeg { &[("format", "jpeg")] } else { &[] };
     let include_metrics = args
         .get("include_metrics")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_signals = args
+        .get("include_signals")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_labels = args
+        .get("include_labels")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
-    let base = format!("/api/label-tasks/{}/files", encode_path_segment(rep_id));
-    let mut task = match client.get(&format!("{base}/task.json")) {
-        Ok(v) => v,
-        Err(e) => return err_json(&e),
-    };
-    let embedded_rubric = strip_task_rubric(&mut task);
-    let task_exercise = task.get("exercise_id").and_then(Value::as_str);
-    let rubric = resolve_live_rubric(client, task_exercise, embedded_rubric);
-    let metrics = if include_metrics {
-        match client.get(&format!("{base}/metrics.json")) {
-            Ok(m) => m,
-            Err(e) => return err_json(&e),
-        }
-    } else {
-        Value::Null
-    };
-
-    let mut images_attached: Vec<&str> = Vec::new();
-    let mut img_blocks: Vec<Value> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    if include_images {
-        let (grid_bytes, grid_mime) = match client.get_bytes_with_query(&format!("{base}/grid.png"), photo_query) {
-            Ok(b) => (b, photo_mime),
-            Err(_) if use_jpeg => match client.get_bytes(&format!("{base}/grid.png")) {
-                Ok(b) => (b, "image/png"),
-                Err(e) => return err_json(&e),
-            },
-            Err(e) => return err_json(&e),
-        };
-        let chart_bytes = match client.get_bytes(&format!("{base}/chart.png")) {
-            Ok(b) => b,
-            Err(e) => return err_json(&e),
-        };
-        images_attached.push("grid.png");
-        images_attached.push("chart.png");
-        img_blocks.push(image_block(&grid_bytes, grid_mime));
-        img_blocks.push(image_block(&chart_bytes, "image/png"));
-        if include_reference
-            && task
-                .pointer("/files/reference")
-                .and_then(Value::as_str)
-                .is_some()
+    if let Some(rep_id) = rep_id {
+        // Card mode: GET /api/reps/{rep_id}
+        let query = [
+            ("include_images", if include_images { "true" } else { "false" }),
+            ("include_reference", if include_reference { "true" } else { "false" }),
+            ("image_format", if use_jpeg { "jpeg" } else { "png" }),
+            ("include_signals", if include_signals { "true" } else { "false" }),
+            ("include_labels", if include_labels { "true" } else { "false" }),
+        ];
+        let resp = match client
+            .get_with_query(&format!("/api/reps/{}", encode_path_segment(rep_id)), &query)
         {
-            match client
-                .get_bytes_with_query(&format!("{base}/reference.png"), photo_query)
-                .map(|b| (b, photo_mime))
-                .or_else(|e| {
-                    if use_jpeg {
-                        client.get_bytes(&format!("{base}/reference.png")).map(|b| (b, "image/png"))
-                    } else {
-                        Err(e)
-                    }
-                }) {
-                Ok((ref_bytes, ref_mime)) => {
-                    images_attached.push("reference.png");
-                    img_blocks.push(image_block(&ref_bytes, ref_mime));
-                }
-                Err(e) => {
-                    warnings.push(format!(
-                        "reference.png was listed on task card but could not be downloaded: {}",
-                        e.to_json()
-                    ));
-                }
+            Ok(v) => v,
+            Err(e) => return from_api(Err(e)),
+        };
+        let mut task = resp.get("task").cloned().unwrap_or(Value::Null);
+        let embedded_rubric = strip_task_rubric(&mut task);
+        let task_exercise = task.get("exercise_id").and_then(Value::as_str);
+        let fallback_rubric = embedded_rubric.or_else(|| resp.get("rubric").cloned());
+        let rubric = resolve_live_rubric(client, task_exercise, fallback_rubric);
+
+        let (img_blocks, images_attached, mut warnings) =
+            inline_images_mcp_blocks(&resp, include_images, include_reference, use_jpeg);
+        if let Some(server_warnings) = resp.get("warnings").and_then(Value::as_array) {
+            for w in server_warnings.iter().filter_map(Value::as_str) {
+                warnings.push(w.to_string());
             }
         }
+
+        let mut payload = json!({
+            "rep_id": rep_id,
+            "task": task,
+            "rubric": rubric,
+            "images_attached": images_attached,
+            "image_format": if use_jpeg { "jpeg" } else { "png" },
+        });
+        if include_metrics {
+            payload["metrics"] = resp.get("metrics").cloned().unwrap_or(Value::Null);
+        }
+        if let Some(signals) = resp.get("signals").filter(|v| !v.is_null()) {
+            payload["signals"] = signals.clone();
+        }
+        if let Some(labels) = resp.get("labels").filter(|v| !v.is_null()) {
+            payload["labels"] = labels.clone();
+        }
+        if !warnings.is_empty() {
+            payload["warnings"] = json!(warnings);
+        }
+
+        let mut content = vec![text_block(compact_json(&payload))];
+        content.extend(img_blocks);
+        return result_from_parts(content, false);
     }
 
-    let mut payload = json!({
-        "rep_id": rep_id,
-        "task": task,
-        "rubric": rubric,
-        "images_attached": images_attached,
-        "image_format": if use_jpeg { "jpeg" } else { "png" },
-    });
-    if include_metrics {
-        payload["metrics"] = metrics;
+    // Stateless interval mode: POST /api/intervals/inspect
+    let (Some(video_id), Some(start_ms), Some(end_ms)) = (
+        non_empty_str(args, "video_id"),
+        args.get("start_ms").and_then(Value::as_u64),
+        args.get("end_ms").and_then(Value::as_u64),
+    )
+    else {
+        return fail_msg(
+            "reps_inspect requires either a non-empty 'rep_id' OR ('video_id', 'start_ms', and 'end_ms' with 0 <= start_ms < end_ms)",
+        );
+    };
+    if start_ms >= end_ms {
+        return fail_msg(format!(
+            "reps_inspect interval mode requires start_ms < end_ms (got start_ms={start_ms}, end_ms={end_ms})"
+        ));
     }
-    if !warnings.is_empty() {
-        payload["warnings"] = json!(warnings);
+
+    let mut body = json!({
+        "video_id": video_id,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "inline": include_images,
+        "image_format": if use_jpeg { "jpeg" } else { "png" },
+        "include_signals": include_signals,
+        "include_labels": include_labels,
+    });
+    if let Some(kf) = args.get("keyframes").and_then(Value::as_u64)
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("keyframes".to_string(), json!(kf));
+    }
+
+    let resp = match client.post("/api/intervals/inspect", &body) {
+        Ok(v) => v,
+        Err(e) => return from_api(Err(e)),
+    };
+    let (img_blocks, images_attached, mcp_warnings) =
+        inline_images_mcp_blocks(&resp, include_images, include_reference, use_jpeg);
+    let mut payload = resp;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("inline_images");
+        obj.insert("images_attached".to_string(), json!(images_attached));
+        obj.insert(
+            "image_format".to_string(),
+            json!(if use_jpeg { "jpeg" } else { "png" }),
+        );
+        if !mcp_warnings.is_empty() {
+            let entry = obj
+                .entry("warnings".to_string())
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = entry.as_array_mut() {
+                arr.extend(mcp_warnings.into_iter().map(Value::String));
+            }
+        }
     }
 
     let mut content = vec![text_block(compact_json(&payload))];
     content.extend(img_blocks);
     result_from_parts(content, false)
+}
+
+fn exercises_save_tool(client: &MotionsClient, args: &Value) -> Value {
+    let Some(exercise_id) = non_empty_str(args, "exercise_id") else {
+        return fail_msg("exercises_save requires a non-empty 'exercise_id' string");
+    };
+    let path = format!("/api/exercises/{}", encode_path_segment(exercise_id));
+    // Best-effort load of an existing profile so omitted optional fields (notably
+    // segmentation and faults defaults) are inherited rather than silently wiped.
+    let existing = client.get(&path).ok();
+
+    let pick = |key: &str, default: Value| -> Value {
+        if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+            return v.clone();
+        }
+        if let Some(ex) = existing.as_ref().and_then(|e| e.get(key)).filter(|v| !v.is_null()) {
+            return ex.clone();
+        }
+        default
+    };
+
+    let rubric_version = if let Some(v) = args.get("rubric_version").and_then(Value::as_str) {
+        json!(v)
+    } else if existing.is_some() {
+        // Let the server's save_profile_atomic auto-bump / preserve logic decide.
+        json!("")
+    } else {
+        json!("1.0.0")
+    };
+    let default_title = {
+        let mut s = String::with_capacity(exercise_id.len() + 1);
+        for (i, part) in exercise_id.split(['_', '-']).filter(|p| !p.is_empty()).enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                s.extend(first.to_uppercase());
+                s.push_str(chars.as_str());
+            }
+        }
+        if s.trim().is_empty() {
+            exercise_id.to_string()
+        } else {
+            s
+        }
+    };
+
+    let mut body = Map::new();
+    body.insert("exercise_id".to_string(), json!(exercise_id));
+    body.insert("faults".to_string(), args.get("faults").cloned().unwrap_or(json!([])));
+    body.insert("profile_contract".to_string(), pick("profile_contract", json!(1)));
+    body.insert("rubric_version".to_string(), rubric_version);
+    body.insert("title".to_string(), pick("title", json!(default_title)));
+    body.insert("summary".to_string(), pick("summary", json!("")));
+    body.insert("skeleton_id".to_string(), pick("skeleton_id", json!("coco17")));
+    body.insert("camera_views".to_string(), pick("camera_views", json!([])));
+    body.insert(
+        "segmentation".to_string(),
+        pick("segmentation", json!({ "mode": "intervals" })),
+    );
+    body.insert("signals".to_string(), pick("signals", json!({})));
+    body.insert("required_joints".to_string(), pick("required_joints", json!([])));
+    body.insert("tag_fields".to_string(), pick("tag_fields", json!([])));
+    for opt_key in ["body_region", "phase_labels"] {
+        if let Some(v) = args.get(opt_key).filter(|v| !v.is_null()) {
+            body.insert(opt_key.to_string(), v.clone());
+        } else if let Some(v) = existing
+            .as_ref()
+            .and_then(|e| e.get(opt_key))
+            .filter(|v| !v.is_null())
+        {
+            body.insert(opt_key.to_string(), v.clone());
+        }
+    }
+
+    from_api(client.put(&path, &Value::Object(body)))
 }
 
 fn label_submit_tool(client: &MotionsClient, args: &Value) -> Value {
@@ -1794,25 +2393,51 @@ fn validate_value_against_prop(tool_name: &str, key: &str, val: &Value, prop_sch
                 arr.len()
             ));
         }
-        if let Some(item_schema) = prop_schema.get("items")
-            && let Some(item_type) = item_schema.get("type").and_then(Value::as_str)
-            && item_type != "object"
-        {
+        if let Some(item_schema) = prop_schema.get("items").filter(|s| s.is_object()) {
             for (i, item) in arr.iter().enumerate() {
-                if !value_matches_primitive_type(item, item_type) {
-                    return Err(format!(
-                        "Invalid type for '{key}[{i}]' on tool '{tool_name}': expected {item_type}, got {}",
-                        json_type_name(item)
-                    ));
-                }
-                if let Some(n) = item.as_f64()
-                    && let Some(min) = item_schema.get("minimum").and_then(Value::as_f64)
-                    && n < min
+                validate_value_against_prop(
+                    tool_name,
+                    &format!("{key}[{i}]"),
+                    item,
+                    item_schema,
+                )?;
+            }
+        }
+    }
+
+    if let Some(obj) = val.as_object() {
+        let props = prop_schema.get("properties").and_then(Value::as_object);
+        let additional = prop_schema.get("additionalProperties");
+
+        if let Some(required) = prop_schema.get("required").and_then(Value::as_array) {
+            for req in required {
+                if let Some(req_key) = req.as_str()
+                    && matches!(obj.get(req_key), None | Some(Value::Null))
                 {
                     return Err(format!(
-                        "Argument '{key}[{i}]' on tool '{tool_name}' must be >= {min} (got {item})"
+                        "Missing required argument '{key}.{req_key}' for tool '{tool_name}'"
                     ));
                 }
+            }
+        }
+
+        for (k, v) in obj {
+            if v.is_null() {
+                continue;
+            }
+            let child_key = format!("{key}.{k}");
+            if let Some(sub_schema) = props.and_then(|p| p.get(k)) {
+                validate_value_against_prop(tool_name, &child_key, v, sub_schema)?;
+            } else if let Some(map_val_schema) = additional.filter(|a| a.is_object()) {
+                validate_value_against_prop(tool_name, &child_key, v, map_val_schema)?;
+            } else if additional == Some(&Value::Bool(false)) {
+                let allowed: Vec<&str> = props
+                    .map(|p| p.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Unknown argument '{key}.{k}' for tool '{tool_name}'. Allowed properties here: {}.",
+                    allowed.join(", ")
+                ));
             }
         }
     }
@@ -1883,7 +2508,20 @@ fn dispatch_tool(
     }
 
     let out = match name {
-        "server_health" => from_api(client.get("/api/health")),
+        "server_health" => {
+            let refresh_accelerator = args
+                .get("refresh_accelerator")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if refresh_accelerator {
+                match client.post("/api/environment/accelerator/check", &json!({})) {
+                    Ok(_) => from_api(client.get("/api/health")),
+                    Err(e) => from_api(Err(e)),
+                }
+            } else {
+                from_api(client.get("/api/health"))
+            }
+        }
         "pipeline_status" => from_api(client.get("/api/pipeline/status")),
         "videos_list" => {
             let mut owned: Vec<(&str, String)> = Vec::new();
@@ -1898,6 +2536,9 @@ fn dispatch_tool(
             }
             if let Some(hd) = args.get("has_dots").and_then(Value::as_bool) {
                 owned.push(("has_dots", hd.to_string()));
+            }
+            if let Some(t) = tags_csv_query(args) {
+                owned.push(("tags", t));
             }
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100);
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
@@ -1927,7 +2568,7 @@ fn dispatch_tool(
                 "is_reference": is_reference,
             });
             if let Some(obj) = body.as_object_mut() {
-                for k in ["camera_view", "dataset", "licence", "commercial_ok"] {
+                for k in ["camera_view", "dataset", "licence", "commercial_ok", "skip_existing"] {
                     if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                         obj.insert(k.to_string(), v.clone());
                     }
@@ -1949,6 +2590,7 @@ fn dispatch_tool(
                 "dataset",
                 "licence",
                 "commercial_ok",
+                "tags",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     body.insert(k.to_string(), v.clone());
@@ -1956,7 +2598,7 @@ fn dispatch_tool(
             }
             if body.is_empty() {
                 return Ok(fail_msg(
-                    "videos_update requires at least one field to update (person_id, exercise_id, split, is_reference, camera_view, dataset, licence, or commercial_ok)",
+                    "videos_update requires at least one field to update (person_id, exercise_id, split, is_reference, camera_view, dataset, licence, commercial_ok, or tags)",
                 ));
             }
             from_api(client.patch(
@@ -1995,6 +2637,9 @@ fn dispatch_tool(
                     ));
                 }
             }
+            if let Some(sm) = args.get("skip_missing").filter(|v| !v.is_null()) {
+                body.insert("skip_missing".to_string(), sm.clone());
+            }
             from_api(client.post("/api/datasets/import", &Value::Object(body)))
         }
         "extract_dots" => {
@@ -2017,13 +2662,39 @@ fn dispatch_tool(
             if let Some(p) = non_empty_str(args, "pose_model_path") {
                 body.insert("pose_model_path".to_string(), json!(p));
             }
+            if let Some(pmid) = non_empty_str(args, "pose_model_id") {
+                body.insert("pose_model_id".to_string(), json!(pmid));
+            }
             if let Some(skip) = args.get("skip_existing").and_then(Value::as_bool) {
                 body.insert("skip_existing".to_string(), json!(skip));
+            }
+            if let Some(rem) = args.get("reextract_mismatched").and_then(Value::as_bool) {
+                body.insert("reextract_mismatched".to_string(), json!(rem));
             }
             let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
             start_or_wait_job(
                 client,
                 client.post("/api/jobs/extract", &Value::Object(body)),
+                wait,
+                timeout_arg(args),
+                on_progress,
+            )
+        }
+        "dots_import" => {
+            let Some(video_id) = non_empty_str(args, "video_id") else {
+                return Ok(fail_msg("dots_import requires a non-empty 'video_id'"));
+            };
+            let mut body = Map::new();
+            body.insert("video_id".to_string(), json!(video_id));
+            for k in ["source", "coordinate_space", "joint_map", "target_skeleton_id", "frames", "overwrite"] {
+                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                    body.insert(k.to_string(), v.clone());
+                }
+            }
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            start_or_wait_job(
+                client,
+                client.post("/api/jobs/import-dots", &Value::Object(body)),
                 wait,
                 timeout_arg(args),
                 on_progress,
@@ -2039,13 +2710,35 @@ fn dispatch_tool(
             from_api(client.post("/api/splits/auto", &Value::Object(body)))
         }
         "splits_lock" => from_api(client.post("/api/splits/lock", &json!({}))),
+        "signals_compute" => {
+            let Some(vid) = non_empty_str(args, "video_id") else {
+                return Ok(fail_msg("signals_compute requires a non-empty 'video_id'"));
+            };
+            let signals = args.get("signals").cloned().unwrap_or_else(|| json!([]));
+            let mut body = json!({
+                "video_id": vid,
+                "signals": signals,
+            });
+            if let Some(mp) = args.get("max_points").filter(|v| !v.is_null()) {
+                body["max_points"] = mp.clone();
+            }
+            if let Some(cr) = args.get("compare_reference").and_then(Value::as_bool) {
+                body["compare_reference"] = json!(cr);
+            }
+            if let Some(rsid) = non_empty_str(args, "reference_segment_id") {
+                body["reference_segment_id"] = json!(rsid);
+            }
+            from_api(client.post("/api/signals/compute", &body))
+        }
         "reps_propose" => {
             let mut body = Map::new();
             if let Some(vid) = non_empty_str(args, "video_id") {
                 body.insert("video_id".to_string(), json!(vid));
             }
-            if let Some(kf) = args.get("keyframes").filter(|v| !v.is_null()) {
-                body.insert("keyframes".to_string(), kf.clone());
+            for k in ["video_ids", "segmentation", "intervals", "keyframes"] {
+                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                    body.insert(k.to_string(), v.clone());
+                }
             }
             body.insert(
                 "overwrite".to_string(),
@@ -2088,6 +2781,7 @@ fn dispatch_tool(
             };
             from_api(client.get(&format!("/api/rubrics/{}", encode_path_segment(ex))))
         }
+        "exercises_save" => exercises_save_tool(client, args),
         "rubrics_set_fault" => {
             let Some(ex) = non_empty_str(args, "exercise_id") else {
                 return Ok(fail_msg("rubrics_set_fault requires 'exercise_id'"));
@@ -2140,6 +2834,9 @@ fn dispatch_tool(
             if let Some(rid) = non_empty_str(args, "rep_id") {
                 owned.push(("rep_id", rid.to_string()));
             }
+            if let Some(t) = tags_csv_query(args) {
+                owned.push(("tags", t));
+            }
             let include_subs = args
                 .get("include_submissions")
                 .and_then(Value::as_bool)
@@ -2152,9 +2849,70 @@ fn dispatch_tool(
             let query: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             from_api(client.get_with_query("/api/labels", &query))
         }
+        "labels_tag" => {
+            if !non_empty_array_arg(args, "add")
+                && !non_empty_array_arg(args, "remove")
+                && !non_empty_array_arg(args, "set")
+            {
+                return Ok(fail_msg(
+                    "labels_tag requires at least one non-empty array among 'add', 'remove', or 'set'",
+                ));
+            }
+            if non_empty_array_arg(args, "set")
+                && (non_empty_array_arg(args, "add") || non_empty_array_arg(args, "remove"))
+            {
+                return Ok(fail_msg(
+                    "labels_tag cannot combine a non-empty 'set' with 'add' or 'remove'; pass only 'set' or only 'add'/'remove'",
+                ));
+            }
+            let label_ids: Vec<&str> = args
+                .get("label_ids")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if label_ids.is_empty() {
+                return Ok(fail_msg("labels_tag requires at least one non-empty label ID in 'label_ids'"));
+            }
+            let mut patch_body = Map::new();
+            for k in ["add", "remove", "set"] {
+                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                    patch_body.insert(k.to_string(), v.clone());
+                }
+            }
+            let body = Value::Object(patch_body);
+            let mut updated = Vec::new();
+            let mut errors = Vec::new();
+            for lid in label_ids {
+                match client.patch(
+                    &format!("/api/labels/{}/tags", encode_path_segment(lid)),
+                    &body,
+                ) {
+                    Ok(v) => updated.push(v),
+                    Err(e) => {
+                        let mut err_obj = e.to_json();
+                        if let Some(obj) = err_obj.as_object_mut() {
+                            obj.insert("label_id".to_string(), json!(lid));
+                        }
+                        errors.push(err_obj);
+                    }
+                }
+            }
+            let all_failed = updated.is_empty() && !errors.is_empty();
+            result_from_parts(
+                vec![text_block(compact_json(&json!({
+                    "updated": updated,
+                    "errors": errors,
+                })))],
+                all_failed,
+            )
+        }
         "label_create" => {
             let mut body = Map::new();
-            for k in ["video_id", "person_id", "exercise_id", "quality", "notes"] {
+            for k in ["video_id", "person_id", "exercise_id", "quality", "notes", "status"] {
                 if let Some(v) = non_empty_str(args, k) {
                     body.insert(k.to_string(), json!(v));
                 }
@@ -2167,6 +2925,9 @@ fn dispatch_tool(
             }
             if let Some(fj) = args.get("fault_joints") {
                 body.insert("fault_joints".to_string(), fj.clone());
+            }
+            if let Some(fv) = args.get("fault_verdicts") {
+                body.insert("fault_verdicts".to_string(), fv.clone());
             }
             from_api(client.post("/api/labels", &Value::Object(body)))
         }
@@ -2238,7 +2999,7 @@ fn dispatch_tool(
                 "api_key_env": api_key_env,
             });
             if let Some(obj) = body.as_object_mut() {
-                for k in ["base_url", "exercise_id", "max_tasks", "max_retries", "delay_ms", "actor"] {
+                for k in ["base_url", "exercise_id", "tags", "max_tasks", "max_retries", "delay_ms", "actor"] {
                     if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                         obj.insert(k.to_string(), v.clone());
                     }
@@ -2280,6 +3041,22 @@ fn dispatch_tool(
             from_api(client.post("/api/label-tasks/calibrate", &Value::Object(body)))
         }
         "label_calibration_get" => from_api(client.get("/api/label-tasks/calibration")),
+        "methods_list" => from_api(client.get("/api/methods")),
+        "methods_save" => {
+            let Some(name) = non_empty_str(args, "name") else {
+                return Ok(fail_msg("methods_save requires a non-empty 'name'"));
+            };
+            let mut body = Map::new();
+            for k in ["train_py", "export_py", "description", "packages"] {
+                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                    body.insert(k.to_string(), v.clone());
+                }
+            }
+            from_api(client.put(
+                &format!("/api/methods/{}", encode_path_segment(name)),
+                &Value::Object(body),
+            ))
+        }
         "train_start" => {
             let mut body = Map::new();
             if let Some(e) = args.get("epochs").filter(|v| !v.is_null()) {
@@ -2289,6 +3066,21 @@ fn dispatch_tool(
                 && fp
             {
                 body.insert("force_promote".to_string(), json!(true));
+            }
+            if let Some(am) = args.get("allow_mixed_pose_models").and_then(Value::as_bool) {
+                body.insert("allow_mixed_pose_models".to_string(), json!(am));
+            }
+            if let Some(m) = non_empty_str(args, "method") {
+                body.insert("method".to_string(), json!(m));
+            }
+            if let Some(cfg) = args.get("config").filter(|v| !v.is_null()) {
+                body.insert("config".to_string(), cfg.clone());
+            }
+            if let Some(atr) = args.get("acknowledge_test_reuse").and_then(Value::as_bool) {
+                body.insert("acknowledge_test_reuse".to_string(), json!(atr));
+            }
+            if let Some(d) = non_empty_str(args, "device") {
+                body.insert("device".to_string(), json!(d));
             }
             let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
             start_or_wait_job(
@@ -2315,6 +3107,29 @@ fn dispatch_tool(
                 return Ok(fail_msg("runs_get requires 'run_id'"));
             };
             from_api(client.get(&format!("/api/runs/{}", encode_path_segment(id))))
+        }
+        "runs_evaluate" => {
+            let Some(run_id) = non_empty_str(args, "run_id") else {
+                return Ok(fail_msg("runs_evaluate requires a non-empty 'run_id'"));
+            };
+            let split = non_empty_str(args, "split").unwrap_or("val");
+            let acknowledge_test_reuse = args
+                .get("acknowledge_test_reuse")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let body = json!({
+                "run_id": run_id,
+                "split": split,
+                "acknowledge_test_reuse": acknowledge_test_reuse,
+            });
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            start_or_wait_job(
+                client,
+                client.post("/api/jobs/evaluate-run", &body),
+                wait,
+                timeout_arg(args),
+                on_progress,
+            )
         }
         "runs_promote" => {
             let Some(id) = non_empty_str(args, "run_id") else {
@@ -2436,6 +3251,12 @@ fn dispatch_tool(
                 if let Some(sz) = args.get("input_size").filter(|v| !v.is_null()) {
                     obj.insert("input_size".to_string(), sz.clone());
                 }
+                if let Some(jm) = args.get("joint_map").filter(|v| !v.is_null()) {
+                    obj.insert("joint_map".to_string(), jm.clone());
+                }
+                if let Some(k) = args.get("source_keypoint_count").filter(|v| !v.is_null()) {
+                    obj.insert("source_keypoint_count".to_string(), k.clone());
+                }
             }
             from_api(client.post("/api/models/register", &body))
         }
@@ -2462,11 +3283,37 @@ fn dispatch_tool(
             let Some(path) = non_empty_str(args, "path") else {
                 return Ok(fail_msg("testing_videos_import requires 'path'"));
             };
+            let do_extract = args.get("extract").and_then(Value::as_bool).unwrap_or(false);
             let mut body = json!({ "path": path });
             if let Some(ex) = non_empty_str(args, "exercise_id") {
                 body["exercise_id"] = json!(ex);
             }
-            from_api(client.post("/api/testing/videos/import", &body))
+            match client.post("/api/testing/videos/import", &body) {
+                Ok(video) if do_extract => {
+                    let vid = video.get("video_id").and_then(Value::as_str).unwrap_or("");
+                    match client.post(
+                        &format!("/api/testing/videos/{}/extract", encode_path_segment(vid)),
+                        &json!({}),
+                    ) {
+                        Ok(job) => ok_json(&json!({
+                            "video": video,
+                            "extract_started": true,
+                            "extract_job": job,
+                        })),
+                        Err(e) => result_from_parts(
+                            vec![text_block(compact_json(&json!({
+                                "error": format!("Testing clip imported as {vid}, but dot extraction could not start: {}", e.to_json().get("error").and_then(Value::as_str).unwrap_or("extract failed")),
+                                "video": video,
+                                "extract_started": false,
+                                "status": e.to_json().get("status").cloned().unwrap_or(Value::Null),
+                            })))],
+                            true,
+                        ),
+                    }
+                }
+                Ok(video) => ok_json(&video),
+                Err(e) => err_json(&e),
+            }
         }
         "testing_videos_extract" => {
             let Some(vid) = non_empty_str(args, "video_id") else {
@@ -2505,6 +3352,25 @@ fn dispatch_tool(
                 &format!("/api/testing/videos/{}/evaluate", encode_path_segment(vid)),
                 &Value::Object(body),
             ))
+        }
+        "updates_status" => from_api(client.get("/api/updates/status")),
+        "updates_prefs" => {
+            let mut body = Map::new();
+            if let Some(v) = args.get("auto_check").filter(|v| !v.is_null()) {
+                body.insert("auto_check".to_string(), v.clone());
+            }
+            if let Some(v) = non_empty_str(args, "dismissed_version") {
+                body.insert("dismissed_version".to_string(), json!(v));
+            }
+            if args.get("clear_dismissed").and_then(Value::as_bool) == Some(true) {
+                body.insert("clear_dismissed".to_string(), json!(true));
+            }
+            if body.is_empty() {
+                return Ok(fail_msg(
+                    "updates_prefs requires at least one of 'auto_check', 'dismissed_version', or 'clear_dismissed'",
+                ));
+            }
+            from_api(client.put("/api/updates/prefs", &Value::Object(body)))
         }
         "updates_check" => {
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(true);
@@ -2551,8 +3417,14 @@ fn dispatch_tool(
             if let Some(c) = non_empty_str(args, "cuda") {
                 body.insert("cuda".to_string(), json!(c));
             }
+            if let Some(ch) = non_empty_str(args, "cuda_channel") {
+                body.insert("cuda_channel".to_string(), json!(ch));
+            }
             if let Some(r) = args.get("recreate").and_then(Value::as_bool) {
                 body.insert("recreate".to_string(), json!(r));
+            }
+            if let Some(ad) = args.get("allow_downgrade").and_then(Value::as_bool) {
+                body.insert("allow_downgrade".to_string(), json!(ad));
             }
             let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
             start_or_wait_job(
@@ -2811,9 +3683,9 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn tool_list_has_all_47_tools_with_valid_schemas_and_annotations() {
+    fn tool_list_has_all_70_tools_with_valid_schemas_and_annotations() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 61);
+        assert_eq!(tools.len(), 70);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "server_health",
@@ -2825,19 +3697,23 @@ mod tests {
             "videos_dots_summary",
             "dataset_import",
             "extract_dots",
+            "dots_import",
             "splits_auto",
             "splits_lock",
+            "signals_compute",
             "reps_propose",
             "reps_list",
             "reps_inspect",
             "rubrics_list",
             "rubrics_get",
+            "exercises_save",
             "rubrics_set_fault",
             "label_next_task",
             "label_release",
             "label_submit",
             "label_summary",
             "labels_list",
+            "labels_tag",
             "labels_delete",
             "label_disputed",
             "label_resolve",
@@ -2845,9 +3721,12 @@ mod tests {
             "label_import_gold",
             "label_calibrate",
             "label_calibration_get",
+            "methods_list",
+            "methods_save",
             "train_start",
             "runs_list",
             "runs_get",
+            "runs_evaluate",
             "runs_promote",
             "runs_delete",
             "jobs_list",
@@ -2872,8 +3751,10 @@ mod tests {
             "testing_videos_extract",
             "testing_videos_delete",
             "testing_videos_evaluate",
+            "updates_status",
             "updates_check",
             "updates_apply",
+            "updates_prefs",
             "motions_guide",
             "environment_setup_python",
         ] {
@@ -2919,6 +3800,222 @@ mod tests {
         assert!(by_name("label_next_task")["inputSchema"]["properties"]["include_reference"].is_object());
         assert!(by_name("label_next_task")["inputSchema"]["properties"]["image_format"].is_object());
         assert!(by_name("bundle_verify")["inputSchema"]["properties"]["dir"].is_object());
+
+        assert_eq!(by_name("signals_compute")["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(by_name("signals_compute")["inputSchema"]["required"], json!(["video_id", "signals"]));
+        assert_eq!(by_name("signals_compute")["inputSchema"]["properties"]["signals"]["minItems"], json!(1));
+        assert_eq!(by_name("signals_compute")["inputSchema"]["properties"]["signals"]["maxItems"], json!(8));
+        assert_eq!(by_name("exercises_save")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(by_name("exercises_save")["inputSchema"]["required"], json!(["exercise_id", "faults"]));
+        assert!(by_name("reps_inspect")["inputSchema"].get("required").is_none());
+        assert_eq!(by_name("reps_inspect")["inputSchema"]["properties"]["include_signals"]["default"], json!(false));
+        assert_eq!(by_name("reps_inspect")["inputSchema"]["properties"]["include_labels"]["default"], json!(false));
+        for rname in ["rubrics_list", "rubrics_get"] {
+            let desc = by_name(rname)["description"].as_str().unwrap();
+            assert!(desc.contains("merged") && desc.contains("profile"), "{rname} description must note merged profiles: {desc}");
+        }
+
+        // Slice 1B schemas (ADR-035).
+        assert_eq!(by_name("labels_tag")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(by_name("labels_tag")["inputSchema"]["required"], json!(["label_ids"]));
+        assert_eq!(by_name("labels_tag")["inputSchema"]["properties"]["label_ids"]["minItems"], json!(1));
+        for field in ["add", "remove", "set"] {
+            assert_eq!(by_name("labels_tag")["inputSchema"]["properties"][field]["type"], json!("array"));
+        }
+        for tname in ["videos_list", "videos_update", "labels_list", "label_next_task", "label_autolabel"] {
+            assert_eq!(by_name(tname)["inputSchema"]["properties"]["tags"]["type"], json!("array"), "{tname} tags");
+        }
+        assert_eq!(by_name("label_create")["inputSchema"]["properties"]["status"]["enum"], json!(["proposed", "accepted"]));
+        assert!(by_name("label_create")["inputSchema"]["properties"]["status"]["description"].as_str().unwrap().contains("agent:*"));
+        assert!(by_name("extract_dots")["inputSchema"]["properties"]["pose_model_id"].is_object());
+        assert_eq!(by_name("extract_dots")["inputSchema"]["properties"]["reextract_mismatched"]["default"], json!(false));
+        assert_eq!(by_name("train_start")["inputSchema"]["properties"]["allow_mixed_pose_models"]["default"], json!(false));
+        assert_eq!(by_name("signals_compute")["inputSchema"]["properties"]["compare_reference"]["default"], json!(false));
+        assert!(by_name("signals_compute")["inputSchema"]["properties"]["reference_segment_id"].is_object());
+        let ref_rule = &by_name("exercises_save")["inputSchema"]["properties"]["faults"]["items"]["properties"]["reference_rule"];
+        assert_eq!(ref_rule["additionalProperties"], json!(false));
+        assert_eq!(ref_rule["required"], json!(["threshold_pct"]));
+        for p in ["threshold_pct", "top_n", "reference_rep_id"] {
+            assert!(ref_rule["properties"][p].is_object(), "reference_rule missing {p}");
+        }
+
+        // Slice 2 + Slice 3 schemas (ADR-035): 66 -> 70 tools.
+        assert_eq!(by_name("methods_list")["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(by_name("methods_list")["inputSchema"]["additionalProperties"], json!(false));
+        assert_eq!(by_name("methods_save")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(
+            by_name("methods_save")["inputSchema"]["required"],
+            json!(["name", "train_py", "export_py"])
+        );
+        assert_eq!(by_name("methods_save")["inputSchema"]["properties"]["packages"]["type"], json!("array"));
+        assert_eq!(by_name("train_start")["inputSchema"]["properties"]["method"]["type"], json!("string"));
+        assert_eq!(by_name("train_start")["inputSchema"]["properties"]["config"]["type"], json!("object"));
+        assert_eq!(by_name("train_start")["inputSchema"]["properties"]["config"]["additionalProperties"], json!(true));
+        assert_eq!(by_name("train_start")["inputSchema"]["properties"]["acknowledge_test_reuse"]["default"], json!(false));
+
+        assert_eq!(by_name("runs_evaluate")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(by_name("runs_evaluate")["inputSchema"]["required"], json!(["run_id"]));
+        assert_eq!(by_name("runs_evaluate")["inputSchema"]["properties"]["split"]["enum"], json!(["val", "test"]));
+        assert_eq!(by_name("runs_evaluate")["inputSchema"]["properties"]["split"]["default"], json!("val"));
+        assert_eq!(by_name("runs_evaluate")["inputSchema"]["properties"]["wait"]["default"], json!(false));
+
+        assert_eq!(by_name("models_register")["inputSchema"]["properties"]["joint_map"]["additionalProperties"]["type"], json!("integer"));
+        assert_eq!(by_name("models_register")["inputSchema"]["properties"]["joint_map"]["additionalProperties"]["minimum"], json!(0));
+        assert_eq!(by_name("models_register")["inputSchema"]["properties"]["source_keypoint_count"]["minimum"], json!(1));
+
+        assert_eq!(by_name("dots_import")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(
+            by_name("dots_import")["inputSchema"]["required"],
+            json!(["video_id", "source", "coordinate_space", "joint_map", "frames"])
+        );
+        let di_props = &by_name("dots_import")["inputSchema"]["properties"];
+        assert_eq!(di_props["coordinate_space"]["enum"], json!(["normalized", "pixels"]));
+        assert_eq!(di_props["target_skeleton_id"]["enum"], json!(["coco17", "halpe26"]));
+        assert_eq!(di_props["joint_map"]["additionalProperties"]["minimum"], json!(0));
+        assert_eq!(di_props["frames"]["maxItems"], json!(20000));
+        assert_eq!(di_props["frames"]["items"]["additionalProperties"], json!(false));
+        assert_eq!(di_props["source"]["required"], json!(["model_id", "model_version", "licence", "source_skeleton_name"]));
+        assert_eq!(di_props["source"]["additionalProperties"], json!(false));
+    }
+
+    #[test]
+    fn slice_2_and_3_tool_args_validate_locally() {
+        let defs = tool_definitions();
+        let schema_for = |name: &str| {
+            defs.iter()
+                .find(|t| t["name"] == json!(name))
+                .unwrap_or_else(|| panic!("tool {name} exists"))["inputSchema"]
+                .clone()
+        };
+
+        // Valid payloads pass local schema validation.
+        assert!(validate_tool_args("methods_save", &schema_for("methods_save"), &json!({
+            "name": "my_method", "train_py": "print(1)\n", "export_py": "print(2)\n",
+            "description": "test", "packages": ["numpy", "torch"]
+        })).is_ok());
+        assert!(validate_tool_args("methods_list", &schema_for("methods_list"), &json!({})).is_ok());
+        assert!(validate_tool_args("runs_evaluate", &schema_for("runs_evaluate"), &json!({
+            "run_id": "run_0001"
+        })).is_ok());
+        assert!(validate_tool_args("runs_evaluate", &schema_for("runs_evaluate"), &json!({
+            "run_id": "run_0001", "split": "test", "acknowledge_test_reuse": true, "wait": true, "timeout_secs": 30
+        })).is_ok());
+        let di_valid = json!({
+            "video_id": "vid_1",
+            "source": {
+                "model_id": "mp", "model_version": "1", "licence": "Apache-2.0",
+                "source_skeleton_name": "mediapipe_33", "score_divisor": 100.0
+            },
+            "coordinate_space": "normalized",
+            "joint_map": {"left_hip": 23, "right_hip": 24},
+            "target_skeleton_id": "coco17",
+            "frames": [{"timestamp_ms": 0, "keypoints": [{"x": 0.5, "y": 0.5, "score": 90.0}]}],
+            "overwrite": false, "wait": true, "timeout_secs": 30
+        });
+        assert!(validate_tool_args("dots_import", &schema_for("dots_import"), &di_valid).is_ok());
+        assert!(validate_tool_args("train_start", &schema_for("train_start"), &json!({
+            "method": "my_method", "config": {"lr": 0.001, "layers": [2, 3]}, "acknowledge_test_reuse": true
+        })).is_ok());
+        assert!(validate_tool_args("models_register", &schema_for("models_register"), &json!({
+            "model_id": "m33", "local_path": "/tmp/m.onnx",
+            "joint_map": {"left_hip": 23, "right_hip": 24}, "source_keypoint_count": 33
+        })).is_ok());
+
+        // Invalid payloads fail local schema validation (no network round-trip).
+        let bad_cases: Vec<(&str, Value)> = vec![
+            ("methods_save", json!({"name": "m", "train_py": "x"})),
+            ("methods_save", json!({"name": "m", "train_py": "x", "export_py": "y", "packages": "numpy"})),
+            ("methods_list", json!({"extra": 1})),
+            ("runs_evaluate", json!({})),
+            ("runs_evaluate", json!({"run_id": "r1", "split": "train"})),
+            ("train_start", json!({"config": "not_an_object"})),
+            ("train_start", json!({"acknowledge_test_reuse": "yes"})),
+            ("models_register", json!({"model_id": "m", "local_path": "/tmp/m.onnx", "joint_map": {"left_hip": -1}})),
+            ("models_register", json!({"model_id": "m", "local_path": "/tmp/m.onnx", "source_keypoint_count": 0})),
+        ];
+        for (tool, bad_args) in bad_cases {
+            assert!(
+                validate_tool_args(tool, &schema_for(tool), &bad_args).is_err(),
+                "{tool} must reject invalid args {bad_args}"
+            );
+        }
+        let mut di_bad_coord = di_valid.clone();
+        di_bad_coord["coordinate_space"] = json!("uv");
+        assert!(validate_tool_args("dots_import", &schema_for("dots_import"), &di_bad_coord).is_err());
+        let mut di_missing_licence = di_valid.clone();
+        di_missing_licence["source"].as_object_mut().unwrap().remove("licence");
+        assert!(validate_tool_args("dots_import", &schema_for("dots_import"), &di_missing_licence).is_err());
+        let mut di_bad_frame_prop = di_valid.clone();
+        di_bad_frame_prop["frames"][0]["bogus"] = json!(1);
+        assert!(validate_tool_args("dots_import", &schema_for("dots_import"), &di_bad_frame_prop).is_err());
+        let mut di_neg_index = di_valid.clone();
+        di_neg_index["joint_map"]["left_hip"] = json!(-3);
+        assert!(validate_tool_args("dots_import", &schema_for("dots_import"), &di_neg_index).is_err());
+
+        // End-to-end local guard: MCP tools/call rejects dots_import missing licence without hitting network.
+        let client = MotionsClient::new("http://127.0.0.1:9", "agent:mcp");
+        let res = handle_jsonrpc_message(
+            &client,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "dots_import", "arguments": di_missing_licence}}),
+        )
+        .expect("response");
+        assert_eq!(res["result"]["isError"], json!(true));
+        let txt = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!txt.contains("cannot reach workbench"), "must fail locally before network: {txt}");
+    }
+
+    #[test]
+    fn labels_tag_local_guards_and_slice_1b_arg_validation() {
+        let defs = tool_definitions();
+        let schema_for = |name: &str| {
+            defs.iter()
+                .find(|t| t["name"] == json!(name))
+                .unwrap_or_else(|| panic!("tool {name} exists"))["inputSchema"]
+                .clone()
+        };
+        let tag_schema = schema_for("labels_tag");
+        assert!(validate_tool_args("labels_tag", &tag_schema, &json!({
+            "label_ids": ["lbl_1", "lbl_2"], "add": ["round:pilot"]
+        })).is_ok());
+        assert!(validate_tool_args("labels_tag", &tag_schema, &json!({
+            "label_ids": []
+        })).is_err(), "minItems 1 rejects empty label_ids");
+        assert!(validate_tool_args("labels_tag", &tag_schema, &json!({
+            "label_ids": ["lbl_1"], "extra": true
+        })).is_err(), "additionalProperties false rejects unknown keys");
+
+        let ref_schema = schema_for("exercises_save");
+        assert!(validate_tool_args("exercises_save", &ref_schema, &json!({
+            "exercise_id": "lunge",
+            "faults": [{
+                "id": "ref_dev", "title": "Reference deviation", "description": "Pose differs from reference",
+                "decided_by": "code", "reference_rule": {"threshold_pct": 12.5, "top_n": 3}
+            }]
+        })).is_ok());
+        assert!(validate_tool_args("exercises_save", &ref_schema, &json!({
+            "exercise_id": "lunge",
+            "faults": [{
+                "id": "ref_dev", "title": "Reference deviation", "description": "Pose differs from reference",
+                "decided_by": "code", "reference_rule": {"threshold_pct": 12.5, "bogus": 1}
+            }]
+        })).is_err(), "reference_rule additionalProperties false must reject typos");
+
+        let client = MotionsClient::new("http://127.0.0.1:9", "agent:mcp");
+        for bad_args in [
+            json!({"label_ids": ["lbl_1"]}),
+            json!({"label_ids": ["lbl_1"], "add": [], "remove": []}),
+            json!({"label_ids": ["lbl_1"], "set": ["a"], "add": ["b"]}),
+        ] {
+            let res = handle_jsonrpc_message(
+                &client,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "labels_tag", "arguments": bad_args}}),
+            )
+            .expect("response");
+            assert_eq!(res["result"]["isError"], json!(true), "must fail locally: {res}");
+            let txt = res["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!txt.contains("cannot reach workbench"), "must fail before network: {txt}");
+        }
     }
 
     #[test]
@@ -2964,7 +4061,7 @@ mod tests {
         );
         assert_eq!(lines[1]["result"]["protocolVersion"], json!("2025-03-26"));
         assert_eq!(lines[2], json!({ "jsonrpc": "2.0", "id": 2, "result": {} }));
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 61);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 70);
         assert_eq!(lines[4]["error"]["code"], json!(-32601));
         assert_eq!(lines[5]["error"]["code"], json!(-32602));
         assert_eq!(lines[6]["error"]["code"], json!(-32600)); // id: null rejected
@@ -3103,5 +4200,397 @@ mod tests {
                 .unwrap()
                 .contains("motions-lab")
         );
+    }
+
+    #[test]
+    fn ui_copy_tool_count_matches_mcp_definitions() {
+        let n = tool_definitions().len();
+        assert_eq!(n, 70);
+        let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("ui");
+        let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read ui/index.html");
+        let js = std::fs::read_to_string(ui_dir.join("app.js")).expect("read ui/app.js");
+        let expected = format!("{n} tools");
+        assert!(html.contains(&format!("all {expected}")), "ui/index.html missing '{expected}'");
+        assert!(js.contains(&format!("all {expected}")), "ui/app.js missing '{expected}'");
+        for stale in ["all 51 tools", "all 56 tools", "all 58 tools", "all 59 tools", "all 60 tools", "all 61 tools", "all 63 tools", "all 65 tools", "all 66 tools", "all 69 tools"] {
+            assert!(!html.contains(stale), "stale '{stale}' in ui/index.html");
+            assert!(!js.contains(stale), "stale '{stale}' in ui/app.js");
+        }
+    }
+
+    #[test]
+    fn guide_backtick_tool_references_exist_in_mcp() {
+        let tools = tool_definitions();
+        let names: std::collections::BTreeSet<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let md = crate::guide::render_guide_markdown("all").unwrap();
+        const PREFIXES: &[&str] = &[
+            "server_", "pipeline_", "videos_", "dataset_", "extract_", "splits_",
+            "reps_", "rubrics_", "exercises_", "signals_", "label_", "labels_", "train_", "runs_", "jobs_",
+            "bundle_", "benchmark_", "models_", "settings_", "agent_", "testing_videos_",
+            "updates_", "environment_setup_",
+        ];
+        let mut checked = 0usize;
+        let mut rest = md.as_str();
+        while let Some(open) = rest.find('`') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('`') else { break };
+            let span = after[..close].trim();
+            rest = &after[close + 1..];
+            if span.contains('/') || span.contains('.') || span.contains('*') || span.contains('<') {
+                continue;
+            }
+            let token = span
+                .split(|c: char| c == '(' || c == ',' || c == '=' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if token == "motions_guide" || (token.contains('_') && PREFIXES.iter().any(|p| token.starts_with(p))) {
+                assert!(names.contains(token), "guide references unknown MCP tool '{token}' in `{span}`");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "expected to verify many guide tool references, got {checked}");
+    }
+
+    #[test]
+    fn from_api_preserves_non_2xx_guardrail_json_verbatim() {
+        let guardrail = json!({
+            "error": "Training dot tables come from 2 seeing models; refusing before locking test split.",
+            "reason_code": "mixed_pose_models",
+            "details": {
+                "pose_models": [
+                    {"pose_model_id": "movenet_thunder", "sha256_prefix": "ab12", "video_count": 40},
+                    {"pose_model_id": "external:mediapipe_33", "sha256_prefix": "ff90", "video_count": 12}
+                ]
+            },
+            "suggested_tools": [
+                {
+                    "tool": "extract_dots",
+                    "args": {"pose_model_id": "movenet_thunder", "reextract_mismatched": true, "wait": false}
+                }
+            ]
+        });
+
+        let out = from_api(Err(ClientError::Api {
+            status: 400,
+            body: guardrail.clone(),
+        }));
+        assert_eq!(out["isError"], json!(true));
+        assert_eq!(out["content"].as_array().unwrap().len(), 1);
+        assert_eq!(out["content"][0]["type"], json!("text"));
+        let text = out["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).expect("error text is valid JSON");
+        for key in ["error", "reason_code", "details", "suggested_tools"] {
+            assert_eq!(parsed[key], guardrail[key], "field '{key}' must be preserved verbatim: {text}");
+        }
+        assert_eq!(parsed["status"], json!(400));
+
+        // If the server body already includes its own status (or non-guardrail extra fields), keep it verbatim too.
+        let custom_status = json!({"error": "locked", "status": 423, "reason_code": "split_locked", "extra": [1, 2, 3]});
+        let out2 = from_api(Err(ClientError::Api { status: 423, body: custom_status.clone() }));
+        let parsed2: Value = serde_json::from_str(out2["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed2, custom_status);
+
+        // End-to-end through a real MotionsClient HTTP request against a minimal local HTTP server.
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().unwrap();
+        let body_str = guardrail.to_string();
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let client = MotionsClient::new(&format!("http://{addr}"), "agent:mcp-test");
+        let out3 = from_api(client.get("/api/train/preflight"));
+        server_thread.join().expect("mock server thread");
+        assert_eq!(out3["isError"], json!(true));
+        let parsed3: Value = serde_json::from_str(out3["content"][0]["text"].as_str().unwrap()).unwrap();
+        for key in ["error", "reason_code", "details", "suggested_tools"] {
+            assert_eq!(parsed3[key], guardrail[key], "roundtrip field '{key}' preserved: {parsed3}");
+        }
+    }
+
+    #[test]
+    fn nested_object_and_map_validation_covers_valid_and_invalid_shapes() {
+        let defs = tool_definitions();
+        let schema_for = |name: &str| {
+            defs.iter()
+                .find(|t| t["name"] == json!(name))
+                .unwrap_or_else(|| panic!("tool {name} exists"))["inputSchema"]
+                .clone()
+        };
+
+        // 1) signals_compute: array of fixed nested SignalSpec objects.
+        let sig_schema = schema_for("signals_compute");
+        let valid_sig = json!({
+            "video_id": "vid_1",
+            "signals": [
+                {"kind": "angle", "joints": ["left_hip", "left_knee", "left_ankle"]},
+                {"kind": "mean_angle_pair", "left": ["left_hip", "left_knee", "left_ankle"], "right": ["right_hip", "right_knee", "right_ankle"]},
+                {"kind": "distance", "from": "left_wrist", "to": "left_shoulder", "normalize": "torso"},
+                {"kind": "torso_tilt"},
+                {"kind": "builtin", "name": "mean_knee"}
+            ],
+            "max_points": 100
+        });
+        assert!(validate_tool_args("signals_compute", &sig_schema, &valid_sig).is_ok());
+
+        let bad_cases = [
+            (json!({"video_id": "v", "signals": []}), "empty signals array"),
+            (
+                json!({"video_id": "v", "signals": [{"kind": "angle", "joints": ["a", "b", "c"]}], "max_points": 0}),
+                "max_points below 1",
+            ),
+            (
+                json!({"video_id": "v", "signals": [{"kind": "angle", "joints": ["a", "b", "c"]}], "max_points": 1001}),
+                "max_points above 1000",
+            ),
+            (
+                json!({"video_id": "v", "signals": [{"joints": ["left_hip", "left_knee", "left_ankle"]}]}),
+                "missing nested kind",
+            ),
+            (
+                json!({"video_id": "v", "signals": [{"kind": "squiggly"}]}),
+                "invalid kind enum",
+            ),
+            (
+                json!({"video_id": "v", "signals": [{"kind": "angle", "joints": ["left_hip", "left_knee"]}]}),
+                "too few joints",
+            ),
+            (
+                json!({"video_id": "v", "signals": [{"kind": "angle", "joints": ["left_hip", 7, "left_ankle"]}]}),
+                "non-string joint element",
+            ),
+            (
+                json!({"video_id": "v", "signals": [{"kind": "angle", "joints": ["left_hip", "left_knee", "left_ankle"], "joint_typo": 1}]}),
+                "unknown nested property on SignalSpec",
+            ),
+            (
+                json!({"video_id": "v", "signals": "not_an_array"}),
+                "signals wrong primitive type",
+            ),
+        ];
+        for (args, label) in bad_cases {
+            let err = validate_tool_args("signals_compute", &sig_schema, &args)
+                .expect_err("invalid nested signal args must be rejected: {label}");
+            assert!(!err.is_empty(), "{label}");
+        }
+
+        // 2) exercises_save: nested faults, code_rule object, and `signals` map of SignalSpec objects.
+        let ex_schema = schema_for("exercises_save");
+        let base_fault = json!({
+            "id": "shallow_lunge",
+            "title": "Shallow lunge depth",
+            "description": "Back knee does not lower enough",
+            "decided_by": "code",
+            "code_rule": {"metric": "primary.min", "op": "gt", "threshold": 130.0, "explanation_template": "Knee stayed high"},
+            "target_joints": ["left_knee"]
+        });
+        let valid_ex = json!({
+            "exercise_id": "front_lunge",
+            "faults": [base_fault],
+            "segmentation": {
+                "mode": "cycle",
+                "signal": {"kind": "angle", "joints": ["left_hip", "left_knee", "left_ankle"]},
+                "polarity": "dip",
+                "min_amplitude_deg": 30
+            },
+            "signals": {
+                "hip_open": {"kind": "angle", "joints": ["left_shoulder", "left_hip", "left_knee"]}
+            },
+            "phase_labels": {"rest": "Stand", "initiating": "Step", "peak": "Lunge", "returning": "Push back"},
+            "tag_fields": [{"key": "stance", "values": ["short", "long"], "allow_custom": false}]
+        });
+        assert!(validate_tool_args("exercises_save", &ex_schema, &valid_ex).is_ok());
+
+        let mut bad_fault_extra = valid_ex.clone();
+        bad_fault_extra["faults"][0]["severity"] = json!("high");
+        assert!(validate_tool_args("exercises_save", &ex_schema, &bad_fault_extra).is_err());
+
+        let mut bad_code_rule = valid_ex.clone();
+        bad_code_rule["faults"][0]["code_rule"]["op"] = json!("eq");
+        assert!(validate_tool_args("exercises_save", &ex_schema, &bad_code_rule).is_err());
+
+        let mut missing_code_threshold = valid_ex.clone();
+        missing_code_threshold["faults"][0]["code_rule"]
+            .as_object_mut()
+            .unwrap()
+            .remove("threshold");
+        assert!(validate_tool_args("exercises_save", &ex_schema, &missing_code_threshold).is_err());
+
+        let mut bad_map_signal = valid_ex.clone();
+        bad_map_signal["signals"]["hip_open"]["kind"] = json!("unknown_kind");
+        assert!(validate_tool_args("exercises_save", &ex_schema, &bad_map_signal).is_err());
+
+        let mut bad_phase_labels = valid_ex.clone();
+        bad_phase_labels["phase_labels"].as_object_mut().unwrap().remove("peak");
+        assert!(validate_tool_args("exercises_save", &ex_schema, &bad_phase_labels).is_err());
+
+        // 3) Pure map object (`additionalProperties` schema) like joint_map.
+        let joint_map_tool_schema = schema(json!({
+            "joint_map": {
+                "type": "object",
+                "additionalProperties": {"type": "integer", "minimum": 0}
+            }
+        }), &["joint_map"]);
+        assert!(validate_tool_args(
+            "map_test",
+            &joint_map_tool_schema,
+            &json!({"joint_map": {"left_knee": 13, "right_knee": 14}})
+        ).is_ok());
+        assert!(validate_tool_args(
+            "map_test",
+            &joint_map_tool_schema,
+            &json!({"joint_map": {"left_knee": "thirteen"}})
+        ).is_err());
+        assert!(validate_tool_args(
+            "map_test",
+            &joint_map_tool_schema,
+            &json!({"joint_map": {"left_knee": -2}})
+        ).is_err());
+
+        // 4) reps_propose `intervals` map of arrays of nested {start_ms, end_ms} objects.
+        let rp_schema = schema_for("reps_propose");
+        assert!(validate_tool_args(
+            "reps_propose",
+            &rp_schema,
+            &json!({
+                "video_ids": ["v1", "v2"],
+                "segmentation": {"mode": "hold", "signal": {"kind": "torso_tilt"}, "polarity": "below", "threshold": 20.0, "min_duration_ms": 1500},
+                "intervals": {"v1": [{"start_ms": 100, "end_ms": 900}, {"start_ms": 1200, "end_ms": 2400}]}
+            })
+        ).is_ok());
+        for bad_intervals in [
+            json!({"intervals": {"v1": [{"start_ms": 100}]}}),
+            json!({"intervals": {"v1": [{"start_ms": 100, "end_ms": 900, "unit": "ms"}]}}),
+            json!({"intervals": {"v1": [{"start_ms": -10, "end_ms": 900}]}}),
+            json!({"intervals": {"v1": "bad"}}),
+        ] {
+            assert!(validate_tool_args("reps_propose", &rp_schema, &bad_intervals).is_err());
+        }
+
+        // 5) reps_inspect optional args validate and handler enforces mode combinations locally.
+        let ri_schema = schema_for("reps_inspect");
+        assert!(validate_tool_args("reps_inspect", &ri_schema, &json!({})).is_ok());
+        assert!(validate_tool_args("reps_inspect", &ri_schema, &json!({
+            "video_id": "v1", "start_ms": 0, "end_ms": 1000, "keyframes": 6, "include_signals": true, "include_labels": true
+        })).is_ok());
+        assert!(validate_tool_args("reps_inspect", &ri_schema, &json!({
+            "video_id": "v1", "start_ms": -1, "end_ms": 1000
+        })).is_err());
+
+        let client = MotionsClient::new("http://127.0.0.1:9", "agent:mcp-validate");
+        for bad_args in [
+            json!({}),
+            json!({"video_id": "v1", "start_ms": 1000, "end_ms": 1000}),
+            json!({"video_id": "v1", "start_ms": 2000, "end_ms": 1000}),
+            json!({"video_id": "v1", "start_ms": 100}),
+            json!({"video_id": "   ", "start_ms": 0, "end_ms": 100}),
+        ] {
+            let res = handle_jsonrpc_message(
+                &client,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "reps_inspect", "arguments": bad_args}}),
+            )
+            .expect("response");
+            assert_eq!(res["result"]["isError"], json!(true), "bad reps_inspect args {bad_args} must fail: {res}");
+            let txt = res["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!txt.contains("cannot reach workbench"), "must fail locally before network: {txt}");
+        }
+
+        // Invalid nested SignalSpec must also fail locally via tools/call (isError: true, no network attempt).
+        let res = handle_jsonrpc_message(
+            &client,
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "signals_compute", "arguments": {"video_id": "v1", "signals": [{"kind": "angle", "joints": ["left_hip"]}]}}
+            }),
+        )
+        .expect("response");
+        assert_eq!(res["result"]["isError"], json!(true));
+        let txt = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("signals[0].joints"), "nested path should be reported: {txt}");
+        assert!(!txt.contains("cannot reach workbench"));
+    }
+
+    #[test]
+    fn adr_036_accelerator_and_device_schemas_validate_locally() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 70, "MCP tool count must stay 70");
+        let schema_for = |name: &str| {
+            defs.iter()
+                .find(|t| t["name"] == json!(name))
+                .unwrap_or_else(|| panic!("tool {name} exists"))["inputSchema"]
+                .clone()
+        };
+
+        // server_health: refresh_accelerator (Try again).
+        let health = schema_for("server_health");
+        let refresh = &health["properties"]["refresh_accelerator"];
+        assert_eq!(refresh["type"], json!("boolean"));
+        assert_eq!(refresh["default"], json!(false));
+        assert!(validate_tool_args("server_health", &health, &json!({})).is_ok());
+        assert!(validate_tool_args("server_health", &health, &json!({"refresh_accelerator": true})).is_ok());
+        assert!(validate_tool_args("server_health", &health, &json!({"refresh_accelerator": "yes"})).is_err());
+
+        // train_start: device enum + default.
+        let train = schema_for("train_start");
+        let device = &train["properties"]["device"];
+        assert_eq!(device["type"], json!("string"));
+        assert_eq!(device["enum"], json!(["auto", "cpu", "cuda", "mps"]));
+        assert_eq!(device["default"], json!("auto"));
+        for ok_dev in ["auto", "cpu", "cuda", "mps"] {
+            assert!(
+                validate_tool_args("train_start", &train, &json!({"device": ok_dev})).is_ok(),
+                "train_start must accept device={ok_dev}"
+            );
+        }
+        assert!(validate_tool_args("train_start", &train, &json!({"device": "cuda"})).is_ok());
+        assert!(validate_tool_args("train_start", &train, &json!({"device": "tpu"})).is_err());
+
+        // environment_setup_python: cuda_channel enum + allow_downgrade bool.
+        let setup = schema_for("environment_setup_python");
+        let channel = &setup["properties"]["cuda_channel"];
+        assert_eq!(channel["type"], json!("string"));
+        assert_eq!(
+            channel["enum"],
+            json!(["auto", "cu124", "cu126", "cu128", "cu129", "cu130", "cu132"])
+        );
+        assert_eq!(channel["default"], json!("auto"));
+        let allow_downgrade = &setup["properties"]["allow_downgrade"];
+        assert_eq!(allow_downgrade["type"], json!("boolean"));
+        assert_eq!(allow_downgrade["default"], json!(false));
+        assert!(validate_tool_args(
+            "environment_setup_python",
+            &setup,
+            &json!({"cuda_channel": "cu128", "allow_downgrade": true})
+        )
+        .is_ok());
+        assert!(validate_tool_args(
+            "environment_setup_python",
+            &setup,
+            &json!({"cuda_channel": "cu999"})
+        )
+        .is_err());
+        assert!(validate_tool_args(
+            "environment_setup_python",
+            &setup,
+            &json!({"allow_downgrade": "yes"})
+        )
+        .is_err());
     }
 }

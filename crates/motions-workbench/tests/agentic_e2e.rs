@@ -299,21 +299,43 @@ fn make_squat_dot_table(video_id: &str, person_id: &str) -> DotTable {
             pose_model_sha256: "a".repeat(64),
             detector_model_id: None,
             detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
         },
         frames,
     }
 }
 
-fn llm_answer_text(model: &str) -> String {
+fn llm_answer_text(model: &str, user_prompt: &str) -> String {
+    // Like a well-behaved vision reviewer, answer exactly `llm_faults_to_answer` from the
+    // prompt (view-excluded faults such as front-only knee_valgus on side cards are omitted).
+    const MARKER: &str = "LLM FAULTS YOU MUST JUDGE (`llm_faults_to_answer` — one `faults` entry per ID below):\n";
+    const END_MARKER: &str = "\nRubric details for each LLM fault:";
+    let requested_ids: Vec<String> = user_prompt
+        .split_once(MARKER)
+        .and_then(|(_, tail)| tail.split_once(END_MARKER).map(|(json_part, _)| json_part))
+        .and_then(|json_part| serde_json::from_str::<Vec<String>>(json_part.trim()).ok())
+        .unwrap_or_else(|| vec!["heel_lift".to_string(), "rounded_back".to_string()]);
+    let candidate = [
+        json!({"fault_id": "knee_valgus", "verdict": "no", "confidence": 0.95, "evidence_frame": Value::Null, "reason": "Knees track in line with second toes across all tiles"}),
+        json!({"fault_id": "heel_lift", "verdict": "no", "confidence": 0.95, "evidence_frame": Value::Null, "reason": "Both heels remain planted flat on the ground"}),
+        json!({"fault_id": "rounded_back", "verdict": "no", "confidence": 0.95, "evidence_frame": Value::Null, "reason": "Lower back keeps a neutral curve at the bottom"}),
+    ];
+    let faults: Vec<Value> = requested_ids
+        .iter()
+        .map(|fid| {
+            candidate
+                .iter()
+                .find(|f| f["fault_id"] == json!(fid))
+                .cloned()
+                .unwrap_or_else(|| json!({"fault_id": fid, "verdict": "no", "confidence": 0.9, "evidence_frame": Value::Null, "reason": "No visible form fault in the reviewed keyframes"}))
+        })
+        .collect();
     json!({
         "overall": "good",
         "boundaries_ok": true,
         "notes": format!("Clean squat verdict from local mock {model}"),
-        "faults": [
-            {"fault_id": "knee_valgus", "verdict": "no", "confidence": 0.95, "evidence_frame": Value::Null, "reason": "Knees track in line with second toes across all tiles"},
-            {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.95, "evidence_frame": Value::Null, "reason": "Both heels remain planted flat on the ground"},
-            {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.95, "evidence_frame": Value::Null, "reason": "Lower back keeps a neutral curve at the bottom"}
-        ]
+        "faults": faults
     })
     .to_string()
 }
@@ -347,7 +369,18 @@ async fn mock_openai_handler(
         auth,
     });
 
-    let content = llm_answer_text(&model);
+    let user_prompt = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["role"] == json!("user"))
+        .map(|m| match &m["content"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    let content = llm_answer_text(&model, &user_prompt);
     axum::Json(json!({
         "id": "chatcmpl-e2e-local-mock",
         "object": "chat.completion",
@@ -726,17 +759,28 @@ async fn agentic_pipeline_end_to_end_proof() {
     let gold_labels: Vec<Value> = test_cards
         .iter()
         .map(|c| {
+            // Gold annotates only view-applicable LLM faults (front-only knee_valgus is
+            // masked not_applicable on side-view cards and excluded from calibration keys).
+            let active_ids: std::collections::BTreeSet<&str> = c["rubric"]["llm_faults_to_answer"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_else(|| ["heel_lift", "rounded_back"].into_iter().collect());
+            let all_faults = [
+                json!({"fault_id": "knee_valgus", "verdict": "no", "reason": "Expert: knees aligned over toes"}),
+                json!({"fault_id": "heel_lift", "verdict": "no", "reason": "Expert: heels flat throughout"}),
+                json!({"fault_id": "rounded_back", "verdict": "no", "reason": "Expert: neutral lumbar spine"}),
+            ];
+            let faults: Vec<Value> = all_faults
+                .into_iter()
+                .filter(|f| active_ids.contains(f["fault_id"].as_str().unwrap_or("")))
+                .collect();
             json!({
                 "rep_id": c["rep_id"],
                 "video_id": test_video_id,
                 "start_ms": c["rep"]["start_ms"],
                 "end_ms": c["rep"]["end_ms"],
                 "overall": "good",
-                "faults": [
-                    {"fault_id": "knee_valgus", "verdict": "no", "reason": "Expert: knees aligned over toes"},
-                    {"fault_id": "heel_lift", "verdict": "no", "reason": "Expert: heels flat throughout"},
-                    {"fault_id": "rounded_back", "verdict": "no", "reason": "Expert: neutral lumbar spine"}
-                ],
+                "faults": faults,
                 "notes": "Synthetic dataset-expert gold annotation for e2e test-split reps"
             })
         })

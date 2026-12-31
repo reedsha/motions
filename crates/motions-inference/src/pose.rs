@@ -1,5 +1,6 @@
 //! Pluggable 1-stage and 2-stage pose estimation backends over ONNX Runtime (`ort`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -210,10 +211,17 @@ impl PoseBackend for OneStageOnnxPoseBackend {
             let (det_shape, det_data) = outputs[0]
                 .try_extract_tensor::<f32>()
                 .context("extract RTMO dets tensor")?;
-            let (_kp_shape, kp_data) = outputs[1]
+            let (kp_shape, kp_data) = outputs[1]
                 .try_extract_tensor::<f32>()
                 .context("extract RTMO keypoints tensor")?;
             let n_det = det_shape.get(1).copied().unwrap_or(0).max(0) as usize;
+            let k_decoded = kp_shape
+                .get(2)
+                .copied()
+                .filter(|&v| v > 0)
+                .map(|v| v as usize)
+                .unwrap_or(k_expected)
+                .max(k_expected);
             for i in 0..n_det {
                 let d_base = i * 5;
                 if d_base + 4 >= det_data.len() {
@@ -225,9 +233,9 @@ impl PoseBackend for OneStageOnnxPoseBackend {
                 }
                 let p1 = transform.unletterbox_point(det_data[d_base], det_data[d_base + 1]);
                 let p2 = transform.unletterbox_point(det_data[d_base + 2], det_data[d_base + 3]);
-                let mut kps = Vec::with_capacity(k_expected);
-                let kp_base = i * k_expected * 3;
-                for k in 0..k_expected {
+                let mut kps = Vec::with_capacity(k_decoded);
+                let kp_base = i * k_decoded * 3;
+                for k in 0..k_decoded {
                     let o = kp_base + k * 3;
                     if o + 2 < kp_data.len() {
                         let pt = transform.unletterbox_point(kp_data[o], kp_data[o + 1]);
@@ -245,10 +253,21 @@ impl PoseBackend for OneStageOnnxPoseBackend {
             let (shape, data) = outputs[0]
                 .try_extract_tensor::<f32>()
                 .context("extract 1-stage keypoints tensor")?;
-            let mut kps = Vec::with_capacity(k_expected);
+            let k_from_shape = match shape.len() {
+                4 => shape.get(2).copied(),
+                3 => shape.get(1).copied(),
+                2 => shape.first().copied(),
+                _ => None,
+            };
+            let k_decoded = k_from_shape
+                .filter(|&v| v > 0)
+                .map(|v| v as usize)
+                .unwrap_or(k_expected)
+                .max(k_expected);
+            let mut kps = Vec::with_capacity(k_decoded);
             let is_yxs = self.format == OneStageFormat::MoveNet17
                 || (shape.len() == 4 && shape[2] == 17 && shape[3] == 3);
-            for k in 0..k_expected {
+            for k in 0..k_decoded {
                 let o = k * 3;
                 if o + 2 < data.len() {
                     let (nx, ny, s) = if is_yxs {
@@ -434,6 +453,27 @@ impl PoseBackend for TwoStageOnnxPoseBackend {
     }
 }
 
+/// Remaps source-model keypoints into the target skeleton's canonical joint order
+/// using `joint_map` (`canonical joint name -> source keypoint index`).
+/// Unmapped canonical joints are emitted as zero-confidence keypoints.
+pub fn remap_keypoints_with_joint_map(
+    source_kps: &[Keypoint],
+    target_skeleton: SkeletonId,
+    joint_map: &BTreeMap<String, usize>,
+) -> Vec<Keypoint> {
+    target_skeleton
+        .joint_names()
+        .iter()
+        .map(|name| {
+            joint_map
+                .get(*name)
+                .and_then(|&idx| source_kps.get(idx))
+                .copied()
+                .unwrap_or_else(|| Keypoint::new(0.0, 0.0, 0.0))
+        })
+        .collect()
+}
+
 /// Runs `ffmpeg` decoding, single-patient tracking (skipping the detector between
 /// refreshes), and emits a validated checksummed [`DotTable`].
 pub fn extract_dot_table(
@@ -443,6 +483,29 @@ pub fn extract_dot_table(
     backend: &mut dyn PoseBackend,
     tracker_cfg: TrackerConfig,
     max_frames: Option<usize>,
+) -> Result<(DotTable, f32, usize)> {
+    extract_dot_table_with_joint_map(
+        video_path,
+        video_id,
+        person_id,
+        backend,
+        tracker_cfg,
+        max_frames,
+        None,
+    )
+}
+
+/// Same as [`extract_dot_table`] but optionally remaps each detection's keypoints
+/// from a custom source skeleton into the canonical target skeleton before tracking.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_dot_table_with_joint_map(
+    video_path: &Path,
+    video_id: &str,
+    person_id: &str,
+    backend: &mut dyn PoseBackend,
+    tracker_cfg: TrackerConfig,
+    max_frames: Option<usize>,
+    joint_map: Option<&BTreeMap<String, usize>>,
 ) -> Result<(DotTable, f32, usize)> {
     let (meta, decoded_frames) = read_video_frames(video_path, max_frames)?;
     if decoded_frames.is_empty() {
@@ -457,10 +520,22 @@ pub fn extract_dot_table(
     let mut skipped_detector_frames = 0usize;
 
     for frame in &decoded_frames {
-        let res = backend.infer_frame(frame, hint_crop)?;
+        let mut res = backend.infer_frame(frame, hint_crop)?;
         total_ms += res.inference_ms;
         if !res.ran_detector && info.detector_model_id.is_some() {
             skipped_detector_frames += 1;
+        }
+
+        if let Some(map) = joint_map {
+            for detection in &mut res.detections {
+                if let Some(keypoints) = &detection.keypoints {
+                    detection.keypoints = Some(remap_keypoints_with_joint_map(
+                        keypoints,
+                        info.skeleton_id,
+                        map,
+                    ));
+                }
+            }
         }
 
         let update = tracker.update(&res.detections, frame.width, frame.height);
@@ -506,6 +581,8 @@ pub fn extract_dot_table(
         pose_model_sha256: info.pose_sha256,
         detector_model_id: info.detector_model_id,
         detector_model_sha256: info.detector_sha256,
+        source_joint_map: joint_map.cloned(),
+        source_landmarks_sha256: None,
     };
 
     let table = DotTable {
@@ -556,4 +633,39 @@ fn argmax(slice: &[f32]) -> (usize, f32) {
         }
     }
     (best_i, if best_v.is_finite() { best_v } else { 0.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remap_33_source_keypoints_to_coco17() {
+        let source: Vec<Keypoint> = (0..33)
+            .map(|i| Keypoint::new(i as f32, i as f32 * 2.0, 0.9))
+            .collect();
+        let mut joint_map = BTreeMap::new();
+        // Map a subset of canonical COCO-17 joints into source indices (some > 17).
+        joint_map.insert("nose".to_string(), 0usize);
+        joint_map.insert("left_shoulder".to_string(), 20usize);
+        joint_map.insert("right_shoulder".to_string(), 21usize);
+        joint_map.insert("left_hip".to_string(), 25usize);
+        joint_map.insert("right_hip".to_string(), 26usize);
+        joint_map.insert("left_ankle".to_string(), 32usize);
+
+        let mapped = remap_keypoints_with_joint_map(&source, SkeletonId::Coco17, &joint_map);
+        assert_eq!(mapped.len(), 17);
+        assert_eq!(mapped[0], source[0]);
+        assert_eq!(mapped[5], source[20]);
+        assert_eq!(mapped[6], source[21]);
+        assert_eq!(mapped[11], source[25]);
+        assert_eq!(mapped[12], source[26]);
+        assert_eq!(mapped[15], source[32]);
+        for (idx, kp) in mapped.iter().enumerate() {
+            if !matches!(idx, 0 | 5 | 6 | 11 | 12 | 15) {
+                assert_eq!(*kp, Keypoint::new(0.0, 0.0, 0.0));
+                assert_eq!(kp.score, 0.0);
+            }
+        }
+    }
 }

@@ -10,9 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::angles::{DisplayAngles, compute_display_angles};
+use crate::angles::{DisplayAngles, compute_display_angles, joint_angle_deg};
 use crate::baseline::ExerciseId;
-use crate::skeleton::SkeletonId;
+use crate::skeleton::{JointRole, SkeletonId};
 use crate::types::{DotTable, DotTableFrame};
 
 /// Default number of keyframes per rep card.
@@ -28,6 +28,290 @@ pub const SIGNAL_MEAN_KNEE: &str = "mean_knee_deg";
 pub const SIGNAL_MEAN_HIP: &str = "mean_hip_deg";
 /// Primary signal label for bird-dog extension (matches `baseline.rs` formula).
 pub const SIGNAL_BIRD_DOG_EXTENSION: &str = "bird_dog_extension_deg";
+
+/// Canonical angle stems for the 8 COCO17 3-point flexion chains.
+pub const ANGLE_STEMS: [&str; 8] = [
+    "left_knee",
+    "right_knee",
+    "left_hip",
+    "right_hip",
+    "left_shoulder",
+    "right_shoulder",
+    "left_elbow",
+    "right_elbow",
+];
+
+/// Fixed 16-feature pose profile shared by reference-deviation scoring and tests:
+/// the 8 canonical 3-point angles (degrees, keyed by [`ANGLE_STEMS`]) followed by
+/// 8 torso-scale-normalized pairwise distance ratios (unitless).
+///
+/// Ratios divide pairwise joint distance by the torso mid-shoulder→mid-hip length,
+/// never raw body height, so person height and camera distance stay neutral.
+pub const REFERENCE_FEATURES: [&str; 16] = [
+    "left_knee",
+    "right_knee",
+    "left_hip",
+    "right_hip",
+    "left_shoulder",
+    "right_shoulder",
+    "left_elbow",
+    "right_elbow",
+    "diag_left_shoulder_right_hip",
+    "diag_right_shoulder_left_hip",
+    "arm_left_wrist_shoulder",
+    "arm_right_wrist_shoulder",
+    "leg_left_ankle_hip",
+    "leg_right_ankle_hip",
+    "width_hips",
+    "width_shoulders",
+];
+
+/// Named joint pairs for the 8 torso-normalized distance ratio features, in the
+/// same order as the second half of [`REFERENCE_FEATURES`].
+const REFERENCE_DISTANCE_PAIRS: [(&str, JointRole, JointRole); 8] = [
+    (
+        "diag_left_shoulder_right_hip",
+        JointRole::LeftShoulder,
+        JointRole::RightHip,
+    ),
+    (
+        "diag_right_shoulder_left_hip",
+        JointRole::RightShoulder,
+        JointRole::LeftHip,
+    ),
+    (
+        "arm_left_wrist_shoulder",
+        JointRole::LeftWrist,
+        JointRole::LeftShoulder,
+    ),
+    (
+        "arm_right_wrist_shoulder",
+        JointRole::RightWrist,
+        JointRole::RightShoulder,
+    ),
+    (
+        "leg_left_ankle_hip",
+        JointRole::LeftAnkle,
+        JointRole::LeftHip,
+    ),
+    (
+        "leg_right_ankle_hip",
+        JointRole::RightAnkle,
+        JointRole::RightHip,
+    ),
+    ("width_hips", JointRole::LeftHip, JointRole::RightHip),
+    (
+        "width_shoulders",
+        JointRole::LeftShoulder,
+        JointRole::RightShoulder,
+    ),
+];
+
+/// Returns `true` for the 8 canonical angle features in [`REFERENCE_FEATURES`]
+/// (degrees, workbench denominator floor `15.0`) and `false` for the 8
+/// torso-normalized distance ratio features (floor `0.15`) and unknown names.
+pub fn is_angle_reference_feature(feature: &str) -> bool {
+    ANGLE_STEMS.contains(&feature)
+}
+
+/// Normalization basis for a [`SignalSpec::Distance`] signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistanceNorm {
+    Torso,
+    Pixels,
+}
+
+/// Built-in signal preset names matching the three starter exercises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinSignalName {
+    MeanKnee,
+    MeanHip,
+    BirdDogExtension,
+}
+
+/// Signal evaluated over a dot table for segmentation, cards, and metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignalSpec {
+    Angle { joints: [String; 3] },
+    MeanAnglePair { left: [String; 3], right: [String; 3] },
+    Distance {
+        from: String,
+        to: String,
+        normalize: DistanceNorm,
+    },
+    TorsoTilt,
+    Builtin { name: BuiltinSignalName },
+}
+
+impl SignalSpec {
+    /// Stable human/machine-readable signal name.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Angle { joints } => {
+                format!("angle_{}_{}_{}", joints[0], joints[1], joints[2])
+            }
+            Self::MeanAnglePair { left, right } => format!(
+                "mean_angle_pair_{}_{}_{}_{}_{}_{}",
+                left[0], left[1], left[2], right[0], right[1], right[2]
+            ),
+            Self::Distance {
+                from,
+                to,
+                normalize,
+            } => {
+                let norm = match normalize {
+                    DistanceNorm::Torso => "torso",
+                    DistanceNorm::Pixels => "pixels",
+                };
+                format!("distance_{from}_{to}_{norm}")
+            }
+            Self::TorsoTilt => "torso_tilt".to_string(),
+            Self::Builtin { name } => match name {
+                BuiltinSignalName::MeanKnee => SIGNAL_MEAN_KNEE.to_string(),
+                BuiltinSignalName::MeanHip => SIGNAL_MEAN_HIP.to_string(),
+                BuiltinSignalName::BirdDogExtension => SIGNAL_BIRD_DOG_EXTENSION.to_string(),
+            },
+        }
+    }
+
+    /// Unit of the evaluated signal (`deg`, `ratio`, or `px`).
+    pub fn unit(&self) -> &'static str {
+        match self {
+            Self::Angle { .. }
+            | Self::MeanAnglePair { .. }
+            | Self::TorsoTilt
+            | Self::Builtin { .. } => "deg",
+            Self::Distance { normalize, .. } => match normalize {
+                DistanceNorm::Torso => "ratio",
+                DistanceNorm::Pixels => "px",
+            },
+        }
+    }
+}
+
+/// Polarity of a cyclic signal (dip = decrease toward effort, rise = increase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PolarityDirection {
+    Dip,
+    Rise,
+}
+
+impl PolarityDirection {
+    fn effort_sign(self) -> f32 {
+        match self {
+            Self::Dip => -1.0,
+            Self::Rise => 1.0,
+        }
+    }
+}
+
+/// Active-side polarity for a hold signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoldPolarity {
+    Above,
+    Below,
+}
+
+fn default_min_amplitude_deg() -> f32 {
+    20.0
+}
+
+fn default_min_rep_duration_ms() -> u64 {
+    600
+}
+
+fn default_hysteresis_deg() -> f32 {
+    10.0
+}
+
+fn default_smoothing_window() -> usize {
+    5
+}
+
+fn default_hold_min_duration_ms() -> u64 {
+    2000
+}
+
+fn default_hold_min_gap_ms() -> u64 {
+    300
+}
+
+/// How a dot-table series is segmented into movement segments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SegmentationSpec {
+    Cycle {
+        signal: SignalSpec,
+        polarity: PolarityDirection,
+        #[serde(default = "default_min_amplitude_deg")]
+        min_amplitude_deg: f32,
+        #[serde(default = "default_min_rep_duration_ms")]
+        min_rep_duration_ms: u64,
+        #[serde(default = "default_hysteresis_deg")]
+        hysteresis_deg: f32,
+        #[serde(default = "default_smoothing_window")]
+        smoothing_window: usize,
+    },
+    Hold {
+        signal: SignalSpec,
+        polarity: HoldPolarity,
+        threshold: f32,
+        #[serde(default = "default_hold_min_duration_ms")]
+        min_duration_ms: u64,
+        #[serde(default = "default_hold_min_gap_ms")]
+        min_gap_ms: u64,
+        #[serde(default = "default_smoothing_window")]
+        smoothing_window: usize,
+    },
+    Intervals {},
+}
+
+/// Kind of emitted segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentKind {
+    #[default]
+    Cycle,
+    Hold,
+    Interval,
+}
+
+/// Explicit millisecond time range supplied for `Intervals` segmentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Basic statistics of a finite signal value sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalStats {
+    pub min: f32,
+    pub max: f32,
+    pub mean: f32,
+    /// Population standard deviation.
+    pub std: f32,
+    /// `max - min`.
+    pub range: f32,
+}
+
+/// Evaluated signal curve ready for API responses and plotting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvaluatedSignalSeries {
+    pub name: String,
+    pub unit: String,
+    pub timestamps_ms: Vec<u64>,
+    pub values: Vec<Option<f32>>,
+    pub stats: Option<SignalStats>,
+    pub min_ms: Option<u64>,
+    pub max_ms: Option<u64>,
+    pub valid_fraction: f32,
+}
 
 /// Configuration for [`find_reps`], keyframe smoothing, and rep metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +502,27 @@ pub fn find_reps(table: &DotTable, exercise: ExerciseId, cfg: &RepFinderConfig) 
     let Some(curve) = build_primary_curve(&table.frames, table.header.skeleton_id, kind, cfg) else {
         return Vec::new();
     };
+    detect_cycle_segments(
+        table,
+        &curve,
+        kind.name(),
+        kind.polarity(),
+        cfg.min_amplitude_deg,
+        cfg.min_rep_duration_ms,
+        cfg.hysteresis_deg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_cycle_segments(
+    table: &DotTable,
+    curve: &PrimaryCurve,
+    signal_name: &str,
+    polarity: f32,
+    min_amplitude_deg: f32,
+    min_rep_duration_ms: u64,
+    hysteresis_deg: f32,
+) -> Vec<RepSegment> {
     let n = curve.values.len();
     if n < 3 {
         return Vec::new();
@@ -228,9 +533,9 @@ pub fn find_reps(table: &DotTable, exercise: ExerciseId, cfg: &RepFinderConfig) 
         .iter()
         .map(|&i| table.frames[i].timestamp_ms)
         .collect();
-    let effort: Vec<f32> = curve.values.iter().map(|v| kind.polarity() * v).collect();
-    let h = if cfg.hysteresis_deg.is_finite() {
-        cfg.hysteresis_deg.max(0.5)
+    let effort: Vec<f32> = curve.values.iter().map(|v| polarity * v).collect();
+    let h = if hysteresis_deg.is_finite() {
+        hysteresis_deg.max(0.5)
     } else {
         10.0
     };
@@ -317,18 +622,36 @@ pub fn find_reps(table: &DotTable, exercise: ExerciseId, cfg: &RepFinderConfig) 
                     (valley_k, valley_val)
                 };
                 if ek <= base_effort + h {
-                    push_candidate(
-                        kind, start_k, peak_k, k, &ts, &curve.values, &curve.frame_pos, &table.frames,
-                        cfg, &mut segments,
+                    push_cycle_candidate(
+                        signal_name,
+                        start_k,
+                        peak_k,
+                        k,
+                        &ts,
+                        &curve.values,
+                        &curve.frame_pos,
+                        &table.frames,
+                        min_amplitude_deg,
+                        min_rep_duration_ms,
+                        &mut segments,
                     );
                     SegState::Rest {
                         min_val: ek,
                         quiet_k: k,
                     }
                 } else if ek >= vv + h && vk > peak_k {
-                    push_candidate(
-                        kind, start_k, peak_k, vk, &ts, &curve.values, &curve.frame_pos,
-                        &table.frames, cfg, &mut segments,
+                    push_cycle_candidate(
+                        signal_name,
+                        start_k,
+                        peak_k,
+                        vk,
+                        &ts,
+                        &curve.values,
+                        &curve.frame_pos,
+                        &table.frames,
+                        min_amplitude_deg,
+                        min_rep_duration_ms,
+                        &mut segments,
                     );
                     SegState::Rising {
                         start_k: vk,
@@ -354,8 +677,8 @@ pub fn find_reps(table: &DotTable, exercise: ExerciseId, cfg: &RepFinderConfig) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_candidate(
-    kind: PrimaryKind,
+fn push_cycle_candidate(
+    signal_name: &str,
     start_k: usize,
     peak_k: usize,
     end_k: usize,
@@ -363,7 +686,8 @@ fn push_candidate(
     values: &[f32],
     frame_pos: &[usize],
     frames: &[DotTableFrame],
-    cfg: &RepFinderConfig,
+    min_amplitude_deg: f32,
+    min_rep_duration_ms: u64,
     out: &mut Vec<RepSegment>,
 ) {
     if !(start_k < peak_k && peak_k < end_k && end_k < values.len()) {
@@ -381,12 +705,12 @@ fn push_candidate(
     }
     let amp = pmax - pmin;
     let dur_ms = ts[end_k].saturating_sub(ts[start_k]);
-    let min_amp = if cfg.min_amplitude_deg.is_finite() {
-        cfg.min_amplitude_deg.max(0.0)
+    let min_amp = if min_amplitude_deg.is_finite() {
+        min_amplitude_deg.max(0.0)
     } else {
         20.0
     };
-    if dur_ms < cfg.min_rep_duration_ms || !amp.is_finite() || amp < min_amp {
+    if dur_ms < min_rep_duration_ms || !amp.is_finite() || amp < min_amp {
         return;
     }
 
@@ -398,10 +722,689 @@ fn push_candidate(
         start_frame: frames[frame_pos[start_k]].frame_index,
         peak_frame: frames[frame_pos[peak_k]].frame_index,
         end_frame: frames[frame_pos[end_k]].frame_index,
-        primary_signal: kind.name().to_string(),
+        primary_signal: signal_name.to_string(),
         primary_min_deg: pmin,
         primary_max_deg: pmax,
     });
+}
+
+/// Minimum torso length in pixels used for `Distance { normalize: Torso }`.
+const TORSO_SCALE_FLOOR_PX: f32 = 1.0;
+
+fn frame_order(frames: &[DotTableFrame]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by_key(|&i| (frames[i].timestamp_ms, frames[i].frame_index));
+    order
+}
+
+fn find_joint_index(joint_names: &[String], name: &str) -> Option<usize> {
+    joint_names.iter().position(|n| n == name)
+}
+
+fn keypoint_xy(frame: &DotTableFrame, idx: usize, min_score: f32) -> Option<[f32; 2]> {
+    let kp = frame.keypoints.get(idx)?;
+    (kp.is_finite() && kp.score >= min_score).then_some([kp.x, kp.y])
+}
+
+fn role_xy(
+    frame: &DotTableFrame,
+    skeleton: SkeletonId,
+    role: JointRole,
+    min_score: f32,
+) -> Option<[f32; 2]> {
+    let idx = skeleton.joint_index(role)?;
+    keypoint_xy(frame, idx, min_score)
+}
+
+fn frame_torso_anchors(
+    frame: &DotTableFrame,
+    skeleton: SkeletonId,
+    min_score: f32,
+) -> Option<([f32; 2], [f32; 2])> {
+    let shoulders = match (
+        role_xy(frame, skeleton, JointRole::LeftShoulder, min_score),
+        role_xy(frame, skeleton, JointRole::RightShoulder, min_score),
+    ) {
+        (Some(l), Some(r)) => Some([(l[0] + r[0]) * 0.5, (l[1] + r[1]) * 0.5]),
+        _ => role_xy(frame, skeleton, JointRole::Neck, min_score),
+    };
+    let hips = role_xy(frame, skeleton, JointRole::Pelvis, min_score).or_else(|| {
+        match (
+            role_xy(frame, skeleton, JointRole::LeftHip, min_score),
+            role_xy(frame, skeleton, JointRole::RightHip, min_score),
+        ) {
+            (Some(l), Some(r)) => Some([(l[0] + r[0]) * 0.5, (l[1] + r[1]) * 0.5]),
+            _ => None,
+        }
+    });
+    Some((shoulders?, hips?))
+}
+
+/// Torso scale for reference-deviation ratios: mid-shoulder → mid-hip length in pixels.
+/// Uses only these four canonical joints (never raw body height or frame dimensions).
+fn segment_torso_scale(frame: &DotTableFrame, skeleton: SkeletonId, min_score: f32) -> Option<f32> {
+    let (ls, rs) = (
+        role_xy(frame, skeleton, JointRole::LeftShoulder, min_score)?,
+        role_xy(frame, skeleton, JointRole::RightShoulder, min_score)?,
+    );
+    let (lh, rh) = (
+        role_xy(frame, skeleton, JointRole::LeftHip, min_score)?,
+        role_xy(frame, skeleton, JointRole::RightHip, min_score)?,
+    );
+    let mid_shoulder = [(ls[0] + rs[0]) * 0.5, (ls[1] + rs[1]) * 0.5];
+    let mid_hip = [(lh[0] + rh[0]) * 0.5, (lh[1] + rh[1]) * 0.5];
+    let len = (mid_shoulder[0] - mid_hip[0]).hypot(mid_shoulder[1] - mid_hip[1]);
+    (len.is_finite() && len > TORSO_SCALE_FLOOR_PX).then_some(len)
+}
+
+fn reference_angle_values(a: &DisplayAngles) -> [Option<f32>; 8] {
+    [
+        a.left_knee_deg,
+        a.right_knee_deg,
+        a.left_hip_deg,
+        a.right_hip_deg,
+        a.left_shoulder_deg,
+        a.right_shoulder_deg,
+        a.left_elbow_deg,
+        a.right_elbow_deg,
+    ]
+}
+
+fn angle_from_joint_names(
+    frame: &DotTableFrame,
+    joint_names: &[String],
+    joints: &[String; 3],
+    min_score: f32,
+) -> Option<f32> {
+    let i0 = find_joint_index(joint_names, &joints[0])?;
+    let i1 = find_joint_index(joint_names, &joints[1])?;
+    let i2 = find_joint_index(joint_names, &joints[2])?;
+    let a = keypoint_xy(frame, i0, min_score)?;
+    let v = keypoint_xy(frame, i1, min_score)?;
+    let c = keypoint_xy(frame, i2, min_score)?;
+    joint_angle_deg(a, v, c)
+}
+
+fn evaluate_signal_frame(
+    frame: &DotTableFrame,
+    skeleton: SkeletonId,
+    joint_names: &[String],
+    spec: &SignalSpec,
+    min_score: f32,
+) -> Option<f32> {
+    match spec {
+        SignalSpec::Angle { joints } => {
+            angle_from_joint_names(frame, joint_names, joints, min_score)
+        }
+        SignalSpec::MeanAnglePair { left, right } => {
+            let l = angle_from_joint_names(frame, joint_names, left, min_score);
+            let r = angle_from_joint_names(frame, joint_names, right, min_score);
+            average_available(l, r)
+        }
+        SignalSpec::Distance {
+            from,
+            to,
+            normalize,
+        } => {
+            let i_from = find_joint_index(joint_names, from)?;
+            let i_to = find_joint_index(joint_names, to)?;
+            let a = keypoint_xy(frame, i_from, min_score)?;
+            let b = keypoint_xy(frame, i_to, min_score)?;
+            let dist = (a[0] - b[0]).hypot(a[1] - b[1]);
+            if !dist.is_finite() {
+                return None;
+            }
+            match normalize {
+                DistanceNorm::Pixels => Some(dist),
+                DistanceNorm::Torso => {
+                    let (sh, hp) = frame_torso_anchors(frame, skeleton, min_score)?;
+                    let torso_len = (sh[0] - hp[0]).hypot(sh[1] - hp[1]);
+                    if !torso_len.is_finite() || torso_len < TORSO_SCALE_FLOOR_PX {
+                        return Some(1.0);
+                    }
+                    let ratio = dist / torso_len;
+                    ratio.is_finite().then_some(ratio)
+                }
+            }
+        }
+        SignalSpec::TorsoTilt => {
+            let (sh, hp) = frame_torso_anchors(frame, skeleton, min_score)?;
+            let dx = sh[0] - hp[0];
+            let dy = sh[1] - hp[1];
+            let len = dx.hypot(dy);
+            if !len.is_finite() || len < 1e-4 {
+                return None;
+            }
+            let deg = dx.atan2(-dy).to_degrees();
+            deg.is_finite().then_some(deg)
+        }
+        SignalSpec::Builtin { name } => {
+            let a = compute_display_angles(&frame.keypoints, skeleton, min_score);
+            let kind = match name {
+                BuiltinSignalName::MeanKnee => PrimaryKind::KneeMean,
+                BuiltinSignalName::MeanHip => PrimaryKind::HipMean,
+                BuiltinSignalName::BirdDogExtension => PrimaryKind::BirdDogExtension,
+            };
+            kind.raw_value(&a).filter(|v| v.is_finite())
+        }
+    }
+}
+
+fn evaluate_sorted_raw_parts(
+    frames: &[DotTableFrame],
+    skeleton: SkeletonId,
+    joint_names: &[String],
+    spec: &SignalSpec,
+    min_score: f32,
+) -> (Vec<usize>, Vec<Option<f32>>) {
+    let order = frame_order(frames);
+    let values = order
+        .iter()
+        .map(|&pos| evaluate_signal_frame(&frames[pos], skeleton, joint_names, spec, min_score))
+        .collect();
+    (order, values)
+}
+
+fn evaluate_sorted_raw(
+    table: &DotTable,
+    spec: &SignalSpec,
+    min_score: f32,
+) -> (Vec<usize>, Vec<Option<f32>>) {
+    evaluate_sorted_raw_parts(
+        &table.frames,
+        table.header.skeleton_id,
+        &table.header.joint_names,
+        spec,
+        min_score,
+    )
+}
+
+fn smoothed_signal_parts(
+    frames: &[DotTableFrame],
+    skeleton: SkeletonId,
+    joint_names: &[String],
+    spec: &SignalSpec,
+    min_score: f32,
+    smoothing_window: usize,
+) -> Option<PrimaryCurve> {
+    if frames.is_empty() {
+        return None;
+    }
+    let (frame_pos, raw) =
+        evaluate_sorted_raw_parts(frames, skeleton, joint_names, spec, min_score);
+    let ts: Vec<u64> = frame_pos
+        .iter()
+        .map(|&i| frames[i].timestamp_ms)
+        .collect();
+    let filled = fill_missing(&raw, &ts)?;
+    let values = moving_median(&filled, smoothing_window.max(1));
+    Some(PrimaryCurve { frame_pos, values })
+}
+
+fn smoothed_signal(
+    table: &DotTable,
+    spec: &SignalSpec,
+    min_score: f32,
+    smoothing_window: usize,
+) -> Option<PrimaryCurve> {
+    smoothed_signal_parts(
+        &table.frames,
+        table.header.skeleton_id,
+        &table.header.joint_names,
+        spec,
+        min_score,
+        smoothing_window,
+    )
+}
+
+fn downsample_series(
+    ts: &[u64],
+    values: &[Option<f32>],
+    max_points: usize,
+) -> (Vec<u64>, Vec<Option<f32>>) {
+    let n = ts.len();
+    if max_points == 0 || n <= max_points {
+        return (ts.to_vec(), values.to_vec());
+    }
+    let m = max_points;
+    let mut out_ts = Vec::with_capacity(m);
+    let mut out_values = Vec::with_capacity(m);
+    for b in 0..m {
+        let lo = b * n / m;
+        let hi = (b + 1) * n / m;
+        if lo >= hi {
+            continue;
+        }
+        let count = (hi - lo) as u128;
+        let sum_ts: u128 = ts[lo..hi].iter().map(|&t| t as u128).sum();
+        out_ts.push((sum_ts / count) as u64);
+
+        let mut sum = 0.0f64;
+        let mut valid = 0usize;
+        for v in &values[lo..hi] {
+            if let Some(v) = v
+                && v.is_finite()
+            {
+                sum += *v as f64;
+                valid += 1;
+            }
+        }
+        if valid == 0 {
+            out_values.push(None);
+        } else {
+            out_values.push(Some((sum / valid as f64) as f32));
+        }
+    }
+    (out_ts, out_values)
+}
+
+fn compute_stats_from_values(values: impl Iterator<Item = f32>) -> Option<SignalStats> {
+    let vals: Vec<f32> = values.filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        return None;
+    }
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    let mut sum = 0.0f64;
+    for &v in &vals {
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+        sum += v as f64;
+    }
+    let n = vals.len() as f64;
+    let mean = sum / n;
+    let mut var_sum = 0.0f64;
+    for &v in &vals {
+        let d = v as f64 - mean;
+        var_sum += d * d;
+    }
+    let std = (var_sum / n).sqrt();
+    Some(SignalStats {
+        min,
+        max,
+        mean: mean as f32,
+        std: std as f32,
+        range: max - min,
+    })
+}
+
+fn stats_from_option_values(values: &[Option<f32>]) -> Option<SignalStats> {
+    compute_stats_from_values(values.iter().filter_map(|v| *v))
+}
+
+/// Evaluates one signal across the dot table, optionally downsampling by contiguous bucket averaging.
+pub fn evaluate_signal_series(
+    table: &DotTable,
+    spec: &SignalSpec,
+    min_keypoint_score: f32,
+    max_points: usize,
+) -> EvaluatedSignalSeries {
+    let (frame_pos, raw) = evaluate_sorted_raw(table, spec, min_keypoint_score);
+    let ts_all: Vec<u64> = frame_pos
+        .iter()
+        .map(|&pos| table.frames[pos].timestamp_ms)
+        .collect();
+    let (timestamps_ms, values) = downsample_series(&ts_all, &raw, max_points);
+    let valid_count = values.iter().filter(|v| v.is_some()).count();
+    let valid_fraction = if values.is_empty() {
+        0.0
+    } else {
+        valid_count as f32 / values.len() as f32
+    };
+    let stats = stats_from_option_values(&values);
+    let (min_ms, max_ms) = match &stats {
+        Some(st) => {
+            let min_ms = values
+                .iter()
+                .enumerate()
+                .find_map(|(i, v)| (*v == Some(st.min)).then_some(timestamps_ms[i]));
+            let max_ms = values
+                .iter()
+                .enumerate()
+                .find_map(|(i, v)| (*v == Some(st.max)).then_some(timestamps_ms[i]));
+            (min_ms, max_ms)
+        }
+        None => (None, None),
+    };
+    EvaluatedSignalSeries {
+        name: spec.name(),
+        unit: spec.unit().to_string(),
+        timestamps_ms,
+        values,
+        stats,
+        min_ms,
+        max_ms,
+        valid_fraction,
+    }
+}
+
+/// Computes statistics of the smoothed signal restricted to `[start_ms, end_ms]`.
+pub fn compute_signal_stats_in_range(
+    table: &DotTable,
+    spec: &SignalSpec,
+    start_ms: u64,
+    end_ms: u64,
+    smoothing_window: usize,
+    min_keypoint_score: f32,
+) -> Option<SignalStats> {
+    if end_ms < start_ms {
+        return None;
+    }
+    let curve = smoothed_signal(table, spec, min_keypoint_score, smoothing_window)?;
+    let mut vals = Vec::new();
+    for (k, value) in curve.values.iter().enumerate() {
+        let ts = table.frames[curve.frame_pos[k]].timestamp_ms;
+        if ts >= start_ms && ts <= end_ms {
+            vals.push(*value);
+        }
+    }
+    compute_stats_from_values(vals.into_iter())
+}
+
+/// Computes the fixed [`REFERENCE_FEATURES`] pose profile over frames with
+/// `timestamp_ms in start_ms..=end_ms`: segment means of the 8 canonical angles
+/// (in degrees) and 8 torso-normalized distance ratios.
+///
+/// A feature is included only when all of its source joints have valid frames with
+/// `score >= min_keypoint_score` (and torso scale `> 1.0` px for ratios); the mean
+/// is taken over those valid frames only. Ratios are normalized by torso
+/// mid-shoulder→mid-hip length, never raw body height, so profile comparison is
+/// neutral to person height and camera distance.
+pub fn compute_segment_pose_profile(
+    table: &DotTable,
+    start_ms: u64,
+    end_ms: u64,
+    min_keypoint_score: f32,
+) -> BTreeMap<String, f32> {
+    let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    if end_ms < start_ms {
+        return BTreeMap::new();
+    }
+
+    let skeleton = table.header.skeleton_id;
+    let mut positions: Vec<usize> = (0..table.frames.len())
+        .filter(|&pos| {
+            let ts = table.frames[pos].timestamp_ms;
+            ts >= start_ms && ts <= end_ms
+        })
+        .collect();
+    positions.sort_by_key(|&pos| {
+        (
+            table.frames[pos].timestamp_ms,
+            table.frames[pos].frame_index,
+        )
+    });
+
+    let mut record = |feature: &str, value: f32| {
+        if value.is_finite() {
+            *sums.entry(feature.to_string()).or_insert(0.0) += value as f64;
+            *counts.entry(feature.to_string()).or_insert(0) += 1;
+        }
+    };
+
+    for pos in positions {
+        let frame = &table.frames[pos];
+        let angles = compute_display_angles(&frame.keypoints, skeleton, min_keypoint_score);
+        for (stem, value) in ANGLE_STEMS.iter().zip(reference_angle_values(&angles)) {
+            if let Some(v) = value {
+                record(stem, v);
+            }
+        }
+        if let Some(torso_scale) = segment_torso_scale(frame, skeleton, min_keypoint_score) {
+            for &(name, a, b) in &REFERENCE_DISTANCE_PAIRS {
+                let (Some(pa), Some(pb)) = (
+                    role_xy(frame, skeleton, a, min_keypoint_score),
+                    role_xy(frame, skeleton, b, min_keypoint_score),
+                ) else {
+                    continue;
+                };
+                record(name, (pa[0] - pb[0]).hypot(pa[1] - pb[1]) / torso_scale);
+            }
+        }
+    }
+
+    sums.into_iter()
+        .filter_map(|(feature, sum)| {
+            let n = *counts.get(&feature)?;
+            (n > 0).then(|| (feature, (sum / n as f64) as f32))
+        })
+        .collect()
+}
+
+fn detect_hold_segments(
+    table: &DotTable,
+    curve: &PrimaryCurve,
+    signal_name: &str,
+    polarity: HoldPolarity,
+    threshold: f32,
+    min_duration_ms: u64,
+    min_gap_ms: u64,
+) -> Vec<RepSegment> {
+    let n = curve.values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let ts: Vec<u64> = curve
+        .frame_pos
+        .iter()
+        .map(|&i| table.frames[i].timestamp_ms)
+        .collect();
+
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut current_start: Option<usize> = None;
+    for (k, &v) in curve.values.iter().enumerate() {
+        let active = match polarity {
+            HoldPolarity::Above => v >= threshold,
+            HoldPolarity::Below => v <= threshold,
+        };
+        if active {
+            if current_start.is_none() {
+                current_start = Some(k);
+            }
+        } else if let Some(start) = current_start.take() {
+            runs.push((start, k - 1));
+        }
+    }
+    if let Some(start) = current_start {
+        runs.push((start, n - 1));
+    }
+
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in runs {
+        if let Some(last) = merged.last_mut()
+            && ts[start].saturating_sub(ts[last.1]) <= min_gap_ms
+        {
+            last.1 = end;
+        } else {
+            merged.push((start, end));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (start_k, end_k) in merged {
+        let start_ms = ts[start_k];
+        let end_ms = ts[end_k];
+        if end_ms.saturating_sub(start_ms) < min_duration_ms {
+            continue;
+        }
+        let peak_ms = start_ms + (end_ms - start_ms) / 2;
+        let mut peak_k = start_k;
+        for k in (start_k + 1)..=end_k {
+            if ts[k].abs_diff(peak_ms) < ts[peak_k].abs_diff(peak_ms) {
+                peak_k = k;
+            }
+        }
+        let mut pmin = f32::INFINITY;
+        let mut pmax = f32::NEG_INFINITY;
+        for &v in &curve.values[start_k..=end_k] {
+            if v < pmin {
+                pmin = v;
+            }
+            if v > pmax {
+                pmax = v;
+            }
+        }
+        out.push(RepSegment {
+            index: out.len(),
+            start_ms,
+            peak_ms,
+            end_ms,
+            start_frame: table.frames[curve.frame_pos[start_k]].frame_index,
+            peak_frame: table.frames[curve.frame_pos[peak_k]].frame_index,
+            end_frame: table.frames[curve.frame_pos[end_k]].frame_index,
+            primary_signal: signal_name.to_string(),
+            primary_min_deg: pmin,
+            primary_max_deg: pmax,
+        });
+    }
+    out
+}
+
+fn nearest_frame_index(frames: &[DotTableFrame], ts_ms: u64) -> u64 {
+    frames
+        .iter()
+        .min_by_key(|f| (f.timestamp_ms.abs_diff(ts_ms), f.frame_index))
+        .map(|f| f.frame_index)
+        .unwrap_or(0)
+}
+
+fn merge_intervals(
+    intervals: &[TimeRange],
+    duration_ms: u64,
+) -> Result<(Vec<TimeRange>, usize), String> {
+    let mut clamped = Vec::with_capacity(intervals.len());
+    for (i, r) in intervals.iter().enumerate() {
+        if r.end_ms <= r.start_ms {
+            return Err(format!(
+                "interval {i}: end_ms ({}) must be greater than start_ms ({})",
+                r.end_ms, r.start_ms
+            ));
+        }
+        let start = r.start_ms.min(duration_ms);
+        let end = r.end_ms.min(duration_ms);
+        if end > start {
+            clamped.push(TimeRange {
+                start_ms: start,
+                end_ms: end,
+            });
+        }
+    }
+    clamped.sort_by_key(|r| (r.start_ms, r.end_ms));
+    let mut merged: Vec<TimeRange> = Vec::with_capacity(clamped.len());
+    for r in clamped {
+        if let Some(last) = merged.last_mut()
+            && r.start_ms < last.end_ms
+        {
+            last.end_ms = last.end_ms.max(r.end_ms);
+        } else {
+            merged.push(r);
+        }
+    }
+    let merged_count = intervals.len().saturating_sub(merged.len());
+    Ok((merged, merged_count))
+}
+
+/// Segments a dot table according to a [`SegmentationSpec`].
+///
+/// Returns the emitted segments, their [`SegmentKind`], and `merged_count`
+/// (the number of input ranges collapsed or dropped while building `Intervals`;
+/// `0` for cycle/hold modes).
+pub fn find_segments_for_spec(
+    table: &DotTable,
+    spec: &SegmentationSpec,
+    explicit_intervals: Option<&[TimeRange]>,
+    min_keypoint_score: f32,
+) -> Result<(Vec<RepSegment>, SegmentKind, usize), String> {
+    match spec {
+        SegmentationSpec::Cycle {
+            signal,
+            polarity,
+            min_amplitude_deg,
+            min_rep_duration_ms,
+            hysteresis_deg,
+            smoothing_window,
+        } => {
+            let Some(curve) =
+                smoothed_signal(table, signal, min_keypoint_score, *smoothing_window)
+            else {
+                return Ok((Vec::new(), SegmentKind::Cycle, 0));
+            };
+            let segments = detect_cycle_segments(
+                table,
+                &curve,
+                &signal.name(),
+                polarity.effort_sign(),
+                *min_amplitude_deg,
+                *min_rep_duration_ms,
+                *hysteresis_deg,
+            );
+            Ok((segments, SegmentKind::Cycle, 0))
+        }
+        SegmentationSpec::Hold {
+            signal,
+            polarity,
+            threshold,
+            min_duration_ms,
+            min_gap_ms,
+            smoothing_window,
+        } => {
+            let Some(curve) =
+                smoothed_signal(table, signal, min_keypoint_score, *smoothing_window)
+            else {
+                return Ok((Vec::new(), SegmentKind::Hold, 0));
+            };
+            let segments = detect_hold_segments(
+                table,
+                &curve,
+                &signal.name(),
+                *polarity,
+                *threshold,
+                *min_duration_ms,
+                *min_gap_ms,
+            );
+            Ok((segments, SegmentKind::Hold, 0))
+        }
+        SegmentationSpec::Intervals {} => {
+            let intervals = explicit_intervals
+                .ok_or_else(|| "intervals segmentation requires explicit intervals".to_string())?;
+            let duration_ms = if table.header.duration_ms > 0 {
+                table.header.duration_ms
+            } else {
+                table
+                    .frames
+                    .iter()
+                    .map(|f| f.timestamp_ms)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let (merged, merged_count) = merge_intervals(intervals, duration_ms)?;
+            let segments = merged
+                .into_iter()
+                .enumerate()
+                .map(|(index, r)| {
+                    let peak_ms = r.start_ms + (r.end_ms - r.start_ms) / 2;
+                    RepSegment {
+                        index,
+                        start_ms: r.start_ms,
+                        peak_ms,
+                        end_ms: r.end_ms,
+                        start_frame: nearest_frame_index(&table.frames, r.start_ms),
+                        peak_frame: nearest_frame_index(&table.frames, peak_ms),
+                        end_frame: nearest_frame_index(&table.frames, r.end_ms),
+                        primary_signal: "interval".to_string(),
+                        primary_min_deg: 0.0,
+                        primary_max_deg: 0.0,
+                    }
+                })
+                .collect();
+            Ok((segments, SegmentKind::Interval, merged_count))
+        }
+    }
 }
 
 /// Picks `n` keyframes (clamped to `5..=12`, default callers pass [`DEFAULT_KEYFRAMES`]):
@@ -598,12 +1601,62 @@ fn pool_pos_for(
     best_k
 }
 
+/// Computes deterministic per-rep metrics using an explicit [`SignalSpec`] for smoothness.
+pub fn compute_rep_metrics_for_signal(
+    table: &DotTable,
+    segment: &RepSegment,
+    signal: &SignalSpec,
+    min_keypoint_score: f32,
+) -> RepMetrics {
+    compute_rep_metrics_impl(
+        segment,
+        &table.frames,
+        table.header.skeleton_id,
+        &table.header.joint_names,
+        signal,
+        min_keypoint_score,
+        RepFinderConfig::default().smoothing_window,
+    )
+}
+
 /// Computes deterministic per-rep metrics from dot-table frames.
 pub fn compute_rep_metrics(
     segment: &RepSegment,
     frames: &[DotTableFrame],
     skeleton: SkeletonId,
     cfg: &RepFinderConfig,
+) -> RepMetrics {
+    let signal = match segment.primary_signal.as_str() {
+        SIGNAL_MEAN_HIP => SignalSpec::Builtin {
+            name: BuiltinSignalName::MeanHip,
+        },
+        SIGNAL_BIRD_DOG_EXTENSION => SignalSpec::Builtin {
+            name: BuiltinSignalName::BirdDogExtension,
+        },
+        _ => SignalSpec::Builtin {
+            name: BuiltinSignalName::MeanKnee,
+        },
+    };
+    compute_rep_metrics_impl(
+        segment,
+        frames,
+        skeleton,
+        &[],
+        &signal,
+        cfg.min_keypoint_score,
+        cfg.smoothing_window,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_rep_metrics_impl(
+    segment: &RepSegment,
+    frames: &[DotTableFrame],
+    skeleton: SkeletonId,
+    joint_names: &[String],
+    signal: &SignalSpec,
+    min_keypoint_score: f32,
+    smoothing_window: usize,
 ) -> RepMetrics {
     let mut rep_positions: Vec<usize> = (0..frames.len())
         .filter(|&i| {
@@ -613,13 +1666,19 @@ pub fn compute_rep_metrics(
     rep_positions.sort_by_key(|&i| (frames[i].timestamp_ms, frames[i].frame_index));
 
     let duration_ms = segment.end_ms.saturating_sub(segment.start_ms);
-    let descent_ms = segment.peak_ms.saturating_sub(segment.start_ms).min(duration_ms);
-    let ascent_ms = segment.end_ms.saturating_sub(segment.peak_ms).min(duration_ms);
+    let descent_ms = segment
+        .peak_ms
+        .saturating_sub(segment.start_ms)
+        .min(duration_ms);
+    let ascent_ms = segment
+        .end_ms
+        .saturating_sub(segment.peak_ms)
+        .min(duration_ms);
 
     let mut mins: BTreeMap<&'static str, f32> = BTreeMap::new();
     let mut maxs: BTreeMap<&'static str, f32> = BTreeMap::new();
     for &pos in &rep_positions {
-        let a = compute_display_angles(&frames[pos].keypoints, skeleton, cfg.min_keypoint_score);
+        let a = compute_display_angles(&frames[pos].keypoints, skeleton, min_keypoint_score);
         for (name, val) in angle_fields(&a) {
             if let Some(v) = val.filter(|v| v.is_finite()) {
                 mins.entry(name)
@@ -653,11 +1712,22 @@ pub fn compute_rep_metrics(
         }
     }
 
-    let left_right_diff_deg = peak_left_right_diff(segment, frames, skeleton, cfg.min_keypoint_score);
+    let left_right_diff_deg = peak_left_right_diff(segment, frames, skeleton, min_keypoint_score);
 
     // Smoothness on the smoothed primary signal inside the rep.
-    let kind = PrimaryKind::from_name(&segment.primary_signal).unwrap_or(PrimaryKind::KneeMean);
-    let smoothed_by_pos = smoothed_lookup(frames, skeleton, kind, cfg);
+    let mut smoothed_by_pos = vec![None; frames.len()];
+    if let Some(curve) = smoothed_signal_parts(
+        frames,
+        skeleton,
+        joint_names,
+        signal,
+        min_keypoint_score,
+        smoothing_window,
+    ) {
+        for (k, &pos) in curve.frame_pos.iter().enumerate() {
+            smoothed_by_pos[pos] = Some(curve.values[k]);
+        }
+    }
     let s: Vec<f32> = rep_positions
         .iter()
         .map(|&pos| smoothed_by_pos[pos].unwrap_or(0.0))
@@ -674,7 +1744,7 @@ pub fn compute_rep_metrics(
     for &pos in &rep_positions {
         let kps = &frames[pos].keypoints;
         let any_low = core.iter().any(|&j| match kps.get(j) {
-            Some(kp) => !kp.is_finite() || kp.score < cfg.min_keypoint_score,
+            Some(kp) => !kp.is_finite() || kp.score < min_keypoint_score,
             None => true,
         });
         if any_low {
@@ -972,6 +2042,8 @@ pub(crate) mod test_support {
                 pose_model_sha256: "0".repeat(64),
                 detector_model_id: None,
                 detector_model_sha256: None,
+                source_joint_map: None,
+                source_landmarks_sha256: None,
             },
             frames,
         }
@@ -1279,5 +2351,461 @@ mod tests {
         };
         let ext = PrimaryKind::BirdDogExtension.raw_value(&a).unwrap();
         assert!((ext - 140.0).abs() < 1e-5, "ext={ext} (avg of max_sh=150 and max_hip=130)");
+    }
+
+    #[test]
+    fn builtin_cycle_specs_match_find_reps_identically() {
+        let table = squat_dips_table(270, 3000, 1500, 172.0, 92.0);
+        let cfg = RepFinderConfig::default();
+        let cases = [
+            (ExerciseId::Squat, BuiltinSignalName::MeanKnee, PolarityDirection::Dip),
+            (ExerciseId::GluteBridge, BuiltinSignalName::MeanHip, PolarityDirection::Rise),
+            (ExerciseId::BirdDog, BuiltinSignalName::BirdDogExtension, PolarityDirection::Rise),
+        ];
+        for (exercise, name, polarity) in cases {
+            let expected = find_reps(&table, exercise, &cfg);
+            let spec = SegmentationSpec::Cycle {
+                signal: SignalSpec::Builtin { name },
+                polarity,
+                min_amplitude_deg: cfg.min_amplitude_deg,
+                min_rep_duration_ms: cfg.min_rep_duration_ms,
+                hysteresis_deg: cfg.hysteresis_deg,
+                smoothing_window: cfg.smoothing_window,
+            };
+            let (actual, kind, merged) =
+                find_segments_for_spec(&table, &spec, None, cfg.min_keypoint_score)
+                    .expect("cycle segmentation");
+            assert_eq!(kind, SegmentKind::Cycle);
+            assert_eq!(merged, 0);
+            assert_eq!(actual, expected, "parity mismatch for {exercise:?}");
+            if exercise == ExerciseId::Squat {
+                assert_eq!(actual.len(), 3, "expected 3 squat reps");
+            }
+        }
+    }
+
+    #[test]
+    fn hold_segmentation_detects_and_merges_spans() {
+        let skeleton = SkeletonId::Coco17;
+        let mut frames = Vec::new();
+        for i in 0..=100u64 {
+            let ts = i * 100;
+            let theta = if (1000..=4000).contains(&ts) || (5000..=8000).contains(&ts) {
+                90.0
+            } else {
+                172.0
+            };
+            frames.push(squat_frame(i, ts, theta, theta, skeleton));
+        }
+        let table = dot_table_from_frames(frames, skeleton, 10.0);
+        let spec = SegmentationSpec::Hold {
+            signal: SignalSpec::Builtin {
+                name: BuiltinSignalName::MeanKnee,
+            },
+            polarity: HoldPolarity::Below,
+            threshold: 120.0,
+            min_duration_ms: 2000,
+            min_gap_ms: 300,
+            smoothing_window: 1,
+        };
+        let (segs, kind, merged) = find_segments_for_spec(&table, &spec, None, 0.3).unwrap();
+        assert_eq!(kind, SegmentKind::Hold);
+        assert_eq!(merged, 0);
+        assert_eq!(segs.len(), 2, "expected 2 holds, got {segs:?}");
+        for (seg, (start, end, peak)) in segs.iter().zip([(1000, 4000, 2500), (5000, 8000, 6500)]) {
+            assert_eq!(seg.start_ms, start);
+            assert_eq!(seg.end_ms, end);
+            assert_eq!(seg.peak_ms, peak);
+            assert_eq!(seg.peak_frame, peak / 100);
+            assert_eq!(seg.primary_signal, SIGNAL_MEAN_KNEE);
+            assert!(seg.primary_max_deg <= 95.0);
+        }
+
+        // A 1000 ms inactive gap is merged when min_gap_ms allows it.
+        let merged_spec = SegmentationSpec::Hold {
+            signal: SignalSpec::Builtin {
+                name: BuiltinSignalName::MeanKnee,
+            },
+            polarity: HoldPolarity::Below,
+            threshold: 120.0,
+            min_duration_ms: 2000,
+            min_gap_ms: 1000,
+            smoothing_window: 1,
+        };
+        let (merged_segs, _, _) = find_segments_for_spec(&table, &merged_spec, None, 0.3).unwrap();
+        assert_eq!(merged_segs.len(), 1, "gap should merge: {merged_segs:?}");
+        assert_eq!(merged_segs[0].start_ms, 1000);
+        assert_eq!(merged_segs[0].end_ms, 8000);
+        assert!(merged_segs[0].primary_max_deg > 150.0);
+
+        // Too-short active spans are dropped.
+        let strict_spec = SegmentationSpec::Hold {
+            signal: SignalSpec::Builtin {
+                name: BuiltinSignalName::MeanKnee,
+            },
+            polarity: HoldPolarity::Below,
+            threshold: 120.0,
+            min_duration_ms: 3500,
+            min_gap_ms: 300,
+            smoothing_window: 1,
+        };
+        let (none, _, _) = find_segments_for_spec(&table, &strict_spec, None, 0.3).unwrap();
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn intervals_validate_clamp_sort_and_merge() {
+        let skeleton = SkeletonId::Coco17;
+        let mut frames = Vec::new();
+        for i in 0..=45u64 {
+            frames.push(squat_frame(i, i * 100, 170.0, 170.0, skeleton));
+        }
+        let table = dot_table_from_frames(frames, skeleton, 10.0);
+        assert_eq!(table.header.duration_ms, 4500);
+        let ranges = [
+            TimeRange { start_ms: 1000, end_ms: 2000 },
+            TimeRange { start_ms: 0, end_ms: 500 },
+            TimeRange { start_ms: 1500, end_ms: 2500 },
+            TimeRange { start_ms: 3000, end_ms: 999_999 },
+        ];
+        let spec = SegmentationSpec::Intervals {};
+        let (segs, kind, merged) =
+            find_segments_for_spec(&table, &spec, Some(&ranges), 0.3).unwrap();
+        assert_eq!(kind, SegmentKind::Interval);
+        assert_eq!(merged, 1);
+        assert_eq!(segs.len(), 3, "{segs:?}");
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (0, 500));
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (1000, 2500));
+        assert_eq!(segs[1].peak_ms, 1750);
+        assert_eq!((segs[2].start_ms, segs[2].end_ms), (3000, 4500));
+        assert_eq!(segs[2].peak_ms, 3750);
+        assert_eq!(segs[2].start_frame, 30);
+        assert_eq!(segs[2].end_frame, 45);
+        for (i, seg) in segs.iter().enumerate() {
+            assert_eq!(seg.index, i);
+            assert!(seg.primary_min_deg.is_finite());
+            assert!(seg.primary_max_deg.is_finite());
+        }
+
+        let invalid = [TimeRange { start_ms: 1000, end_ms: 1000 }];
+        assert!(find_segments_for_spec(&table, &spec, Some(&invalid), 0.3).is_err());
+        assert!(find_segments_for_spec(&table, &spec, None, 0.3).is_err());
+    }
+
+    #[test]
+    fn signal_specs_evaluation_downsampling_and_stats() {
+        let table = squat_dips_table(90, 3000, 500, 172.0, 92.0);
+        let left = SignalSpec::Angle {
+            joints: ["left_hip", "left_knee", "left_ankle"].map(str::to_string),
+        };
+        let right = SignalSpec::Angle {
+            joints: ["right_hip", "right_knee", "right_ankle"].map(str::to_string),
+        };
+        let pair = SignalSpec::MeanAnglePair {
+            left: ["left_hip", "left_knee", "left_ankle"].map(str::to_string),
+            right: ["right_hip", "right_knee", "right_ankle"].map(str::to_string),
+        };
+        let knee = SignalSpec::Builtin {
+            name: BuiltinSignalName::MeanKnee,
+        };
+
+        let s_left = evaluate_signal_series(&table, &left, 0.3, 0);
+        assert_eq!(s_left.unit, "deg");
+        assert_eq!(s_left.values.len(), 90);
+        assert_eq!(s_left.timestamps_ms.len(), 90);
+        assert_eq!(s_left.valid_fraction, 1.0);
+        let stats = s_left.stats.expect("stats");
+        assert!(stats.range > 50.0);
+        assert!(stats.std > 0.0);
+        assert!((stats.range - (stats.max - stats.min)).abs() < 1e-4);
+        let min_idx = s_left
+            .values
+            .iter()
+            .position(|v| *v == Some(stats.min))
+            .expect("min index");
+        assert_eq!(s_left.min_ms, Some(s_left.timestamps_ms[min_idx]));
+
+        let s_pair = evaluate_signal_series(&table, &pair, 0.3, 0);
+        let s_knee = evaluate_signal_series(&table, &knee, 0.3, 0);
+        assert_eq!(s_pair.values.len(), s_knee.values.len());
+        for (a, b) in s_pair.values.iter().zip(&s_knee.values) {
+            match (a, b) {
+                (Some(x), Some(y)) => assert!((x - y).abs() < 1e-4, "{x} vs {y}"),
+                (None, None) => {}
+                other => panic!("MeanAnglePair parity mismatch: {other:?}"),
+            }
+        }
+
+        let ds = evaluate_signal_series(&table, &knee, 0.3, 10);
+        assert_eq!(ds.timestamps_ms.len(), 10);
+        assert_eq!(ds.values.len(), 10);
+        assert_eq!(ds.valid_fraction, 1.0);
+        assert!(ds.stats.expect("ds stats").range > 50.0);
+
+        let in_range = compute_signal_stats_in_range(&table, &knee, 0, 9000, 5, 0.3)
+            .expect("range stats");
+        assert!(in_range.range > 50.0);
+        assert!((in_range.max - in_range.min - in_range.range).abs() < 1e-4);
+        assert!(compute_signal_stats_in_range(&table, &knee, 100_000, 200_000, 5, 0.3).is_none());
+        let _ = (&right, s_left.stats);
+
+        // Deterministic synthetic geometry for Distance and TorsoTilt.
+        let skeleton = SkeletonId::Coco17;
+        let make_frame = |idx: u64, ts_ms: u64, shoulder_dx: f32| {
+            let mut kps = vec![Keypoint::new(0.0, 0.0, 0.0); skeleton.num_joints()];
+            let mut put = |x: f32, y: f32, j: usize| kps[j] = Keypoint::new(x, y, 0.99);
+            put(100.0 + shoulder_dx, 100.0, 5);
+            put(200.0 + shoulder_dx, 100.0, 6);
+            put(100.0, 200.0, 11);
+            put(200.0, 200.0, 12);
+            put(100.0, 300.0, 13);
+            put(200.0, 300.0, 14);
+            put(100.0, 400.0, 15);
+            put(200.0, 400.0, 16);
+            DotTableFrame {
+                frame_index: idx,
+                timestamp_ms: ts_ms,
+                person_bbox: Some(BoundingBox::new(0.0, 0.0, 400.0, 500.0, 0.99)),
+                keypoints: kps,
+            }
+        };
+        let table = dot_table_from_frames(
+            vec![make_frame(0, 0, 0.0), make_frame(1, 100, 100.0)],
+            skeleton,
+            10.0,
+        );
+
+        let dist_px = SignalSpec::Distance {
+            from: "left_shoulder".to_string(),
+            to: "left_hip".to_string(),
+            normalize: DistanceNorm::Pixels,
+        };
+        let px = evaluate_signal_series(&table, &dist_px, 0.3, 0);
+        assert_eq!(px.unit, "px");
+        assert_eq!(px.values[0], Some(100.0));
+
+        let dist_torso = SignalSpec::Distance {
+            from: "left_shoulder".to_string(),
+            to: "left_hip".to_string(),
+            normalize: DistanceNorm::Torso,
+        };
+        let ratio = evaluate_signal_series(&table, &dist_torso, 0.3, 0);
+        assert_eq!(ratio.unit, "ratio");
+        assert_eq!(ratio.values[0], Some(1.0));
+
+        let dist_knee = SignalSpec::Distance {
+            from: "left_shoulder".to_string(),
+            to: "left_knee".to_string(),
+            normalize: DistanceNorm::Torso,
+        };
+        assert_eq!(
+            evaluate_signal_series(&table, &dist_knee, 0.3, 0).values[0],
+            Some(2.0)
+        );
+
+        let tilt = SignalSpec::TorsoTilt;
+        let tilt_series = evaluate_signal_series(&table, &tilt, 0.3, 0);
+        assert_eq!(tilt_series.unit, "deg");
+        assert!((tilt_series.values[0].unwrap() - 0.0).abs() < 1e-4);
+        assert!((tilt_series.values[1].unwrap() - 45.0).abs() < 1e-3);
+        assert!((tilt_series.stats.unwrap().range - 45.0).abs() < 1e-3);
+    }
+
+    /// Deterministic COCO17 pose with exact base coordinates so reference ratios
+    /// can be checked analytically; `scale` and `(ox, oy)` test scale/offset neutrality.
+    fn reference_pose_frame(
+        idx: u64,
+        ts_ms: u64,
+        scale: f32,
+        ox: f32,
+        oy: f32,
+        bbox_pad: f32,
+    ) -> DotTableFrame {
+        let skeleton = SkeletonId::Coco17;
+        let base: [(usize, [f32; 2]); 12] = [
+            (5, [0.0, 0.0]),      // left_shoulder
+            (6, [100.0, 0.0]),    // right_shoulder
+            (7, [0.0, 30.0]),     // left_elbow
+            (8, [100.0, 30.0]),   // right_elbow
+            (9, [0.0, 60.0]),     // left_wrist
+            (10, [140.0, 20.0]),  // right_wrist
+            (11, [0.0, 100.0]),   // left_hip
+            (12, [100.0, 100.0]), // right_hip
+            (13, [0.0, 200.0]),   // left_knee
+            (14, [100.0, 200.0]), // right_knee
+            (15, [20.0, 300.0]),  // left_ankle
+            (16, [120.0, 250.0]), // right_ankle
+        ];
+        let mut kps = vec![Keypoint::new(0.0, 0.0, 0.0); skeleton.num_joints()];
+        for &(j, p) in &base {
+            kps[j] = Keypoint::new(ox + scale * p[0], oy + scale * p[1], 0.99);
+        }
+        DotTableFrame {
+            frame_index: idx,
+            timestamp_ms: ts_ms,
+            person_bbox: Some(BoundingBox::new(
+                ox - bbox_pad,
+                oy - bbox_pad,
+                ox + scale * 140.0 + bbox_pad,
+                oy + scale * 300.0 + bbox_pad,
+                0.99,
+            )),
+            keypoints: kps,
+        }
+    }
+
+    #[test]
+    fn reference_features_constants_and_feature_type_helper() {
+        assert_eq!(REFERENCE_FEATURES.len(), 16);
+        assert_eq!(&REFERENCE_FEATURES[..8], &ANGLE_STEMS);
+        for &pair in &REFERENCE_DISTANCE_PAIRS {
+            assert!(REFERENCE_FEATURES[8..].contains(&pair.0), "{}", pair.0);
+        }
+        for &feature in &ANGLE_STEMS {
+            assert!(is_angle_reference_feature(feature), "{feature}");
+        }
+        for &feature in &REFERENCE_FEATURES[8..] {
+            assert!(!is_angle_reference_feature(feature), "{feature}");
+        }
+        assert!(!is_angle_reference_feature("unknown_feature"));
+    }
+
+    #[test]
+    fn segment_pose_profile_has_angles_and_torso_normalized_ratios() {
+        let frame = reference_pose_frame(0, 100, 2.5, 13.0, -7.0, 15.0);
+        let table = dot_table_from_frames(vec![frame.clone()], SkeletonId::Coco17, 10.0);
+        let profile = compute_segment_pose_profile(&table, 0, 200, 0.3);
+        assert_eq!(profile.len(), REFERENCE_FEATURES.len(), "{profile:#?}");
+        for feature in REFERENCE_FEATURES {
+            assert!(profile.contains_key(feature), "missing {feature}");
+        }
+
+        let angles = compute_display_angles(&frame.keypoints, SkeletonId::Coco17, 0.3);
+        for (stem, expected) in ANGLE_STEMS.iter().zip(reference_angle_values(&angles)) {
+            let expected = expected.expect("angle");
+            assert!((profile[*stem] - expected).abs() < 1e-4, "{stem}");
+            assert!((0.0..=180.0).contains(&profile[*stem]));
+        }
+
+        // Expected ratios are pairwise distances divided by torso mid-shoulder→mid-hip
+        // (base scale 100 px), independent of the 2.5x scale + (13, -7) translation.
+        let expected_ratios: [(&str, f32); 8] = [
+            (
+                "diag_left_shoulder_right_hip",
+                100.0_f32.hypot(100.0) / 100.0,
+            ),
+            (
+                "diag_right_shoulder_left_hip",
+                100.0_f32.hypot(100.0) / 100.0,
+            ),
+            ("arm_left_wrist_shoulder", 60.0 / 100.0),
+            ("arm_right_wrist_shoulder", 40.0_f32.hypot(20.0) / 100.0),
+            ("leg_left_ankle_hip", 20.0_f32.hypot(200.0) / 100.0),
+            ("leg_right_ankle_hip", 20.0_f32.hypot(150.0) / 100.0),
+            ("width_hips", 1.0),
+            ("width_shoulders", 1.0),
+        ];
+        for (name, expected) in expected_ratios {
+            assert!(
+                (profile[name] - expected).abs() < 1e-4,
+                "{name}: {} vs {expected}",
+                profile[name]
+            );
+        }
+    }
+
+    #[test]
+    fn segment_pose_profile_invariant_to_uniform_2x_scaling() {
+        let table = squat_dips_table(90, 3000, 500, 172.0, 92.0);
+        let mut scaled = table.clone();
+        scaled.header.width *= 2;
+        scaled.header.height *= 2;
+        for f in &mut scaled.frames {
+            for kp in &mut f.keypoints {
+                kp.x = kp.x * 2.0 + 41.0;
+                kp.y = kp.y * 2.0 - 19.0;
+            }
+            if let Some(b) = &mut f.person_bbox {
+                b.x1 = b.x1 * 2.0 + 41.0;
+                b.y1 = b.y1 * 2.0 - 19.0;
+                b.x2 = b.x2 * 2.0 + 41.0;
+                b.y2 = b.y2 * 2.0 - 19.0;
+            }
+        }
+        assert!(scaled.validate().is_ok());
+
+        let base = compute_segment_pose_profile(&table, 0, 1000, 0.3);
+        let twice = compute_segment_pose_profile(&scaled, 0, 1000, 0.3);
+        assert_eq!(base.len(), REFERENCE_FEATURES.len(), "{base:#?}");
+        assert_eq!(
+            base.keys().collect::<Vec<_>>(),
+            twice.keys().collect::<Vec<_>>()
+        );
+        for (feature, &v) in &base {
+            let tol = if is_angle_reference_feature(feature) {
+                1e-2
+            } else {
+                1e-3
+            };
+            assert!(
+                (v - twice[feature]).abs() < tol,
+                "{feature}: {v} vs {}",
+                twice[feature]
+            );
+        }
+    }
+
+    #[test]
+    fn segment_pose_profile_omits_missing_low_confidence_and_collapsed_scale() {
+        let mut frames = vec![
+            reference_pose_frame(0, 0, 1.0, 0.0, 0.0, 10.0),
+            reference_pose_frame(1, 100, 1.0, 0.0, 0.0, 10.0),
+        ];
+        // Low-confidence left ankle in the first frame: drop left_ankle_hip + left_knee.
+        frames[0].keypoints[15].score = 0.05;
+        // Missing right wrist (empty keypoint) in the second frame: drop arm_right_wrist_shoulder.
+        frames[1].keypoints[10] = Keypoint::new(0.0, 0.0, 0.0);
+        let table = dot_table_from_frames(frames.clone(), SkeletonId::Coco17, 10.0);
+
+        let first = compute_segment_pose_profile(&table, 0, 0, 0.3);
+        assert!(!first.contains_key("left_ankle_hip"));
+        assert!(!first.contains_key("left_knee"));
+        assert!(first.contains_key("right_knee"));
+        assert!(first.contains_key("arm_right_wrist_shoulder"));
+        assert!(
+            first
+                .keys()
+                .all(|k| REFERENCE_FEATURES.contains(&k.as_str()))
+        );
+
+        let both = compute_segment_pose_profile(&table, 0, 100, 0.3);
+        assert!(!both.contains_key("left_ankle_hip"));
+        assert!(both.contains_key("left_knee"));
+        // Valid-frame-only mean: right wrist is valid only in frame 0, so the
+        // 2-frame range keeps the exact same value as the 1-frame range.
+        assert_eq!(
+            both["arm_right_wrist_shoulder"],
+            first["arm_right_wrist_shoulder"]
+        );
+        assert!(both.contains_key("diag_left_shoulder_right_hip"));
+        assert!(both.contains_key("right_elbow"));
+
+        // Inclusive range: only the second frame contributes.
+        let second = compute_segment_pose_profile(&table, 100, 100, 0.3);
+        assert!(second.contains_key("arm_left_wrist_shoulder"));
+        assert!(second.contains_key("left_knee"));
+        assert!(!second.contains_key("arm_right_wrist_shoulder"));
+        assert!(compute_segment_pose_profile(&table, 200, 300, 0.3).is_empty());
+        assert!(compute_segment_pose_profile(&table, 100, 0, 0.3).is_empty());
+
+        // Collapsed torso scale (<= 1.0 px) suppresses all ratios while angles remain.
+        let collapsed = dot_table_from_frames(
+            vec![reference_pose_frame(0, 0, 0.01, 0.0, 0.0, 1.0)],
+            SkeletonId::Coco17,
+            10.0,
+        );
+        let profile = compute_segment_pose_profile(&collapsed, 0, 0, 0.3);
+        assert_eq!(profile.len(), 8, "{profile:#?}");
+        assert!(profile.keys().all(|k| is_angle_reference_feature(k)));
     }
 }

@@ -269,6 +269,8 @@ fn make_cosine_squat_table() -> DotTable {
             pose_model_sha256: "a".repeat(64),
             detector_model_id: None,
             detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
         },
         frames,
     }

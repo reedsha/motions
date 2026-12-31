@@ -234,6 +234,8 @@ fn make_shallow_squat_dot_table(video_id: &str, person_id: &str) -> DotTable {
             pose_model_sha256: "c".repeat(64),
             detector_model_id: None,
             detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
         },
         frames,
     }
@@ -257,8 +259,9 @@ fn video_entry(video_id: &str, path: &Path, person_id: &str, split: Split, dot_p
         dataset: Some("labeling_integration_fixture".to_string()),
         licence: Some("CC-BY-4.0".to_string()),
         commercial_ok: Some(true),
-        camera_view: Some("side".to_string()),
+        camera_view: None,
         reps_proposed: false,
+        tags: Vec::new(),
     }
 }
 
@@ -380,6 +383,8 @@ async fn labeling_queue_checker_and_consensus_end_to_end() {
             sha256: None,
             input_size: vec![1, 192, 192, 3],
             output_format: motions_inference::OneStageFormat::MoveNet17,
+            joint_map: None,
+            source_keypoint_count: None,
             notes: String::new(),
         });
         idx.active_pose_model_id = Some("pose_test".to_string());

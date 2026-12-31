@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::evidence;
 use crate::labeling::resolve_consensus;
-use crate::rubrics::{Rubric, load_rubrics_from_dir};
+use crate::rubrics::Rubric;
 use crate::state::{
     AppState, FaultDecider, FaultVerdict, LabelSource, LabelStatus, RepLabel, Verdict, VideoEntry,
     now_ms,
@@ -822,6 +822,7 @@ pub async fn import_gold_labels(
                     label.notes = n.clone();
                 }
                 label.gold_reference = Some(gold_ref);
+                label.updated_at_ms = Some(now);
                 if let Some(rid) = &label.rep_id {
                     touched_rep_ids.push(rid.clone());
                 }
@@ -856,6 +857,8 @@ pub async fn import_gold_labels(
                     submissions: Vec::new(),
                     gold_reference: Some(gold_ref),
                     resolved_by: None,
+                    updated_at_ms: Some(now),
+                    tags: Vec::new(),
                 };
                 idx.labels.push(label.clone());
                 imported_labels.push(label);
@@ -863,6 +866,7 @@ pub async fn import_gold_labels(
             }
         }
 
+        idx.mark_step_updated("labels");
         if let Err(e) = idx.save_atomic(&state.index_path) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -952,7 +956,11 @@ pub async fn calibrate_labels(
     };
 
     let rubrics_dir = state.repo_root.join("rubrics");
-    let rubrics = match tokio::task::spawn_blocking(move || load_rubrics_from_dir(&rubrics_dir)).await
+    let rubrics = match tokio::task::spawn_blocking(move || {
+        let (map, _) = crate::rubrics::load_rubrics_resilient(&rubrics_dir);
+        Ok::<_, anyhow::Error>(map)
+    })
+    .await
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
@@ -1069,7 +1077,7 @@ mod tests {
 
     fn squat_rubrics() -> BTreeMap<String, Rubric> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rubrics");
-        load_rubrics_from_dir(&dir).expect("load rubrics")
+        crate::rubrics::load_rubrics_from_dir(&dir).expect("load rubrics")
     }
 
     fn mk_sub(model: &str, overall: &str, votes: &[(&str, Verdict)]) -> LabelSubmission {
@@ -1139,6 +1147,8 @@ mod tests {
                 notes: None,
             }),
             resolved_by: None,
+            updated_at_ms: None,
+            tags: Vec::new(),
         }
     }
 

@@ -19,7 +19,8 @@
       },
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_shoulder", "right_shoulder", "left_hip", "right_hip"]
     },
     {
       "id": "rushed_tempo",
@@ -36,7 +37,8 @@
       },
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_shoulder", "right_shoulder", "left_hip", "right_hip"]
     },
     {
       "id": "jerky_limb_movement",
@@ -53,7 +55,8 @@
       },
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_shoulder", "right_shoulder", "left_hip", "right_hip"]
     },
     {
       "id": "pelvis_rotation",
@@ -65,7 +68,8 @@
       "code_rule": null,
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_hip", "right_hip"]
     },
     {
       "id": "lumbar_sag",
@@ -77,7 +81,8 @@
       "code_rule": null,
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_shoulder", "right_shoulder", "left_hip", "right_hip"]
     },
     {
       "id": "neck_strain",
@@ -89,7 +94,8 @@
       "code_rule": null,
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_shoulder", "right_shoulder"]
     }
   ]
 }

@@ -1,6 +1,7 @@
 //! Shipping-bundle verification (`manifest.json` + SHA-256 + ONNX smoke pass)
 //! and CPU latency budgeting (`Device Gate` host pre-check).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -13,7 +14,7 @@ use motions_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::verify_sha256_file;
-use crate::judging::OnnxJudgingBackend;
+use crate::judging::{OnnxJudgingBackend, ReferenceLibrary};
 use crate::pose::{OneStageFormat, OneStageOnnxPoseBackend, PoseBackend};
 use crate::video::DecodedFrame;
 
@@ -30,6 +31,59 @@ pub struct BundleVerificationReport {
     pub smoke_inference_ok: bool,
     pub embedding_dim: usize,
     pub all_outputs_finite: bool,
+    #[serde(default)]
+    pub parity_probe_ok: bool,
+}
+
+/// `parity_probe.json` contract produced by training export scripts.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParityProbe {
+    pub version: u32,
+    #[serde(default)]
+    pub cases: Vec<ParityProbeCase>,
+}
+
+/// One parity probe case: a real bridge window plus expected ONNX outputs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParityProbeCase {
+    pub bridge_window: BridgeWindow,
+    pub outputs: BTreeMap<String, Vec<f32>>,
+}
+
+/// Returns `true` when `rust_val` is within `atol=1e-3, rtol=1e-2` of `probe_val`.
+pub fn parity_tolerance_ok(rust_val: f32, probe_val: f32) -> bool {
+    rust_val.is_finite()
+        && probe_val.is_finite()
+        && (rust_val - probe_val).abs() <= 1e-3 + 1e-2 * probe_val.abs()
+}
+
+/// Compares one output tensor against the parity probe expectation. Returns
+/// `Ok(max_abs_diff)` when every element is within tolerance, or `Err(max_diff)`
+/// describing the worst violating element.
+fn check_parity_tensor(rust_vals: &[f32], probe_vals: &[f32]) -> std::result::Result<f32, f32> {
+    if rust_vals.len() != probe_vals.len() {
+        return Err(f32::INFINITY);
+    }
+    let mut max_abs_diff = 0.0f32;
+    let mut worst_violation: Option<f32> = None;
+    for (&rust_val, &probe_val) in rust_vals.iter().zip(probe_vals.iter()) {
+        let diff = (rust_val - probe_val).abs();
+        if diff.is_finite() {
+            max_abs_diff = max_abs_diff.max(diff);
+        }
+        if !parity_tolerance_ok(rust_val, probe_val) {
+            let violation = if diff.is_finite() {
+                diff
+            } else {
+                f32::INFINITY
+            };
+            worst_violation = Some(worst_violation.map_or(violation, |w| w.max(violation)));
+        }
+    }
+    match worst_violation {
+        Some(violation) => Err(violation),
+        None => Ok(max_abs_diff),
+    }
 }
 
 /// Latency percentiles for one pipeline stage.
@@ -86,24 +140,130 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<BundleVerificationReport> {
     let judging_path = bundle_dir.join(&manifest.models.judging.path);
     verify_sha256_file(&judging_path, &manifest.models.judging.sha256)?;
 
-    let refs_path = bundle_dir.join("references.json");
-    let mut judging = OnnxJudgingBackend::load(
-        &judging_path,
-        None,
-        manifest.skeleton_id,
-        manifest.window_config.num_steps,
-        refs_path.exists().then_some(refs_path.as_path()),
-    )?;
+    let mut judging = OnnxJudgingBackend::load_for_manifest(&manifest_path, bundle_dir, None)?;
+    let output_spec = manifest.output_spec.clone().unwrap_or_default();
 
     let dummy_window = make_smoke_window(&manifest);
-    let (raw_out, _) = judging.run_raw(&dummy_window)?;
-    let all_finite = raw_out.embedding.iter().all(|v| v.is_finite())
-        && raw_out.phase_logits.iter().all(|v| v.is_finite())
-        && raw_out.quality_logit.is_finite()
-        && raw_out.joint_fault_logits.iter().all(|v| v.is_finite());
+    let named_out = judging.run_raw_named(&dummy_window)?;
+    let embedding = named_out
+        .get(&output_spec.embedding_output)
+        .with_context(|| {
+            format!(
+                "output_spec_mismatch: missing embedding output '{}'",
+                output_spec.embedding_output
+            )
+        })?;
+    let phase_logits = named_out
+        .get(&output_spec.phase_output)
+        .with_context(|| {
+            format!(
+                "output_spec_mismatch: missing phase output '{}'",
+                output_spec.phase_output
+            )
+        })?;
+    let quality_logit = named_out
+        .get(&output_spec.quality_output)
+        .with_context(|| {
+            format!(
+                "output_spec_mismatch: missing quality output '{}'",
+                output_spec.quality_output
+            )
+        })?;
+    let fault_logits = named_out
+        .get(&output_spec.fault_output_name)
+        .with_context(|| {
+            format!(
+                "output_spec_mismatch: missing fault output '{}'",
+                output_spec.fault_output_name
+            )
+        })?;
 
+    let references_path = bundle_dir.join("references.json");
+    let expected_embedding_dim = manifest
+        .models
+        .judging
+        .output_dim
+        .or_else(|| {
+            references_path
+                .is_file()
+                .then(|| ReferenceLibrary::load(&references_path).ok())
+                .flatten()
+                .map(|lib| lib.embedding_dim)
+        });
+    if let Some(expected_dim) = expected_embedding_dim
+        && embedding.len() != expected_dim
+    {
+        bail!(
+            "output_spec_mismatch: embedding output length {} does not match expected output_dim {}",
+            embedding.len(),
+            expected_dim
+        );
+    }
+    if phase_logits.len() != output_spec.phase_labels.len() {
+        bail!(
+            "output_spec_mismatch: phase output '{}' length {} does not match phase_labels length {}",
+            output_spec.phase_output,
+            phase_logits.len(),
+            output_spec.phase_labels.len()
+        );
+    }
+    if quality_logit.len() != 1 {
+        bail!(
+            "output_spec_mismatch: quality output '{}' length {} does not match expected 1",
+            output_spec.quality_output,
+            quality_logit.len()
+        );
+    }
+    if fault_logits.len() != output_spec.fault_labels.len() {
+        bail!(
+            "output_spec_mismatch: fault output '{}' length {} does not match fault_labels length {}",
+            output_spec.fault_output_name,
+            fault_logits.len(),
+            output_spec.fault_labels.len()
+        );
+    }
+
+    let all_finite = named_out.values().all(|vals| vals.iter().all(|v| v.is_finite()));
     if !all_finite {
         bail!("bundle smoke inference produced non-finite values");
+    }
+
+    let mut parity_probe_ok = false;
+    let probe_path = bundle_dir.join("parity_probe.json");
+    if probe_path.is_file() {
+        let raw_probe = fs::read_to_string(&probe_path)
+            .with_context(|| format!("read parity probe: {}", probe_path.display()))?;
+        let probe: ParityProbe =
+            serde_json::from_str(&raw_probe).context("parse parity_probe.json")?;
+        if probe.version != 1 {
+            bail!(
+                "parity_probe_mismatch: unsupported parity_probe version {}",
+                probe.version
+            );
+        }
+        for (case_idx, case) in probe.cases.iter().enumerate() {
+            if case.bridge_window.bridge_version != manifest.bridge_version {
+                bail!(
+                    "parity_probe_mismatch: case {case_idx} bridge_version '{}' does not match manifest bridge_version '{}'",
+                    case.bridge_window.bridge_version,
+                    manifest.bridge_version
+                );
+            }
+            let rust_outputs = judging.run_raw_named(&case.bridge_window)?;
+            for (name, probe_vals) in &case.outputs {
+                let Some(rust_vals) = rust_outputs.get(name) else {
+                    bail!(
+                        "parity_probe_mismatch: case {case_idx} tensor '{name}' is not produced by the judging model"
+                    );
+                };
+                if let Err(diff) = check_parity_tensor(rust_vals, probe_vals) {
+                    bail!(
+                        "parity_probe_mismatch: case {case_idx} tensor '{name}' max_abs_diff={diff}"
+                    );
+                }
+            }
+        }
+        parity_probe_ok = true;
     }
 
     Ok(BundleVerificationReport {
@@ -115,8 +275,9 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<BundleVerificationReport> {
         judging_sha256_ok: true,
         detector_sha256_ok,
         smoke_inference_ok: true,
-        embedding_dim: raw_out.embedding.len(),
+        embedding_dim: embedding.len(),
         all_outputs_finite: true,
+        parity_probe_ok,
     })
 }
 
@@ -141,13 +302,10 @@ pub fn benchmark_bundle(bundle_dir: &Path, num_iters: usize) -> Result<BundleBen
         OneStageFormat::SimpleKeypoints,
     )?;
 
-    let judging_path = bundle_dir.join(&manifest.models.judging.path);
-    let mut judging_backend = OnnxJudgingBackend::load(
-        &judging_path,
+    let mut judging_backend = OnnxJudgingBackend::load_for_manifest(
+        &manifest_path,
+        bundle_dir,
         Some(&manifest.models.judging.sha256),
-        manifest.skeleton_id,
-        manifest.window_config.num_steps,
-        None,
     )?;
 
     let frame = DecodedFrame {
@@ -267,5 +425,34 @@ fn make_smoke_window(manifest: &Manifest) -> BridgeWindow {
         scale_px: 120.0,
         raw_scale_px: 120.0,
         not_sure_reasons: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_tolerance_accepts_small_float_drift() {
+        assert!(parity_tolerance_ok(1.0, 1.0));
+        assert!(parity_tolerance_ok(1.005, 1.0));
+        assert!(parity_tolerance_ok(0.0, 0.0005));
+        assert!(parity_tolerance_ok(-0.999, -1.0));
+        let rust = vec![0.1f32, 0.2, -0.3, 2.0];
+        let probe = vec![0.1005f32, 0.2005, -0.299, 2.001];
+        let max_diff = check_parity_tensor(&rust, &probe).expect("within tolerance");
+        assert!(max_diff <= 0.0011);
+    }
+
+    #[test]
+    fn parity_tolerance_rejects_mismatch() {
+        assert!(!parity_tolerance_ok(1.5, 1.0));
+        assert!(!parity_tolerance_ok(f32::NAN, 1.0));
+        let rust = vec![0.1f32, 0.2, 0.3];
+        let probe = vec![0.1f32, 0.9, 0.3];
+        let violation = check_parity_tensor(&rust, &probe).expect_err("should fail");
+        assert!((violation - 0.7).abs() < 1e-5);
+        // Length mismatch is also a parity failure.
+        assert!(check_parity_tensor(&rust, &[0.1, 0.2]).is_err());
     }
 }

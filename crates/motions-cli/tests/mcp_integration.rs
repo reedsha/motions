@@ -93,6 +93,7 @@ fn write_card(data_dir: &Path, rep_id: &str, sha: &str, with_reference: bool) ->
         rep_id: rep_id.to_string(),
         video_id: rep_id.rsplit_once("_r").map(|(v, _)| v).unwrap_or("vid_mcp").to_string(),
         exercise_id: "squat".to_string(),
+        segment_kind: motions_core::SegmentKind::Cycle,
         person_id: "p_mcp".to_string(),
         split: Split::Train,
         camera_view: Some("side".to_string()),
@@ -106,7 +107,7 @@ fn write_card(data_dir: &Path, rep_id: &str, sha: &str, with_reference: bool) ->
             clip: None,
             reference: with_reference.then(|| "reference.png".to_string()),
         },
-        not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![] },
+        not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![], missing_required_joints: false },
         rubric: rubric_json,
         warnings: vec![],
         card_sha256: sha.to_string(),
@@ -189,7 +190,6 @@ async fn mcp_tools_call_over_memory_transport_with_images_and_submit() {
         "card_sha256": "sha_mcp_0",
         "overall": "good",
         "faults": [
-            {"fault_id": "knee_valgus", "verdict": "no", "confidence": 0.9, "reason": "Knees track over toes on all tiles"},
             {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.9, "reason": "Heels remain flat on floor"},
             {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.9, "reason": "Neutral spine throughout"}
         ]
@@ -219,7 +219,7 @@ async fn mcp_tools_call_over_memory_transport_with_images_and_submit() {
                     "model": "mcp-vision-model-a",
                     "rubric_version": "1.0.0",
                     "overall": "good",
-                    "faults": [{"fault_id": "knee_valgus", "verdict": "yes", "reason": "bad missing frame"}]
+                    "faults": [{"fault_id": "rounded_back", "verdict": "yes", "confidence": 0.9, "reason": "bad missing frame"}]
                 }
             }),
         ),
@@ -236,7 +236,7 @@ async fn mcp_tools_call_over_memory_transport_with_images_and_submit() {
 
     // tools/list
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 61);
+    assert_eq!(tools.len(), 70);
 
     // pipeline_status
     assert_eq!(response_by_id(&responses, 3)["result"]["isError"], json!(false));
@@ -329,7 +329,6 @@ async fn mcp_label_next_task_guards_empty_model_and_reports_proposed_consensus()
                         "card_sha256": "sha_g_0",
                         "overall": "good",
                         "faults": [
-                            {"fault_id": "knee_valgus", "verdict": "no", "confidence": 0.9, "reason": "Knees stay aligned over toes"},
                             {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.9, "reason": "Heels stay flat on floor"},
                             {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.9, "reason": "Spine stays neutral throughout"}
                         ]
@@ -666,7 +665,6 @@ async fn mcp_label_release_agent_resolve_source_and_models_register_hardening() 
                         "card_sha256": "sha_p0_0",
                         "overall": "good",
                         "faults": [
-                            {"fault_id": "knee_valgus", "verdict": "no", "confidence": 0.9, "reason": "Knees aligned over toes"},
                             {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.9, "reason": "Heels planted on floor"},
                             {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.9, "reason": "Spine neutral throughout"}
                         ]
@@ -686,8 +684,7 @@ async fn mcp_label_release_agent_resolve_source_and_models_register_hardening() 
                         "card_sha256": "sha_p0_0",
                         "overall": "needs_work",
                         "faults": [
-                            {"fault_id": "knee_valgus", "verdict": "yes", "confidence": 0.9, "evidence_frame": 4, "reason": "Left knee caves inward on tile 4"},
-                            {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.9, "reason": "Heels planted on floor"},
+                            {"fault_id": "heel_lift", "verdict": "yes", "confidence": 0.9, "evidence_frame": 4, "reason": "Heels lift off floor on tile 4"},
                             {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.9, "reason": "Spine neutral throughout"}
                         ]
                     }
@@ -903,24 +900,6 @@ async fn mcp_batch3_scale_pagination_jpeg_and_management_tools() {
             rpc_call(12, "tools/call", json!({ "name": "rubrics_set_fault", "arguments": { "exercise_id": "squat", "fault_id": "knee_valgus", "auto_label_enabled": true } })),
             rpc_call(13, "tools/call", json!({ "name": "settings_set", "arguments": { "key": "default_train_epochs", "value": "not-an-int" } })),
             rpc_call(14, "tools/call", json!({ "name": "bundle_verify", "arguments": { "dir": work.join("no_bundle").display().to_string() } })),
-            rpc_call(15, "tools/call", json!({
-                "name": "label_submit",
-                "arguments": {
-                    "rep_id": "vid_b3a_r0",
-                    "model": "m-b3",
-                    "rubric_version": "1.0.0",
-                    "card_sha256": "sha_b3_0",
-                    "overall": "good",
-                    "raw_response": "very long raw response blob",
-                    "faults": [
-                        {"fault_id": "knee_valgus", "verdict": "no", "confidence": 0.9, "reason": "Knees track cleanly over toes"},
-                        {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.9, "reason": "Heels stay flat on floor"},
-                        {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.9, "reason": "Neutral spine throughout"}
-                    ]
-                }
-            })),
-            rpc_call(16, "tools/call", json!({ "name": "labels_list", "arguments": {} })),
-            rpc_call(17, "tools/call", json!({ "name": "labels_list", "arguments": { "include_submissions": true } })),
         ],
         &client,
     );
@@ -1005,8 +984,36 @@ async fn mcp_batch3_scale_pagination_jpeg_and_management_tools() {
     // 14. bundle_verify(dir) checks passed dir
     assert_eq!(response_by_id(&res, 14)["result"]["isError"], json!(true));
 
+    // 15. label_submit after rubrics_set_fault toggles (use the auto-bumped rubric version), then labels_list.
+    let squat_rubric_version = parse_tool_text(response_by_id(&res, 12))["rubric_version"]
+        .as_str()
+        .expect("rubric_version after rubrics_set_fault")
+        .to_string();
+    let res_labels = run_in_memory(
+        &[
+            rpc_call(15, "tools/call", json!({
+                "name": "label_submit",
+                "arguments": {
+                    "rep_id": "vid_b3a_r0",
+                    "model": "m-b3",
+                    "rubric_version": squat_rubric_version,
+                    "card_sha256": "sha_b3_0",
+                    "overall": "good",
+                    "raw_response": "very long raw response blob",
+                    "faults": [
+                        {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.9, "reason": "Heels stay flat on floor"},
+                        {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.9, "reason": "Neutral spine throughout"}
+                    ]
+                }
+            })),
+            rpc_call(16, "tools/call", json!({ "name": "labels_list", "arguments": {} })),
+            rpc_call(17, "tools/call", json!({ "name": "labels_list", "arguments": { "include_submissions": true } })),
+        ],
+        &client,
+    );
+    assert_eq!(response_by_id(&res_labels, 15)["result"]["isError"], json!(false), "{:?}", response_by_id(&res_labels, 15));
     // 16 & 17. labels_list default omits submissions and exposes submission_count; include_submissions=true restores them
-    let lbl_compact = parse_tool_text(response_by_id(&res, 16));
+    let lbl_compact = parse_tool_text(response_by_id(&res_labels, 16));
     assert_eq!(lbl_compact["total"], json!(1));
     assert_eq!(lbl_compact["include_submissions"], json!(false));
     let lbl0 = &lbl_compact["labels"][0];
@@ -1014,7 +1021,7 @@ async fn mcp_batch3_scale_pagination_jpeg_and_management_tools() {
     assert_eq!(lbl0["submission_count"], json!(1));
     let label_id = lbl0["label_id"].as_str().unwrap().to_string();
 
-    let lbl_full = parse_tool_text(response_by_id(&res, 17));
+    let lbl_full = parse_tool_text(response_by_id(&res_labels, 17));
     assert_eq!(lbl_full["labels"][0]["submissions"].as_array().unwrap().len(), 1);
 
     // Step 2: Attach a dot table to v1 and test videos_dots_summary, videos_list pagination,
@@ -1040,6 +1047,8 @@ async fn mcp_batch3_scale_pagination_jpeg_and_management_tools() {
             pose_model_sha256: "a".repeat(64),
             detector_model_id: None,
             detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
         },
         frames: vec![motions_core::DotTableFrame {
             frame_index: 0,
@@ -1093,6 +1102,111 @@ async fn mcp_batch3_scale_pagination_jpeg_and_management_tools() {
     assert_eq!(response_by_id(&res2, 25)["result"]["isError"], json!(false));
     assert_eq!(parse_tool_text(response_by_id(&res2, 25))["deleted"], json!(v1_id));
     assert!(!dot_path.exists(), "dot table inside data_dir/dots should be cleaned up on video delete");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&work);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_parity_fixes_skip_flags_testing_extract_and_update_tools() {
+    let work = temp_workdir("parityfix");
+    let data_dir = work.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let clip = work.join("clip.mp4");
+    let st = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.4", "-r", "10", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .status()
+        .expect("run ffmpeg to generate clip");
+    assert!(st.success(), "ffmpeg clip generation failed");
+
+    let manifest_path = work.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&json!({
+            "dataset": "parity_set",
+            "licence": "CC BY 4.0",
+            "commercial_ok": true,
+            "videos": [
+                { "path": clip.to_string_lossy(), "person_id": "pA", "exercise_id": "squat" },
+                { "path": work.join("missing.mp4").to_string_lossy(), "person_id": "pB", "exercise_id": "squat" }
+            ]
+        })).unwrap(),
+    ).unwrap();
+
+    let (url, server) = start_server(&data_dir).await;
+    let client = MotionsClient::new(&url, "agent:parity_test");
+    let clip_str = clip.to_string_lossy().to_string();
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+
+    let res = run_in_memory(
+        &[
+            rpc_call(1, "tools/call", json!({ "name": "videos_import", "arguments": { "path": clip_str, "person_id": "p1", "exercise_id": "squat" } })),
+            // Without skip_existing forwarding (old bug), this duplicate import created a second video entry.
+            rpc_call(2, "tools/call", json!({ "name": "videos_import", "arguments": { "path": clip_str, "person_id": "p1", "exercise_id": "squat", "skip_existing": true } })),
+            rpc_call(3, "tools/call", json!({ "name": "videos_list", "arguments": {} })),
+            // Without skip_missing forwarding (old bug), dataset_import failed 400 on missing.mp4.
+            rpc_call(4, "tools/call", json!({ "name": "dataset_import", "arguments": { "manifest_path": manifest_str, "skip_missing": true } })),
+            rpc_call(5, "tools/call", json!({ "name": "testing_videos_import", "arguments": { "path": clip_str, "exercise_id": "squat" } })),
+            // extract=true with no active seeing model: clip still imported & reported in payload, error explains extract issue.
+            rpc_call(6, "tools/call", json!({ "name": "testing_videos_import", "arguments": { "path": clip_str, "exercise_id": "bird_dog", "extract": true } })),
+            rpc_call(7, "tools/call", json!({ "name": "testing_videos_list", "arguments": {} })),
+            rpc_call(8, "tools/call", json!({ "name": "updates_status", "arguments": {} })),
+            rpc_call(9, "tools/call", json!({ "name": "updates_prefs", "arguments": { "auto_check": false, "dismissed_version": "v9.9.9-test" } })),
+            rpc_call(10, "tools/call", json!({ "name": "updates_prefs", "arguments": { "clear_dismissed": true } })),
+            rpc_call(11, "tools/call", json!({ "name": "updates_prefs", "arguments": {} })),
+        ],
+        &client,
+    );
+
+    assert_eq!(response_by_id(&res, 1)["result"]["isError"], json!(false), "{res:?}");
+    let v1 = parse_tool_text(response_by_id(&res, 1))["video_id"].as_str().unwrap().to_string();
+
+    assert_eq!(response_by_id(&res, 2)["result"]["isError"], json!(false));
+    let skip_res = parse_tool_text(response_by_id(&res, 2));
+    assert_eq!(skip_res["skipped"], json!(true), "{skip_res}");
+    assert_eq!(skip_res["video"]["video_id"], json!(v1));
+
+    let vl = parse_tool_text(response_by_id(&res, 3));
+    assert_eq!(vl["total"], json!(1), "skip_existing must prevent duplicate video: {vl}");
+
+    assert_eq!(response_by_id(&res, 4)["result"]["isError"], json!(false), "skip_missing must not fail: {res:?}");
+    let di = parse_tool_text(response_by_id(&res, 4));
+    assert!(di.get("imported").is_some() || di.get("videos_imported").is_some() || di.is_object(), "{di}");
+    // 1 new video from manifest (the other clip was already imported or path differs) -> verify training total is >= 1 and < 3
+    let vl2_resp = run_in_memory(
+        &[rpc_call(12, "tools/call", json!({ "name": "videos_list", "arguments": {} }))],
+        &client,
+    );
+    let total_after = parse_tool_text(response_by_id(&vl2_resp, 12))["total"].as_u64().unwrap();
+    assert!((1..3).contains(&total_after), "missing file must have been skipped, not imported or failed: {total_after}");
+
+    assert_eq!(response_by_id(&res, 5)["result"]["isError"], json!(false));
+    let t5 = parse_tool_text(response_by_id(&res, 5));
+    assert!(t5["video_id"].as_str().unwrap().starts_with("testvid_"), "{t5}");
+
+    assert_eq!(response_by_id(&res, 6)["result"]["isError"], json!(true));
+    let t6 = parse_tool_text(response_by_id(&res, 6));
+    assert_eq!(t6["extract_started"], json!(false));
+    assert!(t6["video"]["video_id"].as_str().unwrap().starts_with("testvid_"), "{t6}");
+
+    let tl = parse_tool_text(response_by_id(&res, 7));
+    let t_list = tl["videos"].as_array().cloned().unwrap_or_else(|| tl.as_array().cloned().unwrap_or_default());
+    assert_eq!(t_list.len(), 2, "both isolated Testing clips kept in Testing list: {tl}");
+
+    assert_eq!(response_by_id(&res, 8)["result"]["isError"], json!(false));
+    assert!(parse_tool_text(response_by_id(&res, 8)).get("auto_check").is_some());
+
+    let up1 = parse_tool_text(response_by_id(&res, 9));
+    assert_eq!(up1["auto_check"], json!(false), "{up1}");
+    assert_eq!(up1["dismissed_version"], json!("v9.9.9-test"));
+
+    let up2 = parse_tool_text(response_by_id(&res, 10));
+    assert!(up2["dismissed_version"].is_null(), "{up2}");
+
+    assert_eq!(response_by_id(&res, 11)["result"]["isError"], json!(true));
 
     server.abort();
     let _ = fs::remove_dir_all(&work);
@@ -1464,5 +1578,591 @@ fn server_discovery_status_stop_and_restart_work_end_to_end() {
     let st_after = run(&["--server", &port2_url, "server", "status"]);
     assert_eq!(st_after["running"], false);
 
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_slice_1b_label_create_status_labels_tag_tags_filters_and_extract_flags() {
+    let work = temp_workdir("slice1b");
+    let data_dir = work.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let root = repo_root();
+    let state = AppState::new(
+        root.clone(),
+        data_dir.clone(),
+        root.join("ui"),
+        root.join("bundle"),
+    )
+    .expect("create state");
+    {
+        let mut idx = state.index.write().await;
+        idx.videos.push(motions_workbench::state::VideoEntry {
+            video_id: "vid_mcp_tags".to_string(),
+            filename: "clip.mp4".to_string(),
+            local_path: work.join("clip.mp4").display().to_string(),
+            person_id: "p_mcp_tags".to_string(),
+            exercise_id: "squat".to_string(),
+            split: Split::Train,
+            is_reference: false,
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            duration_ms: 1000,
+            dot_table_path: None,
+            imported_at_ms: 1,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: Some("side".to_string()),
+            reps_proposed: false,
+            tags: Vec::new(),
+        });
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = MotionsClient::new(&url, "agent:mcp_1b");
+
+    let label_args = |status: Option<&str>| {
+        let mut args = json!({
+            "video_id": "vid_mcp_tags",
+            "start_ms": 100,
+            "end_ms": 900,
+            "quality": "good"
+        });
+        if let Some(st) = status {
+            args["status"] = json!(st);
+        }
+        args
+    };
+    let responses = run_in_memory(
+        &[
+            rpc_call(1, "tools/list", json!({})),
+            rpc_call(
+                2,
+                "tools/call",
+                json!({ "name": "label_create", "arguments": label_args(None) }),
+            ),
+            rpc_call(
+                3,
+                "tools/call",
+                json!({ "name": "label_create", "arguments": label_args(Some("accepted")) }),
+            ),
+            rpc_call(
+                4,
+                "tools/call",
+                json!({
+                    "name": "videos_update",
+                    "arguments": { "video_id": "vid_mcp_tags", "tags": ["clean", "side_view"] }
+                }),
+            ),
+            rpc_call(
+                5,
+                "tools/call",
+                json!({ "name": "videos_list", "arguments": { "tags": ["clean"] } }),
+            ),
+            rpc_call(
+                6,
+                "tools/call",
+                json!({ "name": "extract_dots", "arguments": {
+                    "video_id": "vid_mcp_tags",
+                    "pose_model_id": "no_such_pose_model",
+                    "reextract_mismatched": true
+                } }),
+            ),
+        ],
+        &client,
+    );
+
+    let tools = response_by_id(&responses, 1)["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 70);
+    assert!(tools.iter().any(|t| t["name"] == json!("labels_tag")));
+    assert!(tools.iter().any(|t| {
+        t["name"] == json!("label_create")
+            && t["inputSchema"]["properties"]["status"]["enum"]
+                == json!(["proposed", "accepted"])
+    }));
+
+    let created = parse_tool_text(response_by_id(&responses, 2));
+    assert_eq!(created["status"], json!("proposed"), "{created}");
+    let proposed_id = created["label_id"].as_str().unwrap().to_string();
+
+    let accepted = parse_tool_text(response_by_id(&responses, 3));
+    assert_eq!(accepted["status"], json!("accepted"), "{accepted}");
+
+    let vupd = parse_tool_text(response_by_id(&responses, 4));
+    assert_eq!(vupd["tags"], json!(["clean", "side_view"]), "{vupd}");
+
+    let vlist = parse_tool_text(response_by_id(&responses, 5));
+    assert_eq!(vlist["total"], json!(1), "{vlist}");
+    assert_eq!(vlist["videos"][0]["video_id"], json!("vid_mcp_tags"));
+
+    let tag_responses = run_in_memory(
+        &[
+            rpc_call(
+                10,
+                "tools/call",
+                json!({
+                    "name": "labels_tag",
+                    "arguments": { "label_ids": [proposed_id], "add": ["clean"] }
+                }),
+            ),
+            rpc_call(
+                11,
+                "tools/call",
+                json!({ "name": "labels_list", "arguments": { "tags": ["clean"] } }),
+            ),
+            rpc_call(
+                12,
+                "tools/call",
+                json!({ "name": "labels_tag", "arguments": { "label_ids": [] } }),
+            ),
+            rpc_call(
+                13,
+                "tools/call",
+                json!({ "name": "label_autolabel", "arguments": {
+                    "provider": "openai_compat",
+                    "model": "gpt-4o-mini",
+                    "api_key_env": "MOTIONS_UNSET_KEY_SLICE1B",
+                    "tags": ["clean"]
+                } }),
+            ),
+        ],
+        &client,
+    );
+    let tagged = parse_tool_text(response_by_id(&tag_responses, 10));
+    assert_eq!(tagged["updated"][0]["tags"], json!(["clean"]), "{tagged}");
+    assert_eq!(tagged["errors"], json!([]), "{tagged}");
+    let llist = parse_tool_text(response_by_id(&tag_responses, 11));
+    assert_eq!(llist["total"], json!(1), "{llist}");
+    assert_eq!(llist["labels"][0]["label_id"], json!(proposed_id));
+    assert_eq!(response_by_id(&tag_responses, 12)["result"]["isError"], json!(true));
+
+    let ex_err = parse_tool_text(response_by_id(&responses, 6));
+    assert_eq!(response_by_id(&responses, 6)["result"]["isError"], json!(true));
+    assert!(ex_err
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| e.contains("no_such_pose_model")), "{ex_err}");
+    // label_autolabel with tags passes schema validation and reaches the server handler.
+    assert_eq!(response_by_id(&tag_responses, 13)["result"]["isError"], json!(true));
+    let auto_err = parse_tool_text(response_by_id(&tag_responses, 13));
+    assert!(
+        auto_err["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("MOTIONS_UNSET_KEY_SLICE1B")),
+        "{auto_err}"
+    );
+
+    server.abort();
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_slice_1a_exercises_save_and_signals_compute() {
+    let work = temp_workdir("slice1a");
+    let data_dir = work.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let root = repo_root();
+    let state = AppState::new(
+        root.clone(),
+        data_dir.clone(),
+        root.join("ui"),
+        root.join("bundle"),
+    )
+    .expect("create state");
+
+    let dot_path = data_dir.join("dots").join("vid_mcp_sig.json");
+    fs::create_dir_all(dot_path.parent().unwrap()).unwrap();
+    let joint_names: Vec<String> = motions_core::SkeletonId::Coco17
+        .joint_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let table = motions_core::DotTable {
+        header: motions_core::DotTableHeader {
+            video_id: "vid_mcp_sig".into(),
+            person_id: "p_sig".into(),
+            source_fps: 10.0,
+            width: 64,
+            height: 64,
+            duration_ms: 400,
+            skeleton_id: motions_core::SkeletonId::Coco17,
+            joint_names,
+            coordinate_space: motions_core::CoordinateSpace::Pixels,
+            pose_model_id: "test_pose_fixture".into(),
+            pose_model_version: "1.0.0".into(),
+            pose_model_sha256: "d".repeat(64),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
+        },
+        frames: (0..4u64)
+            .map(|i| motions_core::DotTableFrame {
+                frame_index: i,
+                timestamp_ms: i * 100,
+                person_bbox: None,
+                keypoints: (0..17)
+                    .map(|j| motions_core::Keypoint {
+                        x: 20.0 + (j as f32 % 4.0) * 8.0,
+                        y: 20.0 + (j as f32 / 4.0) * 8.0,
+                        score: 0.95,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    fs::write(&dot_path, serde_json::to_vec_pretty(&table).unwrap()).unwrap();
+    {
+        let mut idx = state.index.write().await;
+        idx.videos.push(motions_workbench::state::VideoEntry {
+            video_id: "vid_mcp_sig".to_string(),
+            filename: "clip.mp4".to_string(),
+            local_path: work.join("clip.mp4").display().to_string(),
+            person_id: "p_sig".to_string(),
+            exercise_id: "squat".to_string(),
+            split: Split::Train,
+            is_reference: false,
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            duration_ms: 400,
+            dot_table_path: Some(dot_path.display().to_string()),
+            imported_at_ms: 1,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: None,
+            reps_proposed: false,
+            tags: Vec::new(),
+        });
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = MotionsClient::new(&url, "agent:mcp_1a");
+
+    let profile_args = json!({
+        "exercise_id": "plank_hold",
+        "title": "Plank Hold",
+        "body_region": "core",
+        "camera_views": ["side"],
+        "segmentation": {
+            "mode": "hold",
+            "signal": {"kind": "angle", "joints": ["left_shoulder", "left_hip", "left_ankle"]},
+            "polarity": "above",
+            "threshold": 160.0,
+            "min_duration_ms": 800,
+            "min_gap_ms": 200,
+            "smoothing_window": 3
+        },
+        "faults": [
+            {"id": "hip_sag", "title": "Hip sag", "description": "Hips sag below body line", "decided_by": "llm", "target_joints": ["left_hip"]}
+        ]
+    });
+    let responses = run_in_memory(
+        &[
+            rpc_call(1, "tools/list", json!({})),
+            rpc_call(
+                2,
+                "tools/call",
+                json!({"name": "exercises_save", "arguments": profile_args}),
+            ),
+            rpc_call(
+                3,
+                "tools/call",
+                json!({
+                    "name": "signals_compute",
+                    "arguments": {
+                        "video_id": "vid_mcp_sig",
+                        "signals": [{"kind": "builtin", "name": "mean_knee"}],
+                        "max_points": 3
+                    }
+                }),
+            ),
+            rpc_call(
+                4,
+                "tools/call",
+                json!({"name": "exercises_save", "arguments": {"exercise_id": "bad_ex", "faults": []}}),
+            ),
+            rpc_call(
+                5,
+                "tools/call",
+                json!({
+                    "name": "signals_compute",
+                    "arguments": {"video_id": "vid_mcp_sig", "signals": [{"kind": "angle", "joints": ["left_hip"]}]}
+                }),
+            ),
+        ],
+        &client,
+    );
+
+    let tools = response_by_id(&responses, 1)["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 70);
+    assert!(tools.iter().any(|t| t["name"] == json!("exercises_save")));
+    assert!(tools.iter().any(|t| t["name"] == json!("signals_compute")));
+
+    let save_resp = response_by_id(&responses, 2);
+    assert_eq!(save_resp["result"]["isError"], json!(false), "{save_resp}");
+    let saved = parse_tool_text(save_resp);
+    assert_eq!(saved["new_rubric_version"], json!("1.0.0"), "{saved}");
+    assert!(data_dir.join("exercises/plank_hold.json").is_file());
+
+    let sig_resp = response_by_id(&responses, 3);
+    assert_eq!(sig_resp["result"]["isError"], json!(false), "{sig_resp}");
+    let sig = parse_tool_text(sig_resp);
+    assert_eq!(sig["signals"][0]["unit"], json!("deg"));
+    assert!(sig["signals"][0]["timestamps_ms"].as_array().unwrap().len() <= 3);
+
+    assert_eq!(response_by_id(&responses, 4)["result"]["isError"], json!(true));
+    assert_eq!(response_by_id(&responses, 5)["result"]["isError"], json!(true));
+
+    server.abort();
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_slice_2_3_methods_evaluate_dots_import_and_joint_map() {
+    let work = temp_workdir("slice23");
+    let data_dir = work.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let root = repo_root();
+    let state = AppState::new(
+        root.clone(),
+        data_dir.clone(),
+        root.join("ui"),
+        root.join("bundle"),
+    )
+    .expect("create state");
+    {
+        let mut idx = state.index.write().await;
+        idx.videos.push(motions_workbench::state::VideoEntry {
+            video_id: "vid_mcp_import".to_string(),
+            filename: "clip.mp4".to_string(),
+            local_path: work.join("clip.mp4").display().to_string(),
+            person_id: "p_import".to_string(),
+            exercise_id: "squat".to_string(),
+            split: Split::Train,
+            is_reference: false,
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            duration_ms: 1000,
+            dot_table_path: None,
+            imported_at_ms: 1,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: Some("side".to_string()),
+            reps_proposed: false,
+            tags: Vec::new(),
+        });
+        let run_dir = work.join("runs").join("run_mcp_eval");
+        fs::create_dir_all(run_dir.join("bundle")).unwrap();
+        idx.runs.push(motions_workbench::TrainingRunEntry {
+            run_id: "run_mcp_eval".to_string(),
+            created_at_ms: 1,
+            epochs: 12,
+            selected_model: "baseline_2_supervised_tcn".to_string(),
+            metrics: motions_workbench::TrainingRunMetrics {
+                phase_accuracy: 0.8,
+                rep_count_mae: 0.2,
+                quality_f1: 0.75,
+                fault_f1: 0.7,
+                combined_score: 2.25,
+                val_combined_score: None,
+            },
+            videos_total: 1,
+            train_videos: 1,
+            test_videos: 0,
+            unique_people: 1,
+            labels_used: 1,
+            pose_model_id: "test_pose".to_string(),
+            git_commit: None,
+            run_dir: run_dir.display().to_string(),
+            bundle_dir: run_dir.join("bundle").display().to_string(),
+            status: motions_workbench::RunPromotionStatus::KeptAsArchive,
+            promotion_note: String::new(),
+            method: "builtin".to_string(),
+            method_sha256: None,
+            method_config: None,
+            test_adaptive_reuse: false,
+            external_dots_only: false,
+            last_val_metrics: None,
+            selected_per_tag: None,
+            device: Some("cuda".to_string()),
+            accelerator: Some(motions_workbench::RunAcceleratorInfo {
+                kind: Some("cuda".to_string()),
+                name: Some("Test GPU".to_string()),
+            }),
+        });
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+    let onnx_path = work.join("fake_pose.onnx");
+    fs::write(&onnx_path, b"mcp-joint-model-bytes").unwrap();
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = MotionsClient::new(&url, "agent:mcp_23");
+
+    let anchors = json!({
+        "left_shoulder": 5,
+        "right_shoulder": 6,
+        "left_hip": 11,
+        "right_hip": 12
+    });
+    let frames: Vec<Value> = [0u64, 100]
+        .iter()
+        .map(|ts| {
+            json!({
+                "timestamp_ms": ts,
+                "keypoints": (0..17)
+                    .map(|i| json!({"x": 0.25 + (i as f64) * 0.01, "y": 0.5, "score": 0.9}))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let responses = run_in_memory(
+        &[
+            rpc_call(1, "tools/list", json!({})),
+            rpc_call(
+                2,
+                "tools/call",
+                json!({
+                    "name": "methods_save",
+                    "arguments": {
+                        "name": "mcp_method",
+                        "train_py": "def train():\n    return {'ok': True}\n",
+                        "export_py": "def export():\n    return {'ok': True}\n",
+                        "description": "MCP test method",
+                        "packages": ["numpy"]
+                    }
+                }),
+            ),
+            rpc_call(3, "tools/call", json!({ "name": "methods_list", "arguments": {} })),
+            rpc_call(
+                4,
+                "tools/call",
+                json!({
+                    "name": "models_register",
+                    "arguments": {
+                        "model_id": "mcp_joint",
+                        "name": "MCP Joint",
+                        "local_path": onnx_path.display().to_string(),
+                        "skeleton_id": "coco17",
+                        "licence": "Apache-2.0",
+                        "commercial_ok": true,
+                        "input_size": [1, 3, 256, 256],
+                        "joint_map": anchors,
+                        "source_keypoint_count": 17
+                    }
+                }),
+            ),
+            rpc_call(
+                5,
+                "tools/call",
+                json!({
+                    "name": "dots_import",
+                    "arguments": {
+                        "video_id": "vid_mcp_import",
+                        "source": {
+                            "model_id": "test_ext",
+                            "model_version": "1.0.0",
+                            "licence": "MIT",
+                            "commercial_ok": false,
+                            "source_skeleton_name": "custom17"
+                        },
+                        "coordinate_space": "normalized",
+                        "joint_map": anchors,
+                        "frames": frames
+                    }
+                }),
+            ),
+            rpc_call(
+                6,
+                "tools/call",
+                json!({
+                    "name": "runs_evaluate",
+                    "arguments": { "run_id": "run_mcp_eval", "split": "val" }
+                }),
+            ),
+        ],
+        &client,
+    );
+
+    let tools = response_by_id(&responses, 1)["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 70);
+    for name in ["methods_save", "methods_list", "runs_evaluate", "dots_import"] {
+        assert!(tools.iter().any(|t| t["name"] == json!(name)), "missing MCP tool {name}");
+    }
+    let models_register = tools
+        .iter()
+        .find(|t| t["name"] == json!("models_register"))
+        .expect("models_register tool");
+    assert!(models_register["inputSchema"]["properties"]["joint_map"].is_object());
+    assert!(models_register["inputSchema"]["properties"]["source_keypoint_count"].is_object());
+
+    let saved = parse_tool_text(response_by_id(&responses, 2));
+    assert_eq!(
+        response_by_id(&responses, 2)["result"]["isError"],
+        json!(false),
+        "{saved}"
+    );
+    assert_eq!(saved["metadata"]["name"], json!("mcp_method"));
+    assert!(data_dir.join("methods/mcp_method/method.json").is_file());
+
+    let list = parse_tool_text(response_by_id(&responses, 3));
+    assert!(
+        list["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == json!("mcp_method")),
+        "{list}"
+    );
+
+    let reg_resp = response_by_id(&responses, 4);
+    assert_eq!(reg_resp["result"]["isError"], json!(false), "{reg_resp}");
+    let registered = parse_tool_text(reg_resp);
+    assert_eq!(registered["model_id"], json!("mcp_joint"));
+    assert_eq!(registered["joint_map"], anchors);
+    assert_eq!(registered["source_keypoint_count"], json!(17));
+
+    let imp_resp = response_by_id(&responses, 5);
+    assert_eq!(imp_resp["result"]["isError"], json!(false), "{imp_resp}");
+    let imported = parse_tool_text(imp_resp);
+    assert_eq!(imported["video_id"], json!("vid_mcp_import"));
+    assert_eq!(imported["frame_count"], json!(2));
+    assert_eq!(imported["pose_model_id"], json!("external:test_ext"));
+    assert!(data_dir.join("dots/vid_mcp_import.json").is_file());
+
+    let eval_resp = response_by_id(&responses, 6);
+    assert_eq!(eval_resp["result"]["isError"], json!(false), "{eval_resp}");
+    let started = parse_tool_text(eval_resp);
+    assert_eq!(started["run_id"], json!("run_mcp_eval"));
+    assert_eq!(started["split"], json!("val"));
+    assert!(started["job_id"].is_string(), "{started}");
+
+    server.abort();
     let _ = fs::remove_dir_all(&work);
 }

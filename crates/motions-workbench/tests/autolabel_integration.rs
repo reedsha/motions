@@ -180,9 +180,10 @@ fn write_card(data_dir: &Path, video_id: &str, rep_id: &str, person_id: &str, sh
         rep_id: rep_id.to_string(),
         video_id: video_id.to_string(),
         exercise_id: "squat".to_string(),
+        segment_kind: motions_core::SegmentKind::Cycle,
         person_id: person_id.to_string(),
         split: Split::Train,
-        camera_view: Some("side".to_string()),
+        camera_view: None,
         dataset: None,
         licence: None,
         rep,
@@ -193,7 +194,7 @@ fn write_card(data_dir: &Path, video_id: &str, rep_id: &str, person_id: &str, sh
             clip: None,
             reference: Some("reference.png".to_string()),
         },
-        not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![] },
+        not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![], missing_required_joints: false },
         rubric: rubric_json,
         warnings: vec![],
         card_sha256: sha.to_string(),
@@ -544,8 +545,9 @@ fn test_video(video_id: &str, person_id: &str, split: Split, dot_path: Option<St
         dataset: Some("test".to_string()),
         licence: Some("CC-BY-4.0".to_string()),
         commercial_ok: Some(true),
-        camera_view: Some("side".to_string()),
+        camera_view: None,
         reps_proposed: false,
+        tags: Vec::new(),
     }
 }
 
@@ -694,12 +696,32 @@ async fn train_job_start_locks_test_split() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    // Prepare pre-flight requirements for POST /api/jobs/train (dot table file exists,
-    // label exists, active model registered with existing local_path file on disk).
-    let dot_path = data_dir.join("dots/vid_t.json");
-    fs::write(&dot_path, b"{\"frames\":[]}").unwrap();
+    // Prepare pre-flight requirements for POST /api/jobs/train (valid dot table header on disk
+    // with matching pose_model_sha256, label exists, active model registered with local_path file).
+    use sha2::{Digest, Sha256};
     let onnx_path = data_dir.join("models/fake.onnx");
     fs::write(&onnx_path, b"fake-onnx-bytes").unwrap();
+    let onnx_sha = format!("{:x}", Sha256::digest(b"fake-onnx-bytes"));
+    let dot_path = data_dir.join("dots/vid_t.json");
+    let hdr = motions_core::DotTableHeader {
+        video_id: "vid_t".to_string(),
+        person_id: "p_train".to_string(),
+        source_fps: 30.0,
+        width: 320,
+        height: 240,
+        duration_ms: 3000,
+        skeleton_id: motions_core::SkeletonId::Coco17,
+        joint_names: motions_core::SkeletonId::Coco17.joint_names().iter().map(|s| (*s).to_string()).collect(),
+        coordinate_space: motions_core::CoordinateSpace::Pixels,
+        pose_model_id: "fake_pose".to_string(),
+        pose_model_version: "1.0.0".to_string(),
+        pose_model_sha256: onnx_sha.clone(),
+        detector_model_id: None,
+        detector_model_sha256: None,
+        source_joint_map: None,
+        source_landmarks_sha256: None,
+    };
+    fs::write(&dot_path, serde_json::to_vec_pretty(&json!({"header": hdr, "frames": []})).unwrap()).unwrap();
 
     {
         let mut idx = state.index.write().await;
@@ -714,9 +736,11 @@ async fn train_job_start_locks_test_split() {
             commercial_ok: true,
             status: "registered".to_string(),
             local_path: Some(onnx_path.display().to_string()),
-            sha256: None,
+            sha256: Some(onnx_sha),
             input_size: vec![1, 192, 192, 3],
             output_format: motions_inference::OneStageFormat::MoveNet17,
+            joint_map: None,
+            source_keypoint_count: None,
             notes: String::new(),
         });
         idx.active_pose_model_id = Some("fake_pose".to_string());

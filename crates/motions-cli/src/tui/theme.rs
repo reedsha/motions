@@ -84,6 +84,9 @@ impl Theme {
     pub fn bg_shell(&self) -> Color {
         self.color(0x12, 0x11, 0x10)
     }
+    pub fn bg_shell_rgb(&self) -> (u8, u8, u8) {
+        (0x12, 0x11, 0x10)
+    }
     pub fn bg_ground(&self) -> Color {
         self.color(0x17, 0x16, 0x14)
     }

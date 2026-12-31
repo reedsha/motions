@@ -29,18 +29,19 @@ pub(crate) fn ort_err<T, R>(res: std::result::Result<T, ort::Error<R>>) -> anyho
 }
 
 pub use bundle::{
-    BenchmarkTiming, BundleBenchmarkReport, BundleVerificationReport, benchmark_bundle,
-    verify_bundle,
+    BenchmarkTiming, BundleBenchmarkReport, BundleVerificationReport, ParityProbe,
+    ParityProbeCase, benchmark_bundle, parity_tolerance_ok, verify_bundle,
 };
 pub use checksum::{sha256_bytes, sha256_file, verify_sha256_file};
 pub use dot_table::{read_dot_table, write_dot_table};
 pub use judging::{
-    ExerciseReference, JudgingOutput, OnnxJudgingBackend, ReferenceLibrary, RepPhaseCounter,
-    JOINT_FAULT_NAMES,
+    ExerciseReference, JudgingOutput, NamedFaultScore, OnnxJudgingBackend, RawJudgingTensors,
+    ReferenceLibrary, RepPhaseCounter, JOINT_FAULT_NAMES,
 };
 pub use pose::{
     OneStageFormat, OneStageOnnxPoseBackend, PoseBackend, PoseFrameResult, PoseModelInfo,
-    TwoStageOnnxPoseBackend, extract_dot_table, inspect_onnx_input_size,
+    TwoStageOnnxPoseBackend, extract_dot_table, extract_dot_table_with_joint_map,
+    inspect_onnx_input_size, remap_keypoints_with_joint_map,
 };
 pub use shootout::{ShootoutMetrics, evaluate_dot_table_stability, run_shootout};
 pub use stress::{StressCaseResult, StressReport, run_stress_suite};

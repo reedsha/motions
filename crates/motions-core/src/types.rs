@@ -122,6 +122,23 @@ impl BoundingBox {
     }
 }
 
+/// Canonical 12 body-joint fault names ordered identically to
+/// `SkeletonId::core_body_indices()`.
+pub const JOINT_FAULT_NAMES: [&str; 12] = [
+    "left_shoulder",
+    "right_shoulder",
+    "left_elbow",
+    "right_elbow",
+    "left_wrist",
+    "right_wrist",
+    "left_hip",
+    "right_hip",
+    "left_knee",
+    "right_knee",
+    "left_ankle",
+    "right_ankle",
+];
+
 /// Header metadata recorded once in every saved dot table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DotTableHeader {
@@ -139,6 +156,12 @@ pub struct DotTableHeader {
     pub pose_model_sha256: String,
     pub detector_model_id: Option<String>,
     pub detector_model_sha256: Option<String>,
+    /// Optional source-keypoint-index mapping applied when producing this dot table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_joint_map: Option<BTreeMap<String, usize>>,
+    /// Optional SHA-256 of raw external landmarks sidecar (research-only imports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_landmarks_sha256: Option<String>,
 }
 
 /// Per-frame extracted skeleton row in a dot table.
@@ -403,6 +426,26 @@ pub struct ManifestModels {
     pub judging: ModelArtifact,
 }
 
+/// Display labels for the four movement phases, overridable per exercise profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseLabelSet {
+    pub rest: String,
+    pub initiating: String,
+    pub peak: String,
+    pub returning: String,
+}
+
+impl Default for PhaseLabelSet {
+    fn default() -> Self {
+        Self {
+            rest: "Rest".to_string(),
+            initiating: "Moving in".to_string(),
+            peak: "Peak".to_string(),
+            returning: "Returning".to_string(),
+        }
+    }
+}
+
 /// Metadata for a supported exercise inside a shipping bundle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExerciseSpec {
@@ -411,6 +454,8 @@ pub struct ExerciseSpec {
     pub expected_camera_view: String,
     pub reference_path: Option<String>,
     pub fault_head_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_labels: Option<PhaseLabelSet>,
 }
 
 /// Label provenance and filtering summary produced by `training/train_and_eval.py`
@@ -439,6 +484,87 @@ pub struct LabelSummary {
     pub test_split_used_gold_only: bool,
 }
 
+/// How the fault output tensor of a judging model should be interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultOutputKind {
+    /// Legacy 12 canonical body-joint fault logits (`joint_feedback`).
+    #[default]
+    Joints,
+    /// Custom rubric fault IDs (`named_faults`).
+    RubricFaults,
+}
+
+fn default_output_spec_version() -> u32 {
+    1
+}
+
+fn default_phase_output_name() -> String {
+    "phase_logits".to_string()
+}
+
+fn default_phase_labels_vec() -> Vec<String> {
+    ["rest", "initiating", "peak", "returning"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn default_quality_output_name() -> String {
+    "quality_logit".to_string()
+}
+
+fn default_embedding_output_name() -> String {
+    "embedding".to_string()
+}
+
+fn default_fault_output_name() -> String {
+    "joint_fault_logits".to_string()
+}
+
+fn default_joint_fault_labels() -> Vec<String> {
+    JOINT_FAULT_NAMES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// Self-describing ONNX judging output contract for a shipping bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSpec {
+    #[serde(default = "default_output_spec_version")]
+    pub output_spec_version: u32,
+    #[serde(default = "default_phase_output_name")]
+    pub phase_output: String,
+    #[serde(default = "default_phase_labels_vec")]
+    pub phase_labels: Vec<String>,
+    #[serde(default = "default_quality_output_name")]
+    pub quality_output: String,
+    #[serde(default = "default_embedding_output_name")]
+    pub embedding_output: String,
+    #[serde(default = "default_fault_output_name")]
+    pub fault_output_name: String,
+    #[serde(default)]
+    pub fault_kind: FaultOutputKind,
+    #[serde(default = "default_joint_fault_labels")]
+    pub fault_labels: Vec<String>,
+}
+
+impl Default for OutputSpec {
+    fn default() -> Self {
+        Self {
+            output_spec_version: default_output_spec_version(),
+            phase_output: default_phase_output_name(),
+            phase_labels: default_phase_labels_vec(),
+            quality_output: default_quality_output_name(),
+            embedding_output: default_embedding_output_name(),
+            fault_output_name: default_fault_output_name(),
+            fault_kind: FaultOutputKind::default(),
+            fault_labels: default_joint_fault_labels(),
+        }
+    }
+}
+
 /// Shipping bundle manifest shared between Rust inference and the product app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -452,6 +578,18 @@ pub struct Manifest {
     /// Optional label-v2 provenance summary (absent in pre-v2 manifests).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_summary: Option<LabelSummary>,
+    /// Optional self-describing ONNX output contract (Slice 2 custom methods).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_spec: Option<OutputSpec>,
+    /// Optional custom training method name that produced this bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_method: Option<String>,
+    /// Optional SHA-256 of the custom method script snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_sha256: Option<String>,
+    /// Optional flag recording adaptive locked-test reuse acknowledgement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_adaptive_reuse: Option<bool>,
 }
 
 impl Manifest {
@@ -478,6 +616,68 @@ impl Manifest {
         }
         self.models.pose.validate("models.pose")?;
         self.models.judging.validate("models.judging")?;
+        if let Some(spec) = &self.output_spec {
+            spec.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl OutputSpec {
+    /// Validates the output contract fields (`output_spec_version == 1`).
+    pub fn validate(&self) -> Result<(), DataContractError> {
+        if self.output_spec_version != 1 {
+            return Err(DataContractError::InvalidField {
+                field: "output_spec.output_spec_version",
+                reason: format!(
+                    "unsupported output_spec_version {} (expected 1)",
+                    self.output_spec_version
+                ),
+            });
+        }
+        for (field, value) in [
+            ("output_spec.phase_output", self.phase_output.as_str()),
+            ("output_spec.quality_output", self.quality_output.as_str()),
+            ("output_spec.embedding_output", self.embedding_output.as_str()),
+            (
+                "output_spec.fault_output_name",
+                self.fault_output_name.as_str(),
+            ),
+        ] {
+            if value.trim().is_empty() {
+                return Err(DataContractError::EmptyField(field));
+            }
+        }
+        if self.phase_labels.len() != 4 {
+            return Err(DataContractError::InvalidField {
+                field: "output_spec.phase_labels",
+                reason: format!(
+                    "must contain exactly 4 phase labels, got {}",
+                    self.phase_labels.len()
+                ),
+            });
+        }
+        if self.phase_labels.iter().any(|label| label.trim().is_empty()) {
+            return Err(DataContractError::InvalidField {
+                field: "output_spec.phase_labels",
+                reason: "phase labels must not be empty".to_string(),
+            });
+        }
+        if self.fault_labels.is_empty() {
+            return Err(DataContractError::InvalidField {
+                field: "output_spec.fault_labels",
+                reason: "must not be empty".to_string(),
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for label in &self.fault_labels {
+            if !seen.insert(label.as_str()) {
+                return Err(DataContractError::InvalidField {
+                    field: "output_spec.fault_labels",
+                    reason: format!("duplicate fault label `{label}`"),
+                });
+            }
+        }
         Ok(())
     }
 }

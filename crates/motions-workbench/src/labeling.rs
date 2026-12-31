@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Json;
@@ -16,18 +16,21 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use motions_core::{RepMetrics, RepSegment};
+use motions_core::{
+    RepFinderConfig, RepMetrics, RepSegment, SignalStats, Split, compute_segment_pose_profile,
+};
+use motions_inference::read_dot_table;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::evidence::{self, RepCardMetrics, RepTaskCard};
 use crate::rubrics::{
-    CodeFaultEvaluation, Rubric, RubricFault, check_code_rule_contradiction, evaluate_code_faults,
-    load_rubric,
+    CodeFaultEvaluation, Rubric, RubricFault, check_code_rule_contradiction,
+    evaluate_code_faults_full, load_rubric,
 };
 
 pub use crate::state::{FaultVerdict, LabelSource, LabelStatus, LabelSubmission, TaskLease, Verdict};
-use crate::state::{AppState, FaultDecider, RepLabel, now_ms};
+use crate::state::{AppState, FaultDecider, RepLabel, VideoEntry, now_ms};
 
 static SUB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -88,6 +91,9 @@ pub struct NextTaskQuery {
     pub exercise_id: Option<String>,
     #[serde(default)]
     pub split: Option<String>,
+    /// Comma-separated tags; all listed tags must be present on the video (AND-match).
+    #[serde(default)]
+    pub tags: Option<String>,
 }
 
 /// Optional filters and pagination for `GET /api/labels` (no filters/pagination -> array of all labels, unchanged from v1).
@@ -101,6 +107,9 @@ pub struct LabelFilterQuery {
     pub video_id: Option<String>,
     #[serde(default)]
     pub rep_id: Option<String>,
+    /// Comma-separated tags; all listed tags must be present on the label (AND-match).
+    #[serde(default)]
+    pub tags: Option<String>,
     #[serde(default)]
     pub include_submissions: Option<bool>,
     #[serde(default)]
@@ -109,6 +118,19 @@ pub struct LabelFilterQuery {
     pub offset: Option<usize>,
     #[serde(default)]
     pub envelope: Option<bool>,
+}
+
+/// Parses a comma-separated tag filter into normalized (trimmed, lowercase, deduped) tags.
+pub(crate) fn parse_tags_filter(raw: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Request body for `POST /api/labels/{label_id}/resolve`.
@@ -210,13 +232,24 @@ pub fn validate_submission(
                             ans.fault_id
                         ));
                     }
-                    Some(_) => {}
+                    Some(f) => {
+                        if let Some(view) = evidence::view_exclusion_for_fault(
+                            f,
+                            task.camera_view.as_deref(),
+                        ) {
+                            errors.push(format!(
+                                "fault '{}' is not applicable to camera view '{}'",
+                                ans.fault_id, view
+                            ));
+                        }
+                    }
                 }
             }
             for f in &r.faults {
                 if f.decided_by == FaultDecider::Llm
                     && f.auto_label_enabled
                     && !seen.contains(f.id.as_str())
+                    && evidence::view_exclusion_for_fault(f, task.camera_view.as_deref()).is_none()
                 {
                     errors.push(format!(
                         "missing required answer for LLM fault '{}' (verdict must be yes, no, or cant_tell)",
@@ -302,7 +335,7 @@ pub fn compute_contradictions(
 // Consensus engine
 // ---------------------------------------------------------------------------
 
-fn fault_joints_from_verdicts(verdicts: &[FaultVerdict]) -> Vec<String> {
+pub(crate) fn fault_joints_from_verdicts(verdicts: &[FaultVerdict]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for v in verdicts {
@@ -341,6 +374,21 @@ pub fn resolve_consensus(
     submissions: &[LabelSubmission],
     code_faults: &[CodeFaultEvaluation],
     min_votes: u32,
+) -> (LabelStatus, String, Vec<FaultVerdict>) {
+    resolve_consensus_full(submissions, code_faults, min_votes, false, false)
+}
+
+/// Full consensus engine with optional P1 gates:
+/// - `distinct_models_for_consensus`: promotion to Accepted requires votes from at
+///   least `min_votes` distinct non-empty `model` strings.
+/// - `missing_required_joints`: segments flagged for missing profile-required joints
+///   cannot be auto-promoted to Accepted and remain Disputed until human-resolved.
+pub fn resolve_consensus_full(
+    submissions: &[LabelSubmission],
+    code_faults: &[CodeFaultEvaluation],
+    min_votes: u32,
+    distinct_models_for_consensus: bool,
+    missing_required_joints: bool,
 ) -> (LabelStatus, String, Vec<FaultVerdict>) {
     let mut combined: Vec<FaultVerdict> = code_faults
         .iter()
@@ -407,7 +455,21 @@ pub fn resolve_consensus(
         } else {
             pool.iter().find_map(|v| v.evidence_frame)
         };
-        let reason = if pool.is_empty() {
+        let not_applicable_reason = if combined_verdict == Verdict::CantTell {
+            votes.iter().find_map(|v| {
+                let reason = v.reason.trim();
+                if reason.to_ascii_lowercase().starts_with("not_applicable:") {
+                    Some(reason.to_string())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let reason = if let Some(na) = not_applicable_reason {
+            na
+        } else if pool.is_empty() {
             "No LLM votes recorded for this fault.".to_string()
         } else if combined_verdict == Verdict::CantTell {
             format!(
@@ -439,7 +501,17 @@ pub fn resolve_consensus(
         .windows(2)
         .all(|pair| pair[0].overall == pair[1].overall);
     let min_needed = min_votes.max(1) as usize;
-    let status = if submissions.len() < min_needed {
+    let distinct_model_count: usize = submissions
+        .iter()
+        .map(|s| s.model.trim())
+        .filter(|m| !m.is_empty())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let distinct_models_ok =
+        !distinct_models_for_consensus || distinct_model_count >= min_needed;
+    let status = if missing_required_joints && !submissions.is_empty() {
+        LabelStatus::Disputed
+    } else if submissions.len() < min_needed {
         LabelStatus::Proposed
     } else if submissions
         .iter()
@@ -447,7 +519,11 @@ pub fn resolve_consensus(
     {
         LabelStatus::Disputed
     } else if overall_agree && all_llm_agree {
-        LabelStatus::Accepted
+        if !distinct_models_ok {
+            LabelStatus::Proposed
+        } else {
+            LabelStatus::Accepted
+        }
     } else {
         LabelStatus::Disputed
     };
@@ -495,13 +571,30 @@ fn unique_submission_id(existing: &[LabelSubmission], now: u64) -> String {
     }
 }
 
-fn build_sub_faults(rubric: &Rubric, req: &SubmitLabelRequest) -> Vec<FaultVerdict> {
+fn build_sub_faults(
+    rubric: &Rubric,
+    req: &SubmitLabelRequest,
+    camera_view: Option<&str>,
+) -> Vec<FaultVerdict> {
     let mut by_id: BTreeMap<&str, &SubmitFaultAnswer> = BTreeMap::new();
     for ans in &req.faults {
         by_id.insert(ans.fault_id.as_str(), ans);
     }
     let mut out = Vec::new();
     for f in &rubric.faults {
+        if f.decided_by == FaultDecider::Llm
+            && let Some(view) = evidence::view_exclusion_for_fault(f, camera_view)
+        {
+            out.push(FaultVerdict {
+                fault_id: f.id.clone(),
+                decided_by: f.decided_by,
+                verdict: Verdict::CantTell,
+                confidence: 0.0,
+                evidence_frame: None,
+                reason: evidence::not_applicable_verdict_reason(f, &view),
+            });
+            continue;
+        }
         if let Some(ans) = by_id.get(f.id.as_str()) {
             out.push(FaultVerdict {
                 fault_id: f.id.clone(),
@@ -524,6 +617,18 @@ pub struct ApplyParams<'a> {
     pub now_ms: u64,
 }
 
+/// Optional Slice 1B context for applying a submission (P1 distinct-model gate and
+/// `reference_rule` pose profiles).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApplyContext<'a> {
+    /// Require agreeing votes to span `min_votes` distinct model strings (`P1`).
+    pub distinct_models: bool,
+    /// Reference mean pose profile for evaluating `reference_rule` code faults.
+    pub reference_profile: Option<&'a BTreeMap<String, f32>>,
+    /// Segment pose profile for evaluating `reference_rule` code faults.
+    pub segment_profile: Option<&'a BTreeMap<String, f32>>,
+}
+
 /// Applies a validated submission to `labels`, handling idempotency, one-vote-per-`(actor, model)`
 /// upsert, consensus computation, and legacy field sync. Pure in-memory (caller persists).
 pub fn apply_submission_to_labels(
@@ -534,25 +639,75 @@ pub fn apply_submission_to_labels(
     req: &SubmitLabelRequest,
     params: ApplyParams<'_>,
 ) -> ApplyOutcome {
+    apply_submission_to_labels_with_context(
+        labels,
+        task,
+        card_metrics,
+        rubric,
+        req,
+        params,
+        ApplyContext::default(),
+    )
+}
+
+/// Same as [`apply_submission_to_labels`], with optional P1 distinct-model and
+/// reference-profile context.
+pub fn apply_submission_to_labels_with_context(
+    labels: &mut Vec<RepLabel>,
+    task: &RepTaskCard,
+    card_metrics: &RepCardMetrics,
+    rubric: &Rubric,
+    req: &SubmitLabelRequest,
+    params: ApplyParams<'_>,
+    context: ApplyContext<'_>,
+) -> ApplyOutcome {
     let ApplyParams {
         actor,
         min_votes,
         now_ms,
     } = params;
-    let code_faults = evaluate_code_faults(rubric, &card_metrics.rep, &card_metrics.metrics);
-    let sub_faults = build_sub_faults(rubric, req);
+    let ApplyContext {
+        distinct_models,
+        reference_profile,
+        segment_profile,
+    } = context;
+    let mut signal_stats: BTreeMap<String, SignalStats> = BTreeMap::new();
+    signal_stats.insert(
+        "primary".to_string(),
+        SignalStats {
+            min: card_metrics.rep.primary_min_deg,
+            max: card_metrics.rep.primary_max_deg,
+            mean: (card_metrics.rep.primary_min_deg + card_metrics.rep.primary_max_deg) / 2.0,
+            std: 0.0,
+            range: card_metrics.rep.primary_max_deg - card_metrics.rep.primary_min_deg,
+        },
+    );
+    let code_faults = evaluate_code_faults_full(
+        rubric,
+        &card_metrics.rep,
+        &card_metrics.metrics,
+        &signal_stats,
+        reference_profile,
+        segment_profile,
+    );
+    let sub_faults = build_sub_faults(rubric, req, task.camera_view.as_deref());
     let model = req.model.trim().to_string();
     let prompt_version = {
         let t = req.prompt_version.trim();
         if t.is_empty() { "v1" } else { t }.to_string()
     };
-    let contradictions = compute_contradictions(
+    let mut contradictions = compute_contradictions(
         req,
         rubric,
         &code_faults,
         &card_metrics.rep,
         &card_metrics.metrics,
     );
+    if task.not_sure.missing_required_joints {
+        contradictions.push(
+            "missing_required_joints: required profile joints are missing or low-confidence in >50% of frames; cannot auto-accept".to_string(),
+        );
+    }
 
     let existing_pos = labels
         .iter()
@@ -619,8 +774,13 @@ pub fn apply_submission_to_labels(
             })
             .cloned()
             .collect();
-        let (status, quality, fault_verdicts) =
-            resolve_consensus(&active_subs, &code_faults, min_votes);
+        let (status, quality, fault_verdicts) = resolve_consensus_full(
+            &active_subs,
+            &code_faults,
+            min_votes,
+            distinct_models,
+            task.not_sure.missing_required_joints,
+        );
         if let Some(gold) = &label.gold_reference {
             // Gold ground truth stays authoritative on the label summary while the
             // agent vote is preserved in `label.submissions` for calibration.
@@ -645,13 +805,19 @@ pub fn apply_submission_to_labels(
         label.exercise_id = task.exercise_id.clone();
         label.start_ms = task.rep.start_ms;
         label.end_ms = task.rep.end_ms;
+        label.updated_at_ms = Some(now_ms);
         label.clone()
     } else {
         let base_id = format!("lbl_{}", task.rep_id);
         let label_id = unique_label_id(labels, &base_id);
         let submissions = vec![new_sub];
-        let (status, quality, fault_verdicts) =
-            resolve_consensus(&submissions, &code_faults, min_votes);
+        let (status, quality, fault_verdicts) = resolve_consensus_full(
+            &submissions,
+            &code_faults,
+            min_votes,
+            distinct_models,
+            task.not_sure.missing_required_joints,
+        );
         let label = RepLabel {
             label_id,
             video_id: task.video_id.clone(),
@@ -672,6 +838,8 @@ pub fn apply_submission_to_labels(
             submissions,
             gold_reference: None,
             resolved_by: None,
+            updated_at_ms: Some(now_ms),
+            tags: Vec::new(),
         };
         labels.push(label.clone());
         label
@@ -888,13 +1056,99 @@ pub(crate) async fn load_card_files(
     .map_err(|e| format!("card loader task failed: {e}"))?
 }
 
+/// Loads the effective rubric for `exercise_id` using layered profile lookup:
+/// `<data_dir>/exercises/` (profile overrides) → `<data_dir>/rubrics/` →
+/// `<repo_root>/rubrics/` → in-memory starter profiles.
+pub fn load_rubric_for_layered(
+    data_dir: &Path,
+    repo_root: &Path,
+    exercise_id: &str,
+) -> std::result::Result<Option<Rubric>, String> {
+    match crate::profiles::load_profile_layered(data_dir, repo_root, exercise_id) {
+        Ok(Some((profile, _source))) => Ok(Some(profile.to_rubric())),
+        Ok(None) => {
+            // Fall back to resilient plain-rubric scanning for legacy files whose
+            // filename differs from their inner exercise_id.
+            match load_rubric(&data_dir.join("rubrics"), exercise_id) {
+                Ok(Some(rubric)) => Ok(Some(rubric)),
+                Ok(None) => load_rubric(&repo_root.join("rubrics"), exercise_id)
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) async fn load_rubric_for(state: &AppState, exercise_id: &str) -> std::result::Result<Option<Rubric>, String> {
-    let dir = state.repo_root.join("rubrics");
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
     let ex = exercise_id.to_string();
-    tokio::task::spawn_blocking(move || load_rubric(&dir, &ex))
+    tokio::task::spawn_blocking(move || load_rubric_for_layered(&data_dir, &repo_root, &ex))
         .await
         .map_err(|e| format!("rubric loader task failed: {e}"))?
-        .map_err(|e| format!("{e:#}"))
+}
+
+async fn load_task_pose_profiles(
+    state: &AppState,
+    task: &RepTaskCard,
+    rep: &RepSegment,
+) -> (
+    Option<BTreeMap<String, f32>>,
+    Option<BTreeMap<String, f32>>,
+) {
+    let (dot_path, videos, min_score) = {
+        let idx = state.index.read().await;
+        let dot_path = idx
+            .videos
+            .iter()
+            .find(|v| v.video_id == task.video_id)
+            .and_then(|v| v.dot_table_path.clone())
+            .filter(|p| !p.trim().is_empty() && Path::new(p).is_file());
+        (
+            dot_path,
+            idx.videos.clone(),
+            idx.settings.bridge.min_keypoint_score,
+        )
+    };
+    let Some(dot_path) = dot_path else {
+        return (None, None);
+    };
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
+    let ex = task.exercise_id.clone();
+    let profile = tokio::task::spawn_blocking(move || {
+        crate::profiles::load_profile_layered(&data_dir, &repo_root, &ex)
+            .ok()
+            .flatten()
+            .map(|(p, _)| p)
+    })
+    .await
+    .ok()
+    .flatten();
+    let exercise_id = task.exercise_id.clone();
+    let camera_view = task.camera_view.clone();
+    let start_ms = rep.start_ms;
+    let end_ms = rep.end_ms;
+    tokio::task::spawn_blocking(move || {
+        let table = read_dot_table(Path::new(&dot_path)).ok();
+        let segment_profile = table.as_ref().map(|t| {
+            compute_segment_pose_profile(t, start_ms, end_ms, min_score)
+        });
+        let reference_profile = evidence::compute_reference_pose_profile(
+            &videos,
+            &exercise_id,
+            camera_view.as_deref(),
+            profile.as_ref(),
+            min_score,
+            &RepFinderConfig::default(),
+        )
+        .ok()
+        .flatten();
+        (reference_profile, segment_profile)
+    })
+    .await
+    .unwrap_or((None, None))
 }
 
 /// Leases one task card for `(actor, model)`, skipping `exclude` rep IDs in addition to
@@ -905,9 +1159,10 @@ pub(crate) async fn lease_one_task_excluding(
     actor: &str,
     model: &str,
     exercise_id: Option<String>,
+    tags: &[String],
     exclude: &BTreeSet<String>,
 ) -> Result<Option<LeasedTask>, String> {
-    lease_one_task_with_split(state, actor, model, exercise_id, None, exclude).await
+    lease_one_task_with_split(state, actor, model, exercise_id, None, tags, exclude).await
 }
 
 async fn lease_one_task_with_split(
@@ -916,9 +1171,11 @@ async fn lease_one_task_with_split(
     model: &str,
     exercise_id: Option<String>,
     split_filter: Option<motions_core::Split>,
+    tags: &[String],
     exclude: &BTreeSet<String>,
 ) -> Result<Option<LeasedTask>, String> {
-    let (labels, lease_secs, min_votes, allowed_videos) = {
+    let tags_owned = tags.to_vec();
+    let (labels, lease_secs, min_votes, allowed_videos, video_tags) = {
         let idx = state.index.read().await;
         let allowed: Option<BTreeSet<String>> = split_filter.map(|sf| {
             idx.videos
@@ -927,11 +1184,17 @@ async fn lease_one_task_with_split(
                 .map(|v| v.video_id.clone())
                 .collect()
         });
+        let video_tags: BTreeMap<String, Vec<String>> = idx
+            .videos
+            .iter()
+            .map(|v| (v.video_id.clone(), v.tags.clone()))
+            .collect();
         (
             idx.labels.clone(),
             idx.settings.label_lease_secs,
             idx.settings.consensus_min_votes,
             allowed,
+            video_tags,
         )
     };
 
@@ -944,16 +1207,33 @@ async fn lease_one_task_with_split(
     let filtered: Vec<Value> = cards
         .into_iter()
         .filter(|c| {
-            if !exclude.is_empty()
-                && c.get("rep_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|rid| exclude.contains(rid))
-            {
+            let rep_id = c.get("rep_id").and_then(Value::as_str);
+            if !exclude.is_empty() && rep_id.is_some_and(|rid| exclude.contains(rid)) {
                 return false;
             }
             if let Some(ref allowed) = allowed_videos {
                 let vid = c.get("video_id").and_then(Value::as_str).unwrap_or("");
                 if !allowed.contains(vid) {
+                    return false;
+                }
+            }
+            if !tags_owned.is_empty() {
+                let vid = c.get("video_id").and_then(Value::as_str).unwrap_or("");
+                let mut present: BTreeSet<&str> = video_tags
+                    .get(vid)
+                    .map(|tags| tags.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                if let Some(rid) = rep_id
+                    && let Some(label) = labels.iter().find(|l| l.rep_id.as_deref() == Some(rid))
+                {
+                    for tag in &label.tags {
+                        present.insert(tag.as_str());
+                    }
+                }
+                if !tags_owned
+                    .iter()
+                    .all(|tag| present.contains(tag.as_str()))
+                {
                     return false;
                 }
             }
@@ -1016,12 +1296,14 @@ pub async fn next_label_task(
         },
     };
 
+    let tags_filter = parse_tags_filter(q.tags.as_deref());
     let leased = match lease_one_task_with_split(
         &state,
         &actor,
         &model,
         exercise_id.clone(),
         split_filter,
+        &tags_filter,
         &BTreeSet::new(),
     )
     .await
@@ -1206,16 +1488,135 @@ pub async fn release_label_task(
     Json(json!({ "released": released, "rep_id": rep_id })).into_response()
 }
 
+/// Computes the `label_quality` provenance aggregate matching Python
+/// `filter_and_summarize_labels` over the labels used for training (accepted/gold,
+/// with gold-only preference for test-split videos when any test gold exists).
+pub fn compute_label_quality_json(
+    labels: &[RepLabel],
+    videos: &[VideoEntry],
+) -> serde_json::Value {
+    let video_split: BTreeMap<&str, Split> = videos
+        .iter()
+        .map(|v| (v.video_id.as_str(), v.split))
+        .collect();
+    let test_gold_only = labels.iter().any(|l| {
+        l.status == LabelStatus::Gold
+            && video_split.get(l.video_id.as_str()).copied() == Some(Split::Test)
+    });
+    let kept: Vec<&RepLabel> = labels
+        .iter()
+        .filter(|l| matches!(l.status, LabelStatus::Accepted | LabelStatus::Gold))
+        .filter(|l| {
+            !(test_gold_only
+                && video_split.get(l.video_id.as_str()).copied() == Some(Split::Test)
+                && l.status != LabelStatus::Gold)
+        })
+        .collect();
+
+    let mut labels_with_submissions = 0usize;
+    let mut labels_without_submissions = 0usize;
+    let mut direct_create_labels = 0usize;
+    let mut single_model_consensus_labels = 0usize;
+    let mut multi_model_consensus_labels = 0usize;
+    let mut per_fault: BTreeMap<String, [usize; 5]> = BTreeMap::new();
+    let mut fault_yes_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for label in &kept {
+        if !label.submissions.is_empty() {
+            labels_with_submissions += 1;
+            let model_count = label
+                .submissions
+                .iter()
+                .map(|s| s.model.trim())
+                .filter(|m| !m.is_empty())
+                .collect::<BTreeSet<_>>()
+                .len();
+            if model_count == 1 {
+                single_model_consensus_labels += 1;
+            } else if model_count >= 2 {
+                multi_model_consensus_labels += 1;
+            }
+        } else {
+            labels_without_submissions += 1;
+            if label
+                .rep_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                direct_create_labels += 1;
+            }
+        }
+
+        for fv in &label.fault_verdicts {
+            let fid = fv.fault_id.trim();
+            if fid.is_empty() {
+                continue;
+            }
+            let counts = per_fault.entry(fid.to_string()).or_insert([0; 5]);
+            // Indices: yes, no, cant_tell, not_applicable, total.
+            counts[4] += 1;
+            match fv.verdict {
+                Verdict::Yes => {
+                    counts[0] += 1;
+                    *fault_yes_counts.entry(fid.to_string()).or_insert(0) += 1;
+                }
+                Verdict::No => counts[1] += 1,
+                Verdict::CantTell => {
+                    if fv
+                        .reason
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("not_applicable:")
+                    {
+                        counts[3] += 1;
+                    } else {
+                        counts[2] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let per_fault_json: serde_json::Map<String, Value> = per_fault
+        .into_iter()
+        .map(|(fid, c)| {
+            (
+                fid,
+                json!({
+                    "yes": c[0],
+                    "no": c[1],
+                    "cant_tell": c[2],
+                    "not_applicable": c[3],
+                    "total": c[4],
+                }),
+            )
+        })
+        .collect();
+
+    json!({
+        "labels_with_submissions": labels_with_submissions,
+        "labels_without_submissions": labels_without_submissions,
+        "direct_create_labels": direct_create_labels,
+        "single_model_consensus_labels": single_model_consensus_labels,
+        "multi_model_consensus_labels": multi_model_consensus_labels,
+        "per_fault": Value::Object(per_fault_json),
+        "fault_yes_counts": fault_yes_counts,
+    })
+}
+
 pub async fn label_tasks_summary(State(state): State<AppState>) -> Response {
-    let (labels, lease_map, active_leases) = {
+    let (labels, videos, lease_map, active_leases) = {
         let idx = state.index.read().await;
         let labels = idx.labels.clone();
+        let videos = idx.videos.clone();
         let now = now_ms();
         let mut leases = state.label_leases.write().await;
         leases.retain(|_, l| l.expires_at_ms > now);
         let active_ids: BTreeSet<String> = leases.keys().cloned().collect();
         let active_list: Vec<TaskLease> = leases.values().cloned().collect();
-        (labels, active_ids, active_list)
+        (labels, videos, active_ids, active_list)
     };
 
     let data_dir = state.data_dir.clone();
@@ -1270,6 +1671,15 @@ pub async fn label_tasks_summary(State(state): State<AppState>) -> Response {
         }
     }
 
+    let label_quality = compute_label_quality_json(&labels, &videos);
+    let fault_yes_counts = label_quality
+        .get("fault_yes_counts")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let direct_create_labels = label_quality
+        .get("direct_create_labels")
+        .cloned()
+        .unwrap_or_else(|| json!(0));
     Json(json!({
         "total": total,
         "pending": pending,
@@ -1279,6 +1689,9 @@ pub async fn label_tasks_summary(State(state): State<AppState>) -> Response {
         "disputed": disputed,
         "gold": gold,
         "active_leases": active_leases,
+        "label_quality": label_quality,
+        "fault_yes_counts": fault_yes_counts,
+        "direct_create_labels": direct_create_labels,
     }))
     .into_response()
 }
@@ -1362,10 +1775,18 @@ pub(crate) async fn submit_validated_answer(
         .map(str::to_string)
         .unwrap_or_else(|| default_actor.to_string());
 
+    let needs_reference_profile = rubric.faults.iter().any(|f| f.reference_rule.is_some());
+    let (reference_profile, segment_profile) = if needs_reference_profile {
+        load_task_pose_profiles(state, &task, &card_metrics.rep).await
+    } else {
+        (None, None)
+    };
+
     let outcome = {
         let mut idx = state.index.write().await;
         let min_votes = idx.settings.consensus_min_votes;
-        let outcome = apply_submission_to_labels(
+        let distinct_models = idx.settings.distinct_models_for_consensus;
+        let outcome = apply_submission_to_labels_with_context(
             &mut idx.labels,
             &task,
             &card_metrics,
@@ -1376,26 +1797,40 @@ pub(crate) async fn submit_validated_answer(
                 min_votes,
                 now_ms: now_ms(),
             },
+            ApplyContext {
+                distinct_models,
+                reference_profile: reference_profile.as_ref(),
+                segment_profile: segment_profile.as_ref(),
+            },
         );
-        if !outcome.idempotent
-            && let Err(e) = idx.save_atomic(&state.index_path)
-        {
-            let msg = format!("failed to persist labels to project_index.json: {e}");
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "error": msg, "validation_errors": [msg] }),
-            ));
+        if !outcome.idempotent {
+            idx.mark_step_updated("labels");
+            if let Err(e) = idx.save_atomic(&state.index_path) {
+                let msg = format!("failed to persist labels to project_index.json: {e}");
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": msg, "validation_errors": [msg] }),
+                ));
+            }
         }
         outcome
     };
 
     let model = req.model.trim();
     release_leases_after_submit(state, rep_id, &actor, default_actor, model, outcome.label.status).await;
+    let consensus_reason = if task.not_sure.missing_required_joints
+        && outcome.label.status == LabelStatus::Disputed
+    {
+        Some("missing_required_joints")
+    } else {
+        None
+    };
     Ok(json!({
         "idempotent": outcome.idempotent,
         "submission_id": outcome.submission_id,
         "contradictions": outcome.contradictions,
         "status": outcome.label.status.as_str(),
+        "consensus_reason": consensus_reason,
         "label": outcome.label,
     }))
 }
@@ -1463,6 +1898,7 @@ pub async fn list_labels_filtered(
         .filter(|s| !s.is_empty());
     let include_submissions = q.include_submissions.unwrap_or(true);
     let offset = q.offset.unwrap_or(0);
+    let tags_filter = parse_tags_filter(q.tags.as_deref());
     let use_envelope =
         q.envelope.unwrap_or(false) || q.limit.is_some() || q.offset.is_some();
 
@@ -1474,6 +1910,11 @@ pub async fn list_labels_filtered(
         .filter(|l| ex_filter.is_none_or(|ex| l.exercise_id == ex))
         .filter(|l| video_filter.is_none_or(|vid| l.video_id == vid))
         .filter(|l| rep_filter.is_none_or(|rid| l.rep_id.as_deref() == Some(rid)))
+        .filter(|l| {
+            tags_filter
+                .iter()
+                .all(|tag| l.tags.iter().any(|lt| lt == tag))
+        })
         .collect();
 
     let total = filtered.len();
@@ -1585,6 +2026,71 @@ pub async fn resolve_label(
         LabelSource::Human
     };
 
+    let label_exercise = {
+        let idx = state.index.read().await;
+        idx.labels
+            .iter()
+            .find(|l| l.label_id == label_id)
+            .map(|l| l.exercise_id.clone())
+    };
+    let Some(label_exercise) = label_exercise else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("label not found: {label_id}") })),
+        )
+            .into_response();
+    };
+
+    // Validate non-empty fault_verdicts against the label's rubric (when one exists) before
+    // acquiring the index write lock (never hold lock guards across `.await`).
+    let mut verdict_update: Option<Vec<FaultVerdict>> = None;
+    let mut rubric_version_update: Option<String> = None;
+    if let Some(raw_fvs) = req.fault_verdicts.as_ref() {
+        if raw_fvs.is_empty() {
+            verdict_update = Some(Vec::new());
+        } else {
+            match load_rubric_for(&state, &label_exercise).await {
+                Ok(Some(rubric)) => {
+                    let fault_map: BTreeMap<&str, &RubricFault> =
+                        rubric.faults.iter().map(|f| (f.id.as_str(), f)).collect();
+                    let mut seen = BTreeSet::new();
+                    let mut normalized = Vec::with_capacity(raw_fvs.len());
+                    for fv in raw_fvs {
+                        let fid = fv.fault_id.trim();
+                        if !seen.insert(fid.to_string()) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("duplicate fault_id '{fid}' in fault_verdicts") })),
+                            )
+                                .into_response();
+                        }
+                        let Some(rf) = fault_map.get(fid) else {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("unknown fault_id '{fid}' for exercise '{label_exercise}' rubric") })),
+                            )
+                                .into_response();
+                        };
+                        let mut fv = fv.clone();
+                        fv.fault_id = fid.to_string();
+                        fv.decided_by = rf.decided_by;
+                        normalized.push(fv);
+                    }
+                    rubric_version_update = Some(rubric.rubric_version.clone());
+                    verdict_update = Some(normalized);
+                }
+                Ok(None) => verdict_update = Some(raw_fvs.clone()),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("failed to load rubric for '{label_exercise}': {e}") })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
     let (updated, rep_id_opt) = {
         let mut idx = state.index.write().await;
         let Some(label) = idx.labels.iter_mut().find(|l| l.label_id == label_id) else {
@@ -1598,17 +2104,22 @@ pub async fn resolve_label(
         label.status = new_status;
         label.source = resolved_source;
         label.resolved_by = Some(actor);
-        if let Some(fvs) = req.fault_verdicts {
+        if let Some(fvs) = verdict_update {
             label.fault_joints = fault_joints_from_verdicts(&fvs);
             label.fault_verdicts = fvs;
         } else if !label.fault_verdicts.is_empty() {
             label.fault_joints = fault_joints_from_verdicts(&label.fault_verdicts);
         }
+        if let Some(rv) = rubric_version_update {
+            label.rubric_version = Some(rv);
+        }
         if let Some(n) = req.notes {
             label.notes = n;
         }
+        label.updated_at_ms = Some(now_ms());
         let out = label.clone();
         let rid = label.rep_id.clone();
+        idx.mark_step_updated("labels");
         if let Err(e) = idx.save_atomic(&state.index_path) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1633,6 +2144,7 @@ pub async fn resolve_label(
 mod tests {
     use super::*;
     use crate::evidence::TiledKeyframe;
+    use crate::rubrics::evaluate_code_faults;
     use motions_core::{AngleRange, KeyframePhase, PeakLeftRightDiff, RepSmoothness, Split};
     use std::path::PathBuf;
 
@@ -1652,9 +2164,10 @@ mod tests {
             rep_id: rep_id.to_string(),
             video_id: "vid_test".to_string(),
             exercise_id: "squat".to_string(),
+            segment_kind: motions_core::SegmentKind::Cycle,
             person_id: "p1".to_string(),
             split: Split::Train,
-            camera_view: Some("side".to_string()),
+            camera_view: None,
             dataset: None,
             licence: None,
             rep: RepSegment {
@@ -1679,6 +2192,7 @@ mod tests {
             not_sure: crate::evidence::NotSureFlags {
                 low_confidence_fraction: 0.0,
                 reasons: Vec::new(),
+                missing_required_joints: false,
             },
             rubric: None,
             warnings: Vec::new(),
@@ -1768,7 +2282,7 @@ mod tests {
             card_sha256: "sha_card_1".to_string(),
             boundaries_ok: req.boundaries_ok,
             overall: req.overall.clone(),
-            faults: build_sub_faults(rubric, req),
+            faults: build_sub_faults(rubric, req, None),
             raw_response: None,
             contradictions,
             submitted_at_ms: 1,

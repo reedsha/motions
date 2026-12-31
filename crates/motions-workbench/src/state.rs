@@ -10,8 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use motions_core::{
-    AngleRuleEvaluator, BridgeBuffer, BridgeConfig, CoordinateSpace, ExerciseId, RecordingRecord,
-    SkeletonId, Split, SplitSummary, TrackerConfig, validate_person_splits,
+    AngleRuleEvaluator, BridgeBuffer, BridgeConfig, BridgeWindow, CoordinateSpace,
+    DotTableFrame, EvaluationOutput, ExerciseId, RecordingRecord, SkeletonId, Split, SplitSummary,
+    TrackerConfig, validate_person_splits,
 };
 use motions_inference::{OneStageFormat, OnnxJudgingBackend, sha256_file};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ pub struct VideoEntry {
     /// True once rep-proposal has run on the current dot table (even if 0 reps were found).
     #[serde(default)]
     pub reps_proposed: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Metadata for a quick local video uploaded on the Testing page (isolated from training data).
@@ -155,14 +158,28 @@ impl LabelSource {
     }
 }
 
+fn default_fault_decider() -> FaultDecider {
+    FaultDecider::Llm
+}
+
+fn default_fault_confidence() -> f32 {
+    1.0
+}
+
 /// One resolved per-fault verdict (from code, consensus of LLM votes, or a human override).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaultVerdict {
     pub fault_id: String,
+    /// Defaults to `llm` when omitted; `POST /api/labels` normalizes this from the rubric.
+    #[serde(default = "default_fault_decider")]
     pub decided_by: FaultDecider,
     pub verdict: Verdict,
+    /// Defaults to `1.0` when omitted (manual/human verdicts are treated as certain).
+    #[serde(default = "default_fault_confidence")]
     pub confidence: f32,
+    #[serde(default)]
     pub evidence_frame: Option<usize>,
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -220,6 +237,11 @@ pub struct RepLabel {
     /// Exact actor who resolved a disputed label via `/api/labels/{id}/resolve` (e.g. `agent:mcp`, `clinician:1`, `ui`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<String>,
+    /// Last mutation timestamp in ms (updated on consensus submit, resolve, or gold import).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// One expert-annotated per-fault verdict inside a [`GoldReference`].
@@ -326,6 +348,12 @@ pub struct ModelEntry {
     pub input_size: Vec<usize>,
     #[serde(default = "default_one_stage_format")]
     pub output_format: OneStageFormat,
+    /// Optional source-keypoint-index map (`canonical joint name -> source index`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_map: Option<BTreeMap<String, usize>>,
+    /// Optional number of source keypoints emitted by the pose model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_keypoint_count: Option<usize>,
     pub notes: String,
 }
 
@@ -348,6 +376,9 @@ pub struct TrainingRunMetrics {
     pub fault_f1: f64,
     /// `phase_accuracy + quality_f1 + fault_f1` — matches `train_and_eval.py` winner selection.
     pub combined_score: f64,
+    /// Optional validation-split combined score stored alongside locked-test metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_combined_score: Option<f32>,
 }
 
 /// Promotion lifecycle state for one saved training run snapshot.
@@ -370,6 +401,15 @@ impl RunPromotionStatus {
             Self::KeptAsArchive => "kept_as_archive",
         }
     }
+}
+
+/// Accelerator kind/name provenance recorded for one training run (ADR-036 item 7).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunAcceleratorInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Persistent summary of one completed training + export snapshot under `<data_dir>/runs/<run_id>/`.
@@ -395,6 +435,38 @@ pub struct TrainingRunEntry {
     pub status: RunPromotionStatus,
     #[serde(default)]
     pub promotion_note: String,
+    /// Training method name (`"builtin"` or a saved custom method).
+    #[serde(default = "default_builtin_method")]
+    pub method: String,
+    /// SHA-256 of the frozen custom method snapshot, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_sha256: Option<String>,
+    /// Method configuration JSON written to `method_config.json` for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_config: Option<serde_json::Value>,
+    /// True when the locked-test budget was deliberately overridden for this run.
+    #[serde(default)]
+    pub test_adaptive_reuse: bool,
+    /// True when any contributing dot table came from research-only external landmarks.
+    #[serde(default)]
+    pub external_dots_only: bool,
+    /// Latest cached validation-split metrics from `runs_evaluate(split="val")`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_val_metrics: Option<TrainingRunMetrics>,
+    /// Per-tag locked-test metrics selected from the benchmark report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_per_tag: Option<serde_json::Value>,
+    /// Device actually used for training (`"cuda"`, `"mps"`, `"cpu"`), read from benchmark report.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Accelerator kind/name reported by server pre-flight for this run.
+    #[serde(default)]
+    pub accelerator: Option<RunAcceleratorInfo>,
+}
+
+/// Default training method name for legacy run entries.
+pub fn default_builtin_method() -> String {
+    "builtin".to_string()
 }
 
 /// Outcome of comparing a newly trained challenger run against the current champion.
@@ -462,12 +534,16 @@ pub fn decide_run_promotion(
     }
 }
 
+/// Extracts the 1-based numeric suffix from a sequential `run_XXXX` ID.
+pub fn parse_run_number(run_id: &str) -> Option<u32> {
+    run_id.strip_prefix("run_")?.parse::<u32>().ok()
+}
+
 /// Allocates the next sequential `run_XXXX` ID not yet present in `existing` or `runs_dir`.
 pub fn next_run_id(existing: &[TrainingRunEntry], runs_dir: &Path) -> String {
     let mut n = existing
         .iter()
-        .filter_map(|r| r.run_id.strip_prefix("run_"))
-        .filter_map(|s| s.parse::<u32>().ok())
+        .filter_map(|r| parse_run_number(&r.run_id))
         .max()
         .unwrap_or(0)
         + 1;
@@ -562,6 +638,15 @@ pub struct WorkbenchSettings {
     /// Time-to-live in seconds for a leased label task card (30..=3600).
     #[serde(default = "default_label_lease_secs")]
     pub label_lease_secs: u64,
+    /// Require consensus votes to span >= consensus_min_votes distinct model strings.
+    #[serde(default)]
+    pub distinct_models_for_consensus: bool,
+    /// Maximum locked-test evaluations allowed per frozen test set fingerprint (1..=1000).
+    #[serde(default = "default_max_test_evals")]
+    pub max_test_evals_per_lock: u32,
+    /// Allow executing custom Python training methods on a loopback-only server bind.
+    #[serde(default)]
+    pub allow_custom_training_methods: bool,
 }
 
 pub fn default_consensus_min_votes() -> u32 {
@@ -570,6 +655,10 @@ pub fn default_consensus_min_votes() -> u32 {
 
 pub fn default_label_lease_secs() -> u64 {
     300
+}
+
+pub fn default_max_test_evals() -> u32 {
+    10
 }
 
 impl Default for WorkbenchSettings {
@@ -585,6 +674,9 @@ impl Default for WorkbenchSettings {
             bundle_dir: "bundle".to_string(),
             consensus_min_votes: default_consensus_min_votes(),
             label_lease_secs: default_label_lease_secs(),
+            distinct_models_for_consensus: false,
+            max_test_evals_per_lock: default_max_test_evals(),
+            allow_custom_training_methods: false,
         }
     }
 }
@@ -653,6 +745,9 @@ impl WorkbenchSettings {
         if !(30..=3600).contains(&self.label_lease_secs) {
             anyhow::bail!("label_lease_secs must be between 30 and 3600");
         }
+        if !(1..=1000).contains(&self.max_test_evals_per_lock) {
+            anyhow::bail!("max_test_evals_per_lock must be between 1 and 1000");
+        }
         Ok(())
     }
 }
@@ -680,6 +775,14 @@ pub struct ProjectIndex {
     /// Currently promoted live `run_id`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
+    /// Most recent mutation timestamp (epoch ms) per training pipeline step (`seeing_model`,
+    /// `videos`, `dots`, `splits`, `reps`, `labels`) so subsequent runs know which steps changed
+    /// since the latest completed training run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_updated_at_ms: BTreeMap<String, u64>,
+    /// Locked-test evaluation counts keyed by `test_lock_fingerprint`.
+    #[serde(default)]
+    pub test_eval_counts: BTreeMap<String, u32>,
 }
 
 impl ProjectIndex {
@@ -701,7 +804,14 @@ impl ProjectIndex {
             test_split_locked: false,
             runs: Vec::new(),
             active_run_id: None,
+            step_updated_at_ms: BTreeMap::new(),
+            test_eval_counts: BTreeMap::new(),
         }
+    }
+
+    /// Records a Training-pipeline step mutation timestamp for run-aware progress tracking.
+    pub fn mark_step_updated(&mut self, step_id: &str) {
+        self.step_updated_at_ms.insert(step_id.to_string(), now_ms());
     }
 
     pub fn load_or_create(path: &Path, bundle_dir: &Path, benchmark_path: &Path) -> Result<Self> {
@@ -937,6 +1047,8 @@ pub struct AppState {
     pub listen_addr: Arc<Mutex<Option<SocketAddr>>>,
     pub mcp_sessions: Arc<Mutex<BTreeSet<String>>>,
     pub shutdown_notify: Arc<tokio::sync::Notify>,
+    /// True when the server is bound only to a loopback address.
+    pub is_loopback_bind: bool,
 }
 
 impl AppState {
@@ -977,6 +1089,7 @@ impl AppState {
             listen_addr: Arc::new(Mutex::new(None)),
             mcp_sessions: Arc::new(Mutex::new(BTreeSet::new())),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            is_loopback_bind: true,
         };
 
         // Best-effort preload if a verified bundle already exists.
@@ -1023,14 +1136,10 @@ impl AppState {
         let manifest: motions_core::Manifest = serde_json::from_str(&raw)?;
         manifest.validate()?;
 
-        let judging_path = resolved.join(&manifest.models.judging.path);
-        let refs_path = resolved.join("references.json");
-        let backend = OnnxJudgingBackend::load(
-            &judging_path,
+        let backend = OnnxJudgingBackend::load_for_manifest(
+            &manifest_path,
+            &resolved,
             Some(&manifest.models.judging.sha256),
-            manifest.skeleton_id,
-            manifest.window_config.num_steps,
-            refs_path.exists().then_some(refs_path.as_path()),
         )?;
 
         let mut guard = self.judging.lock().expect("judging mutex");
@@ -1248,30 +1357,89 @@ impl AppState {
 
 /// Live session state kept per WebSocket connection for `/ws/live`.
 pub struct LiveSession {
-    pub exercise: ExerciseId,
+    pub exercise_id: String,
+    pub engine: String,
     pub buffer: BridgeBuffer,
-    pub baseline: AngleRuleEvaluator,
+    /// Angle-rules evaluator for the starter 3 exercises (absent for custom exercises).
+    pub baseline: Option<AngleRuleEvaluator>,
+    /// Recent raw frames retained for rolling-window rubric code-fault evaluation.
+    pub recent_frames: Vec<DotTableFrame>,
+    pub width: u32,
+    pub height: u32,
+    pub skeleton_id: SkeletonId,
+    pub bridge_config: BridgeConfig,
+    max_retention_ms: u64,
+}
+
+fn starter_exercise_id(exercise_id: &str) -> Option<ExerciseId> {
+    match exercise_id.trim() {
+        "squat" => Some(ExerciseId::Squat),
+        "glute_bridge" => Some(ExerciseId::GluteBridge),
+        "bird_dog" => Some(ExerciseId::BirdDog),
+        _ => None,
+    }
 }
 
 impl LiveSession {
     pub fn new(
-        exercise: ExerciseId,
+        exercise_id: String,
+        engine: String,
         width: u32,
         height: u32,
         skeleton: SkeletonId,
         bridge_config: BridgeConfig,
     ) -> Self {
+        let baseline = starter_exercise_id(&exercise_id).map(AngleRuleEvaluator::new);
+        let max_retention_ms = bridge_config
+            .window
+            .duration_ms
+            .saturating_add(bridge_config.max_interp_gap_ms.saturating_mul(2));
         Self {
-            exercise,
+            exercise_id,
+            engine: engine.trim().to_ascii_lowercase(),
             buffer: BridgeBuffer::new(
                 width,
                 height,
                 skeleton,
                 CoordinateSpace::Pixels,
-                bridge_config,
+                bridge_config.clone(),
             ),
-            baseline: AngleRuleEvaluator::new(exercise),
+            baseline,
+            recent_frames: Vec::new(),
+            width,
+            height,
+            skeleton_id: skeleton,
+            bridge_config,
+            max_retention_ms,
         }
+    }
+
+    /// Pushes one frame into both the bridge buffer and the rolling raw-frame cache.
+    pub fn push_frame(&mut self, frame: DotTableFrame) {
+        let latest_ts = frame.timestamp_ms;
+        self.buffer.push(frame.clone());
+        self.recent_frames.push(frame);
+        let cutoff = latest_ts.saturating_sub(self.max_retention_ms);
+        if let Some(first_keep) = self
+            .recent_frames
+            .iter()
+            .position(|f| f.timestamp_ms >= cutoff)
+        {
+            if first_keep > 0 {
+                self.recent_frames.drain(0..first_keep);
+            }
+        } else {
+            self.recent_frames.clear();
+        }
+    }
+
+    pub fn build_window(&self, camera_roll_rad: Option<f32>) -> Option<BridgeWindow> {
+        self.buffer.build_latest(camera_roll_rad)
+    }
+
+    /// Evaluates the rolling window with Angle Rules when this session is a starter exercise.
+    pub fn evaluate(&mut self, window: &BridgeWindow) -> Option<EvaluationOutput> {
+        self.baseline.as_mut().map(|eval| eval.evaluate_window(window))
     }
 }
 
@@ -1473,6 +1641,7 @@ mod tests {
                 quality_f1: 0.70,
                 fault_f1: 0.50,
                 combined_score: 2.00,
+                val_combined_score: None,
             },
             videos_total: 20,
             train_videos: 15,
@@ -1485,6 +1654,15 @@ mod tests {
             bundle_dir: "/tmp/runs/run_0001/bundle".to_string(),
             status: RunPromotionStatus::Promoted,
             promotion_note: String::new(),
+            method: default_builtin_method(),
+            method_sha256: None,
+            method_config: None,
+            test_adaptive_reuse: false,
+            external_dots_only: false,
+            last_val_metrics: None,
+            selected_per_tag: None,
+            device: None,
+            accelerator: None,
         };
 
         // First run always promotes.
@@ -1512,6 +1690,54 @@ mod tests {
         // Missing live bundle promotes to restore live Testing.
         let d_missing = decide_run_promotion(1.50, Some(&champ), false, false);
         assert!(d_missing.promote);
+    }
+
+    #[test]
+    fn training_run_entry_device_provenance_serde_backcompat() {
+        // Legacy run JSON saved before ADR-036 lacks `device` and `accelerator`.
+        let legacy = serde_json::json!({
+            "run_id": "run_0001",
+            "created_at_ms": 1000,
+            "epochs": 12,
+            "selected_model": "baseline_2_supervised_tcn",
+            "metrics": {
+                "phase_accuracy": 0.8,
+                "rep_count_mae": 0.2,
+                "quality_f1": 0.7,
+                "fault_f1": 0.5,
+                "combined_score": 2.0
+            },
+            "videos_total": 2,
+            "train_videos": 1,
+            "test_videos": 1,
+            "unique_people": 2,
+            "labels_used": 2,
+            "pose_model_id": "movenet_lightning",
+            "run_dir": "/tmp/runs/run_0001",
+            "bundle_dir": "/tmp/runs/run_0001/bundle",
+            "status": "promoted"
+        });
+        let parsed: TrainingRunEntry =
+            serde_json::from_value(legacy).expect("legacy run without device fields loads");
+        assert_eq!(parsed.device, None);
+        assert_eq!(parsed.accelerator, None);
+
+        // New fields round-trip.
+        let mut run = parsed.clone();
+        run.device = Some("cuda".to_string());
+        run.accelerator = Some(RunAcceleratorInfo {
+            kind: Some("cuda".to_string()),
+            name: Some("NVIDIA GeForce RTX 4070".to_string()),
+        });
+        let value = serde_json::to_value(&run).expect("serialize run");
+        assert_eq!(value["device"], serde_json::json!("cuda"));
+        assert_eq!(value["accelerator"]["kind"], serde_json::json!("cuda"));
+        assert_eq!(
+            value["accelerator"]["name"],
+            serde_json::json!("NVIDIA GeForce RTX 4070")
+        );
+        let roundtrip: TrainingRunEntry = serde_json::from_value(value).expect("roundtrip run");
+        assert_eq!(roundtrip, run);
     }
 
     #[test]
@@ -1544,5 +1770,39 @@ mod tests {
         assert!(!dst.join("stale_pose.onnx").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_run_number_and_legacy_step_timestamps_work() {
+        assert_eq!(parse_run_number("run_0001"), Some(1));
+        assert_eq!(parse_run_number("run_0012"), Some(12));
+        assert_eq!(parse_run_number("custom"), None);
+        assert_eq!(parse_run_number(""), None);
+
+        let legacy_idx: ProjectIndex = serde_json::from_value(serde_json::json!({
+            "videos": [],
+            "labels": [],
+            "models": [],
+            "active_pose_model_id": null,
+            "active_bundle_dir": "bundle",
+            "benchmark_report_path": "benchmark.json"
+        }))
+        .expect("legacy project index deserializes");
+        assert!(legacy_idx.step_updated_at_ms.is_empty());
+
+        let legacy_label: RepLabel = serde_json::from_value(serde_json::json!({
+            "label_id": "lbl_1",
+            "video_id": "v1",
+            "person_id": "p1",
+            "exercise_id": "squat",
+            "start_ms": 0,
+            "end_ms": 1000,
+            "quality": "good",
+            "fault_joints": [],
+            "notes": "",
+            "created_at_ms": 42
+        }))
+        .expect("legacy label deserializes");
+        assert_eq!(legacy_label.updated_at_ms, None);
     }
 }

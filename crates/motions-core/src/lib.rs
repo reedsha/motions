@@ -28,9 +28,13 @@ pub use baseline::{
 };
 pub use bridge::{BridgeBuffer, BridgeConfig, build_window};
 pub use reps::{
-    AngleRange, DEFAULT_KEYFRAMES, Keyframe, KeyframePhase, MAX_KEYFRAMES, MIN_KEYFRAMES,
-    PeakLeftRightDiff, RepFinderConfig, RepMetrics, RepSegment, RepSmoothness, compute_rep_metrics,
-    find_reps, pick_keyframes,
+    ANGLE_STEMS, AngleRange, BuiltinSignalName, DEFAULT_KEYFRAMES, DistanceNorm,
+    EvaluatedSignalSeries, HoldPolarity, Keyframe, KeyframePhase, MAX_KEYFRAMES, MIN_KEYFRAMES,
+    PeakLeftRightDiff, PolarityDirection, REFERENCE_FEATURES, RepFinderConfig, RepMetrics,
+    RepSegment, RepSmoothness, SegmentKind, SegmentationSpec, SignalSpec, SignalStats, TimeRange,
+    compute_rep_metrics, compute_rep_metrics_for_signal, compute_segment_pose_profile,
+    compute_signal_stats_in_range, evaluate_signal_series, find_reps, find_segments_for_spec,
+    is_angle_reference_feature, pick_keyframes,
 };
 pub use skeleton::{COCO_17_JOINTS, HALPE_26_JOINTS, JointRole, SkeletonId};
 pub use splits::{
@@ -40,6 +44,7 @@ pub use splits::{
 pub use tracker::{DetectionCandidate, PersonTracker, TrackUpdate, TrackerConfig};
 pub use types::{
     BoundingBox, BridgeWindow, CoordinateSpace, DataContractError, DotTable, DotTableFrame,
-    DotTableHeader, ExerciseSpec, Keypoint, LabelSummary, Manifest, ManifestModels, ModelArtifact,
-    NotSureReason, WindowConfig,
+    DotTableHeader, ExerciseSpec, FaultOutputKind, JOINT_FAULT_NAMES, Keypoint, LabelSummary,
+    Manifest, ManifestModels, ModelArtifact, NotSureReason, OutputSpec, PhaseLabelSet,
+    WindowConfig,
 };

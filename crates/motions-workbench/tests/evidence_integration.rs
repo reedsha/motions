@@ -270,6 +270,8 @@ fn make_test_dot_table(video_id: &str, person_id: &str) -> DotTable {
             pose_model_sha256: "b".repeat(64),
             detector_model_id: None,
             detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
         },
         frames,
     }
@@ -302,6 +304,7 @@ fn video_entry(
         commercial_ok: Some(true),
         camera_view: Some("side".to_string()),
         reps_proposed: false,
+        tags: Vec::new(),
     }
 }
 
@@ -388,6 +391,8 @@ async fn evidence_cards_end_to_end() {
             sha256: None,
             input_size: vec![1, 192, 192, 3],
             output_format: motions_inference::OneStageFormat::MoveNet17,
+            joint_map: None,
+            source_keypoint_count: None,
             notes: String::new(),
         });
         idx.active_pose_model_id = Some("test_pose".to_string());

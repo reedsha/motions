@@ -19,7 +19,8 @@
       },
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_hip", "right_hip"]
     },
     {
       "id": "hip_lr_asymmetry",
@@ -36,7 +37,8 @@
       },
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_hip", "right_hip"]
     },
     {
       "id": "jerky_repetition",
@@ -53,7 +55,8 @@
       },
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_hip", "right_hip"]
     },
     {
       "id": "lumbar_hyperextension",
@@ -65,7 +68,8 @@
       "code_rule": null,
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_shoulder", "right_shoulder", "left_hip", "right_hip"]
     },
     {
       "id": "pelvic_drop",
@@ -77,7 +81,8 @@
       "code_rule": null,
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_hip", "right_hip"]
     },
     {
       "id": "knee_valgus",
@@ -89,7 +94,8 @@
       "code_rule": null,
       "good_example": null,
       "bad_example": null,
-      "auto_label_enabled": true
+      "auto_label_enabled": true,
+      "target_joints": ["left_knee", "right_knee"]
     }
   ]
 }

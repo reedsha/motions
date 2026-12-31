@@ -14,13 +14,19 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use motions_core::{
-    AngleRuleEvaluator, BridgeBuffer, CoordinateSpace, DotTableFrame, ExerciseId, SkeletonId,
-    Split, assign_person_splits, build_window,
+    AngleRuleEvaluator, BridgeBuffer, CoordinateSpace, DotTable, DotTableFrame, DotTableHeader,
+    ExerciseId, RepFinderConfig, RepSegment, SegmentationSpec, SignalSpec, SignalStats,
+    SkeletonId, Split, TimeRange, assign_person_splits, build_window,
+    compute_rep_metrics_for_signal, compute_segment_pose_profile, compute_signal_stats_in_range,
+    evaluate_signal_series, find_segments_for_spec,
 };
 use motions_inference::{
-    OneStageFormat, OneStageOnnxPoseBackend, extract_dot_table, inspect_onnx_input_size,
-    probe_video, read_dot_table, verify_bundle, verify_sha256_file, write_dot_table,
+    OneStageFormat, OneStageOnnxPoseBackend, extract_dot_table, extract_dot_table_with_joint_map,
+    inspect_onnx_input_size, probe_video, read_dot_table, sha256_file, verify_bundle,
+    verify_sha256_file, write_dot_table,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,13 +41,15 @@ use crate::evidence::{
     self, BuildVideoOptions, CardFileError, EvidenceBuilder,
 };
 use crate::labeling;
-use crate::rubrics;
+use crate::profiles::{self, ExerciseProfile, ProfileSource};
+use crate::rubrics::{self, CodeFaultEvaluation, FaultDecider};
 use crate::state::{
     ActivityEvent, AppState, CancelJobResult, JobRecord, JobStatus, LabelSource, LabelStatus,
-    LiveEvent, LiveSession, ModelEntry, ProjectIndex, RepLabel, RunPromotionStatus, SplitHealth,
-    TestingVideoEntry, TrainingRunEntry, TrainingRunMetrics, VideoEntry, WorkbenchSettings,
-    decide_run_promotion, detect_git_commit, downloadable_seeing_models, job_kind_to_step_id,
-    next_run_id, now_ms, sync_dir_files,
+    LiveEvent, LiveSession, ModelEntry, ProjectIndex, RepLabel, RunAcceleratorInfo,
+    RunPromotionStatus, SplitHealth, TestingVideoEntry, TrainingRunEntry, TrainingRunMetrics,
+    Verdict, VideoEntry, WorkbenchSettings, decide_run_promotion, detect_git_commit,
+    downloadable_seeing_models, job_kind_to_step_id, next_run_id, now_ms, parse_run_number,
+    sync_dir_files,
 };
 
 /// Standard LLM API-key environment variable names checked (presence-only, never values) by `/api/health`.
@@ -79,6 +87,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/updates/prefs", put(put_update_prefs))
         .route("/api/environment/python", get(get_python_env_status))
         .route("/api/environment/setup-python", post(start_setup_python_job))
+        .route(
+            "/api/environment/accelerator/check",
+            post(check_accelerator_endpoint),
+        )
         .route("/api/guide", get(get_guide_index))
         .route("/api/guide/{topic}", get(get_guide_topic))
         .route("/api/pipeline/status", get(get_pipeline_status))
@@ -110,12 +122,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/splits/lock", post(lock_splits))
         .route("/api/jobs/reps", post(start_reps_job))
         .route("/api/reps", get(list_reps_cards))
-        .route("/api/rubrics", get(rubrics::list_rubrics))
-        .route("/api/rubrics/{exercise_id}", get(rubrics::get_rubric))
+        .route("/api/reps/{rep_id}", get(inspect_rep_card))
+        .route("/api/rubrics", get(api_list_rubrics))
+        .route("/api/exercises", get(api_list_exercises))
+        .route(
+            "/api/exercises/{exercise_id}",
+            get(api_get_exercise).put(api_put_exercise),
+        )
+        .route("/api/rubrics/{exercise_id}", get(api_get_rubric))
         .route(
             "/api/rubrics/{exercise_id}/faults/{fault_id}",
-            patch(rubrics::set_rubric_fault),
+            patch(api_set_rubric_fault),
         )
+        .route("/api/signals/compute", post(compute_signals))
+        .route("/api/intervals/inspect", post(inspect_interval))
         .route("/api/label-tasks/next", get(labeling::next_label_task))
         .route("/api/label-tasks/summary", get(labeling::label_tasks_summary))
         .route("/api/label-tasks/calibrate", post(calibration::calibrate_labels))
@@ -126,7 +146,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/labels", get(labeling::list_labels_filtered).post(create_label))
         .route("/api/labels/gold/import", post(calibration::import_gold_labels))
         .route("/api/labels/{id}", delete(delete_label))
+        .route("/api/labels/{id}/tags", patch(update_label_tags))
         .route("/api/labels/{id}/resolve", post(labeling::resolve_label))
+        .route("/api/methods", get(api_list_methods))
+        .route("/api/methods/{name}", get(api_get_method).put(api_put_method))
         .route("/api/models", get(list_models))
         .route("/api/models/register", post(register_model))
         .route("/api/models/catalog", get(list_model_catalog))
@@ -137,6 +160,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs/{id}/cancel", post(cancel_job))
         .route("/api/jobs/extract", post(start_extract_job))
         .route("/api/jobs/train", post(start_train_job))
+        .route("/api/jobs/evaluate-run", post(start_evaluate_run_job))
+        .route("/api/jobs/import-dots", post(start_import_dots_job))
         .route("/api/jobs/autolabel", post(autolabel::start_autolabel_job))
         .route("/ws/jobs/{id}", get(ws_job_logs))
         .route("/ws/activity", get(ws_activity))
@@ -188,6 +213,1212 @@ async fn serve_embedded_ui(method: Method, uri: axum::http::Uri) -> Response {
 
 fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+}
+
+/// One concrete tool call an agent can execute immediately after a guardrail refusal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardrailSuggestedTool {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
+}
+
+/// Universal structured refusal envelope (`ADR-035` §2B). Always includes the legacy
+/// `"error"` string so existing UI/CLI/MCP clients keep working unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardrailError {
+    pub error: String,
+    pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_tools: Vec<GuardrailSuggestedTool>,
+}
+
+/// Builds a standardized guardrail rejection response.
+pub fn guardrail_error(
+    status: StatusCode,
+    reason_code: &str,
+    error: impl Into<String>,
+    details: Option<serde_json::Value>,
+    suggested_tools: Vec<GuardrailSuggestedTool>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let err = error.into();
+    let body = GuardrailError {
+        error: err.clone(),
+        reason_code: reason_code.to_string(),
+        details,
+        suggested_tools,
+    };
+    let value = serde_json::to_value(&body)
+        .unwrap_or_else(|_| serde_json::json!({ "error": err, "reason_code": reason_code }));
+    (status, Json(value))
+}
+
+async fn load_layered_profile(
+    state: &AppState,
+    exercise_id: &str,
+) -> std::result::Result<Option<(ExerciseProfile, ProfileSource)>, String> {
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
+    let ex = exercise_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        profiles::load_profile_layered(&data_dir, &repo_root, &ex)
+    })
+    .await
+    .map_err(|e| format!("profile loader task failed: {e}"))?
+}
+
+fn segmentation_mode(segmentation: &SegmentationSpec) -> &'static str {
+    match segmentation {
+        SegmentationSpec::Cycle { .. } => "cycle",
+        SegmentationSpec::Hold { .. } => "hold",
+        SegmentationSpec::Intervals {} => "intervals",
+    }
+}
+
+fn profile_segmentation_signal(segmentation: &SegmentationSpec) -> Option<SignalSpec> {
+    match segmentation {
+        SegmentationSpec::Cycle { signal, .. } | SegmentationSpec::Hold { signal, .. } => {
+            Some(signal.clone())
+        }
+        SegmentationSpec::Intervals {} => None,
+    }
+}
+
+fn profile_primary_signal(profile: &ExerciseProfile) -> Option<SignalSpec> {
+    profile_segmentation_signal(&profile.segmentation)
+        .or_else(|| profile.signals.values().next().cloned())
+}
+
+fn profile_superset_json(profile: &ExerciseProfile, source: ProfileSource) -> serde_json::Value {
+    let mut value = serde_json::to_value(profile).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "source".to_string(),
+            serde_json::Value::String(source.as_str().to_string()),
+        );
+    }
+    value
+}
+
+fn humanize_exercise_id(exercise_id: &str) -> String {
+    exercise_id
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn api_list_exercises(State(state): State<AppState>) -> Response {
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        profiles::list_profiles_layered(&data_dir, &repo_root)
+    })
+    .await;
+    let (profiles_list, errors) = match listed {
+        Ok(v) => v,
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("profile loader task failed: {e}"),
+            );
+        }
+    };
+    let profile_map: BTreeMap<String, (ExerciseProfile, ProfileSource)> = profiles_list
+        .into_iter()
+        .map(|(p, source)| (p.exercise_id.clone(), (p, source)))
+        .collect();
+
+    let idx = state.index.read().await;
+    let mut clip_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ids: BTreeSet<String> = profile_map.keys().cloned().collect();
+    for v in &idx.videos {
+        let ex = v.exercise_id.trim();
+        if !ex.is_empty() {
+            *clip_counts.entry(ex.to_string()).or_insert(0) += 1;
+            ids.insert(ex.to_string());
+        }
+    }
+    for l in &idx.labels {
+        let ex = l.exercise_id.trim();
+        if !ex.is_empty() {
+            ids.insert(ex.to_string());
+        }
+    }
+    drop(idx);
+
+    let items: Vec<serde_json::Value> = ids
+        .into_iter()
+        .map(|id| {
+            let entry = profile_map.get(&id);
+            let profile = entry.map(|(p, _)| p);
+            let title = profile
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| humanize_exercise_id(&id));
+            serde_json::json!({
+                "exercise_id": id,
+                "title": title,
+                "has_rubric": profile.is_some(),
+                "rubric_version": profile.map(|p| p.rubric_version.clone()),
+                "detection_supported": matches!(id.as_str(), "squat" | "glute_bridge" | "bird_dog"),
+                "clip_count": clip_counts.get(&id).copied().unwrap_or(0),
+                "segmentation_mode": profile.map(|p| segmentation_mode(&p.segmentation)),
+                "profile_source": entry.map(|(_, source)| source.as_str()),
+            })
+        })
+        .collect();
+    let rubric_errors: Vec<serde_json::Value> = errors
+        .into_iter()
+        .map(|(file, error)| serde_json::json!({ "file": file, "error": error }))
+        .collect();
+    Json(serde_json::json!({
+        "exercises": items,
+        "rubric_errors": rubric_errors,
+    }))
+    .into_response()
+}
+
+async fn api_get_exercise(
+    State(state): State<AppState>,
+    Path(exercise_id): Path<String>,
+) -> Response {
+    match load_layered_profile(&state, &exercise_id).await {
+        Ok(Some((profile, source))) => Json(profile_superset_json(&profile, source)).into_response(),
+        Ok(None) => json_err(
+            StatusCode::NOT_FOUND,
+            format!("No exercise profile found for exercise_id '{exercise_id}'"),
+        ),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to load exercise profile '{exercise_id}': {e}"),
+        ),
+    }
+}
+
+async fn api_put_exercise(
+    State(state): State<AppState>,
+    Path(exercise_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mut profile: ExerciseProfile = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return guardrail_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_profile",
+                format!("invalid exercise profile JSON: {e}"),
+                Some(serde_json::json!({ "exercise_id": exercise_id })),
+                Vec::new(),
+            )
+            .into_response();
+        }
+    };
+    if profile.exercise_id.trim() != exercise_id.trim() {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_profile",
+            format!(
+                "profile exercise_id '{}' does not match path exercise_id '{}'",
+                profile.exercise_id, exercise_id
+            ),
+            Some(serde_json::json!({
+                "path_exercise_id": exercise_id,
+                "body_exercise_id": profile.exercise_id,
+            })),
+            Vec::new(),
+        )
+        .into_response();
+    }
+    profile.exercise_id = exercise_id.clone();
+    if let Err(e) = profile.validate() {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_profile",
+            format!("invalid exercise profile: {e}"),
+            Some(serde_json::json!({ "exercise_id": exercise_id })),
+            Vec::new(),
+        )
+        .into_response();
+    }
+
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        profiles::save_profile_atomic(&data_dir, &repo_root, profile)
+    })
+    .await;
+    let outcome = match saved {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            return guardrail_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_profile",
+                format!("failed to save exercise profile: {e}"),
+                Some(serde_json::json!({ "exercise_id": exercise_id })),
+                Vec::new(),
+            )
+            .into_response();
+        }
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("profile save task failed: {e}"),
+            );
+        }
+    };
+
+    let new_version = outcome.profile.rubric_version.clone();
+    let labels_on_older_version;
+    {
+        let mut idx = state.index.write().await;
+        labels_on_older_version = idx
+            .labels
+            .iter()
+            .filter(|l| {
+                l.exercise_id == exercise_id
+                    && l.rubric_version.as_deref() != Some(new_version.as_str())
+            })
+            .count();
+        idx.mark_step_updated("labels");
+        if let Err(e) = idx.save_atomic(&state.index_path) {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist project index after profile save: {e}"),
+            );
+        }
+    }
+
+    Json(serde_json::json!({
+        "profile": outcome.profile,
+        "old_rubric_version": outcome.old_rubric_version,
+        "new_rubric_version": outcome.new_rubric_version,
+        "auto_bumped": outcome.auto_bumped,
+        "labels_on_older_version": labels_on_older_version,
+    }))
+    .into_response()
+}
+
+async fn api_list_rubrics(State(state): State<AppState>) -> Response {
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        profiles::list_profiles_layered(&data_dir, &repo_root)
+    })
+    .await;
+    match listed {
+        Ok((profiles_list, errors)) => {
+            for (file, error) in &errors {
+                eprintln!("warning: skipping invalid rubric/profile {file}: {error}");
+            }
+            let list: Vec<serde_json::Value> = profiles_list
+                .into_iter()
+                .map(|(profile, source)| profile_superset_json(&profile, source))
+                .collect();
+            Json(list).into_response()
+        }
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("rubric loader task failed: {e}"),
+        ),
+    }
+}
+
+async fn api_get_rubric(
+    State(state): State<AppState>,
+    Path(exercise_id): Path<String>,
+) -> Response {
+    match load_layered_profile(&state, &exercise_id).await {
+        Ok(Some((profile, source))) => Json(profile_superset_json(&profile, source)).into_response(),
+        Ok(None) => json_err(
+            StatusCode::NOT_FOUND,
+            format!("No rubric found for exercise_id '{exercise_id}'"),
+        ),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to load rubric '{exercise_id}': {e}"),
+        ),
+    }
+}
+
+async fn api_set_rubric_fault(
+    State(state): State<AppState>,
+    Path((exercise_id, fault_id)): Path<(String, String)>,
+    payload: Result<Json<rubrics::SetRubricFaultRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(e) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid rubric fault update body: {e}"),
+            );
+        }
+    };
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
+    let enabled = req.auto_label_enabled;
+    let res = tokio::task::spawn_blocking(move || -> std::result::Result<serde_json::Value, (StatusCode, String)> {
+        let Some((mut profile, _source)) =
+            profiles::load_profile_layered(&data_dir, &repo_root, &exercise_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("No rubric found for exercise_id '{exercise_id}'"),
+            ));
+        };
+        let Some(fault) = profile.faults.iter_mut().find(|f| f.id == fault_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("Fault '{fault_id}' not found in rubric '{exercise_id}'"),
+            ));
+        };
+        if fault.decided_by != FaultDecider::Llm {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Fault '{fault_id}' in rubric '{exercise_id}' is code-decided; auto_label_enabled only applies to LLM-decided faults."
+                ),
+            ));
+        }
+        let previous = fault.auto_label_enabled;
+        fault.auto_label_enabled = enabled;
+        let updated_fault = fault.clone();
+        let outcome = profiles::save_profile_atomic(&data_dir, &repo_root, profile)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("failed to save profile: {e}")))?;
+        Ok(serde_json::json!({
+            "exercise_id": outcome.profile.exercise_id,
+            "rubric_version": outcome.new_rubric_version,
+            "fault_id": fault_id,
+            "previous_auto_label_enabled": previous,
+            "auto_label_enabled": enabled,
+            "fault": updated_fault,
+            "auto_bumped": outcome.auto_bumped,
+            "old_rubric_version": outcome.old_rubric_version,
+            "new_rubric_version": outcome.new_rubric_version,
+            "profile": outcome.profile,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => {
+            let mut idx = state.index.write().await;
+            idx.mark_step_updated("labels");
+            let _ = idx.save_atomic(&state.index_path);
+            Json(val).into_response()
+        }
+        Ok(Err((status, msg))) => json_err(status, msg),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("rubric update task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SignalsComputeRequest {
+    video_id: String,
+    signals: Vec<SignalSpec>,
+    #[serde(default)]
+    max_points: Option<usize>,
+    #[serde(default)]
+    compare_reference: bool,
+    #[serde(default)]
+    reference_segment_id: Option<String>,
+}
+
+fn profile_smoothing_window(profile: Option<&ExerciseProfile>) -> usize {
+    match profile.map(|p| &p.segmentation) {
+        Some(SegmentationSpec::Cycle { smoothing_window, .. })
+        | Some(SegmentationSpec::Hold { smoothing_window, .. }) => (*smoothing_window).max(1),
+        _ => RepFinderConfig::default().smoothing_window,
+    }
+}
+
+fn collect_inspection_signal_specs(
+    profile: Option<&ExerciseProfile>,
+    exercise_id: &str,
+) -> Vec<(String, SignalSpec)> {
+    let primary = profile
+        .and_then(profile_primary_signal)
+        .or_else(|| evidence::starter_signal_spec_for(exercise_id))
+        .unwrap_or(SignalSpec::TorsoTilt);
+    let mut out = vec![("primary".to_string(), primary)];
+    if let Some(p) = profile {
+        for (name, signal) in &p.signals {
+            out.push((name.clone(), signal.clone()));
+        }
+    }
+    out
+}
+
+fn inspection_signals_json(
+    table: &DotTable,
+    profile: Option<&ExerciseProfile>,
+    exercise_id: &str,
+    start_ms: u64,
+    end_ms: u64,
+    min_keypoint_score: f32,
+) -> Vec<serde_json::Value> {
+    let smoothing_window = profile_smoothing_window(profile);
+    collect_inspection_signal_specs(profile, exercise_id)
+        .into_iter()
+        .map(|(name, signal)| {
+            let stats = compute_signal_stats_in_range(
+                table,
+                &signal,
+                start_ms,
+                end_ms,
+                smoothing_window,
+                min_keypoint_score,
+            );
+            serde_json::json!({
+                "name": name,
+                "role": if name == "primary" { "primary" } else { "named" },
+                "signal": signal,
+                "signal_name": signal.name(),
+                "unit": signal.unit(),
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "stats": stats,
+            })
+        })
+        .collect()
+}
+
+fn overlapping_labels_json(
+    labels: &[RepLabel],
+    video_id: &str,
+    start_ms: u64,
+    end_ms: u64,
+) -> Vec<serde_json::Value> {
+    let mut matched: Vec<&RepLabel> = labels
+        .iter()
+        .filter(|l| l.video_id == video_id && l.start_ms < end_ms && l.end_ms > start_ms)
+        .collect();
+    matched.sort_by(|a, b| {
+        a.start_ms
+            .cmp(&b.start_ms)
+            .then_with(|| a.end_ms.cmp(&b.end_ms))
+            .then_with(|| a.label_id.cmp(&b.label_id))
+    });
+    matched
+        .into_iter()
+        .map(|l| serde_json::to_value(l).unwrap_or(serde_json::Value::Null))
+        .collect()
+}
+
+fn inline_images_json(
+    grid_bytes: &[u8],
+    grid_mime: &str,
+    chart_bytes: Option<(&[u8], &str)>,
+    reference: Option<(&[u8], &str)>,
+) -> serde_json::Value {
+    let is_jpeg = grid_mime.to_ascii_lowercase().contains("jpeg");
+    let ext = if is_jpeg { "jpeg" } else { "png" };
+    let mut obj = serde_json::Map::new();
+    obj.insert("format".to_string(), serde_json::json!(ext));
+    obj.insert(
+        "grid_base64".to_string(),
+        serde_json::json!(BASE64_STANDARD.encode(grid_bytes)),
+    );
+    obj.insert("grid_mime".to_string(), serde_json::json!(grid_mime));
+    obj.insert(
+        format!("grid_{ext}_base64"),
+        serde_json::json!(BASE64_STANDARD.encode(grid_bytes)),
+    );
+    if let Some((chart_bytes, chart_mime)) = chart_bytes {
+        obj.insert(
+            "chart_base64".to_string(),
+            serde_json::json!(BASE64_STANDARD.encode(chart_bytes)),
+        );
+        obj.insert("chart_mime".to_string(), serde_json::json!(chart_mime));
+        let chart_ext = if chart_mime.to_ascii_lowercase().contains("jpeg") {
+            "jpeg"
+        } else {
+            "png"
+        };
+        obj.insert(
+            format!("chart_{chart_ext}_base64"),
+            serde_json::json!(BASE64_STANDARD.encode(chart_bytes)),
+        );
+    }
+    if let Some((ref_bytes, ref_mime)) = reference {
+        obj.insert(
+            "reference_base64".to_string(),
+            serde_json::json!(BASE64_STANDARD.encode(ref_bytes)),
+        );
+        obj.insert("reference_mime".to_string(), serde_json::json!(ref_mime));
+    }
+    serde_json::Value::Object(obj)
+}
+
+struct InspectVideoInfo {
+    video_id: String,
+    local_path: String,
+    dot_table_path: Option<String>,
+    exercise_id: String,
+}
+
+async fn resolve_inspect_video(
+    state: &AppState,
+    video_id: &str,
+) -> Option<InspectVideoInfo> {
+    let idx = state.index.read().await;
+    if let Some(v) = idx.videos.iter().find(|v| v.video_id == video_id) {
+        return Some(InspectVideoInfo {
+            video_id: v.video_id.clone(),
+            local_path: v.local_path.clone(),
+            dot_table_path: v.dot_table_path.clone(),
+            exercise_id: v.exercise_id.clone(),
+        });
+    }
+    idx.testing_videos
+        .iter()
+        .find(|v| v.video_id == video_id)
+        .map(|v| InspectVideoInfo {
+            video_id: v.video_id.clone(),
+            local_path: v.local_path.clone(),
+            dot_table_path: v.dot_table_path.clone(),
+            exercise_id: v.exercise_id.clone(),
+        })
+}
+
+async fn compute_signals(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: SignalsComputeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid signals compute request body: {e}"),
+            );
+        }
+    };
+    let video_id = req.video_id.trim().to_string();
+    if video_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "video_id must not be empty");
+    }
+    if req.signals.is_empty() || req.signals.len() > 8 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "signals must contain 1..=8 SignalSpec entries (got {})",
+                req.signals.len()
+            ),
+        );
+    }
+    let max_points = req.max_points.unwrap_or(200);
+    if !(1..=1000).contains(&max_points) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("max_points must be between 1 and 1000 (got {max_points})"),
+        );
+    }
+    let (dot_path, min_score, exercise_id, camera_view, all_videos, labels) = {
+        let idx = state.index.read().await;
+        let project_video = idx.videos.iter().find(|v| v.video_id == video_id);
+        let testing_video = idx.testing_videos.iter().find(|v| v.video_id == video_id);
+        let dot_path = project_video
+            .and_then(|v| v.dot_table_path.clone())
+            .or_else(|| testing_video.and_then(|v| v.dot_table_path.clone()));
+        let exercise_id = project_video
+            .map(|v| v.exercise_id.clone())
+            .or_else(|| testing_video.map(|v| v.exercise_id.clone()))
+            .unwrap_or_default();
+        let camera_view = project_video.and_then(|v| v.camera_view.clone());
+        (
+            dot_path,
+            idx.settings.bridge.min_keypoint_score,
+            exercise_id,
+            camera_view,
+            idx.videos.clone(),
+            idx.labels.clone(),
+        )
+    };
+    let Some(dot_path) = dot_path.filter(|p| !p.trim().is_empty()) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Video '{video_id}' has no dot table extracted yet."),
+        );
+    };
+    if !FsPath::new(&dot_path).is_file() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Dot table file for video '{video_id}' is missing on disk: {dot_path}"),
+        );
+    }
+    let profile = match load_layered_profile(&state, &exercise_id).await {
+        Ok(p) => p.map(|(profile, _)| profile),
+        Err(_) => None,
+    };
+    let compare_reference = req.compare_reference;
+    let reference_segment_id = req
+        .reference_segment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let data_dir = state.data_dir.clone();
+
+    let signals = req.signals;
+    let vid = video_id.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let table = read_dot_table(FsPath::new(&dot_path))?;
+        let mut out = Vec::with_capacity(signals.len());
+        for spec in signals {
+            let series = evaluate_signal_series(&table, &spec, min_score, max_points);
+            out.push(serde_json::json!({
+                "signal": spec,
+                "name": series.name,
+                "unit": series.unit,
+                "timestamps_ms": series.timestamps_ms,
+                "values": series.values,
+                "stats": series.stats,
+                "min_ms": series.min_ms,
+                "max_ms": series.max_ms,
+                "valid_fraction": series.valid_fraction,
+            }));
+        }
+        let reference_comparison = if compare_reference {
+            let min_ts = table.frames.iter().map(|f| f.timestamp_ms).min();
+            let max_ts = table.frames.iter().map(|f| f.timestamp_ms).max();
+            let segment_profile = match (min_ts, max_ts) {
+                (Some(start), Some(end)) => {
+                    compute_segment_pose_profile(&table, start, end, min_score)
+                }
+                _ => BTreeMap::new(),
+            };
+            let mut reference_profile: Option<BTreeMap<String, f32>> = None;
+            if let Some(segment_id) = reference_segment_id.as_deref() {
+                let label = labels.iter().find(|l| {
+                    l.label_id == segment_id
+                        || l.rep_id.as_deref() == Some(segment_id)
+                });
+                if let Some(label) = label
+                    && let Some(ref_video) =
+                        all_videos.iter().find(|v| v.video_id == label.video_id)
+                    && let Some(ref_dot) = ref_video.dot_table_path.as_deref()
+                    && FsPath::new(ref_dot).is_file()
+                    && let Ok(ref_table) = read_dot_table(FsPath::new(ref_dot))
+                {
+                    let profile = compute_segment_pose_profile(
+                        &ref_table,
+                        label.start_ms,
+                        label.end_ms,
+                        min_score,
+                    );
+                    if !profile.is_empty() {
+                        reference_profile = Some(profile);
+                    }
+                }
+                if reference_profile.is_none()
+                    && !segment_id.contains('/')
+                    && !segment_id.contains("..")
+                {
+                    let task_path = data_dir
+                        .join("label_tasks")
+                        .join(segment_id)
+                        .join("task.json");
+                    if let Ok(raw) = fs::read_to_string(&task_path)
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(video_id) = val.get("video_id").and_then(|v| v.as_str())
+                        && let Some(rep) = val.get("rep")
+                        && let (Some(start_ms), Some(end_ms)) = (
+                            rep.get("start_ms").and_then(|v| v.as_u64()),
+                            rep.get("end_ms").and_then(|v| v.as_u64()),
+                        )
+                        && let Some(ref_video) =
+                            all_videos.iter().find(|v| v.video_id == video_id)
+                        && let Some(ref_dot) = ref_video.dot_table_path.as_deref()
+                        && FsPath::new(ref_dot).is_file()
+                        && let Ok(ref_table) = read_dot_table(FsPath::new(ref_dot))
+                    {
+                        let profile = compute_segment_pose_profile(
+                            &ref_table, start_ms, end_ms, min_score,
+                        );
+                        if !profile.is_empty() {
+                            reference_profile = Some(profile);
+                        }
+                    }
+                }
+            }
+            if reference_profile.is_none() {
+                reference_profile = evidence::compute_reference_pose_profile(
+                    &all_videos,
+                    &exercise_id,
+                    camera_view.as_deref(),
+                    profile.as_ref(),
+                    min_score,
+                    &RepFinderConfig::default(),
+                )
+                .ok()
+                .flatten();
+            }
+            match (segment_profile.is_empty(), reference_profile) {
+                (false, Some(reference)) => {
+                    rubrics::compare_pose_profiles(&segment_profile, &reference, 3)
+                        .ok()
+                        .and_then(|summary| serde_json::to_value(summary).ok())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(serde_json::json!({
+            "video_id": vid,
+            "signals": out,
+            "reference_comparison": reference_comparison,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("signal evaluation task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct IntervalInspectRequest {
+    video_id: String,
+    start_ms: u64,
+    end_ms: u64,
+    #[serde(default)]
+    keyframes: Option<usize>,
+    #[serde(default = "default_true_bool")]
+    inline: bool,
+    #[serde(default)]
+    image_format: Option<String>,
+    #[serde(default)]
+    include_signals: bool,
+    #[serde(default)]
+    include_labels: bool,
+}
+
+async fn inspect_interval(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: IntervalInspectRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid interval inspect request body: {e}"),
+            );
+        }
+    };
+    if req.video_id.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "video_id must not be empty");
+    }
+    if req.start_ms >= req.end_ms {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid interval: require 0 <= start_ms < end_ms (got start_ms={}, end_ms={})",
+                req.start_ms, req.end_ms
+            ),
+        );
+    }
+    let image_format = req
+        .image_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("jpeg")
+        .to_ascii_lowercase();
+    if !matches!(image_format.as_str(), "jpeg" | "jpg" | "png") {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unsupported image_format '{image_format}': expected \"jpeg\" or \"png\""
+            ),
+        );
+    }
+    let Some(video) = resolve_inspect_video(&state, &req.video_id).await else {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("Video '{}' not found in project or testing videos.", req.video_id),
+        );
+    };
+    let Some(dot_path) = video
+        .dot_table_path
+        .clone()
+        .filter(|p| !p.trim().is_empty())
+    else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Video '{}' has no dot table extracted yet. Run dot extraction first.",
+                req.video_id
+            ),
+        );
+    };
+    if !FsPath::new(&dot_path).is_file() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Dot table file for video '{}' is missing on disk: {dot_path}",
+                req.video_id
+            ),
+        );
+    }
+    if !FsPath::new(&video.local_path).is_file() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Video file for '{}' is missing on disk: {}",
+                req.video_id, video.local_path
+            ),
+        );
+    }
+
+    let profile = match load_layered_profile(&state, &video.exercise_id).await {
+        Ok(p) => p.map(|(profile, _)| profile),
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to load profile '{}': {e}", video.exercise_id),
+            );
+        }
+    };
+    let min_score = state.index.read().await.settings.bridge.min_keypoint_score;
+    let keyframes = req.keyframes.unwrap_or(6);
+    let include_signals = req.include_signals;
+    let start_ms = req.start_ms;
+    let end_ms = req.end_ms;
+    let video_id = video.video_id.clone();
+    let exercise_id = video.exercise_id.clone();
+    let local_path = video.local_path.clone();
+    let dot_path_clone = dot_path.clone();
+    let image_format_clone = image_format.clone();
+
+    let res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(evidence::StatelessIntervalEvidence, Option<Vec<serde_json::Value>>)> {
+            let table = read_dot_table(FsPath::new(&dot_path_clone))?;
+            let signal_spec = profile.as_ref().and_then(profile_primary_signal);
+            let ev = evidence::build_stateless_interval_evidence(
+                FsPath::new(&local_path),
+                &table,
+                &video_id,
+                &exercise_id,
+                start_ms,
+                end_ms,
+                keyframes,
+                signal_spec.as_ref(),
+                &image_format_clone,
+                min_score,
+            )?;
+            let signals = if include_signals {
+                Some(inspection_signals_json(
+                    &table,
+                    profile.as_ref(),
+                    &exercise_id,
+                    start_ms,
+                    end_ms,
+                    min_score,
+                ))
+            } else {
+                None
+            };
+            Ok((ev, signals))
+        },
+    )
+    .await;
+    let (ev, signals) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return json_err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("interval evidence task failed: {e}"),
+            );
+        }
+    };
+
+    let mut map = serde_json::Map::new();
+    map.insert("video_id".to_string(), serde_json::json!(ev.video_id));
+    map.insert("exercise_id".to_string(), serde_json::json!(ev.exercise_id));
+    map.insert("start_ms".to_string(), serde_json::json!(ev.start_ms));
+    map.insert("end_ms".to_string(), serde_json::json!(ev.end_ms));
+    map.insert(
+        "segment_kind".to_string(),
+        serde_json::json!("interval"),
+    );
+    map.insert(
+        "metrics".to_string(),
+        serde_json::to_value(&ev.metrics).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "segment".to_string(),
+        serde_json::to_value(&ev.segment).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "keyframes".to_string(),
+        serde_json::to_value(&ev.keyframes).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "timestamps_ms".to_string(),
+        serde_json::json!(ev.timestamps_ms),
+    );
+    map.insert("signal_name".to_string(), serde_json::json!(ev.signal_name));
+    map.insert("signal_unit".to_string(), serde_json::json!(ev.signal_unit));
+    map.insert(
+        "signal_stats".to_string(),
+        serde_json::to_value(ev.signal_stats).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert("warnings".to_string(), serde_json::json!(ev.warnings));
+    if req.inline {
+        let inline = inline_images_json(
+            &ev.grid_bytes,
+            &ev.grid_mime,
+            Some((&ev.chart_bytes, &ev.chart_mime)),
+            None,
+        );
+        map.insert("inline_images".to_string(), inline);
+    }
+    if let Some(signals) = signals {
+        map.insert("signals".to_string(), serde_json::json!(signals));
+    }
+    if req.include_labels {
+        let labels = state.index.read().await;
+        let matching = overlapping_labels_json(&labels.labels, &req.video_id, start_ms, end_ms);
+        map.insert("labels".to_string(), serde_json::json!(matching));
+    }
+    Json(serde_json::Value::Object(map)).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RepInspectQuery {
+    #[serde(default)]
+    include_signals: bool,
+    #[serde(default)]
+    include_labels: bool,
+    #[serde(default)]
+    include_images: Option<bool>,
+    #[serde(default)]
+    include_reference: Option<bool>,
+    #[serde(default)]
+    image_format: Option<String>,
+}
+
+async fn inspect_rep_card(
+    State(state): State<AppState>,
+    Path(rep_id): Path<String>,
+    query: Result<Query<RepInspectQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let q = match query {
+        Ok(Query(q)) => q,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid query: {e}")),
+    };
+    if !labeling::is_safe_rep_id(&rep_id) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid rep_id '{rep_id}': must be a task card folder name like '<video_id>_r0'"),
+        );
+    }
+    let (task_val, task, card_metrics) =
+        match labeling::load_card_files(state.data_dir.clone(), rep_id.clone()).await {
+            Ok(v) => v,
+            Err(msg) => {
+                let status = if msg.contains("not found") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return json_err(status, msg);
+            }
+        };
+    let profile = match load_layered_profile(&state, &task.exercise_id).await {
+        Ok(p) => p.map(|(profile, _)| profile),
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to load profile '{}': {e}", task.exercise_id),
+            );
+        }
+    };
+    let min_score = state.index.read().await.settings.bridge.min_keypoint_score;
+
+    let mut map = serde_json::Map::new();
+    map.insert("rep_id".to_string(), serde_json::json!(rep_id));
+    let rubric_json = task_val
+        .get("rubric")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            profile
+                .as_ref()
+                .and_then(|p| serde_json::to_value(p.to_rubric()).ok())
+        });
+    map.insert(
+        "task".to_string(),
+        task_val.clone(),
+    );
+    map.insert(
+        "rubric".to_string(),
+        rubric_json.unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "metrics".to_string(),
+        serde_json::to_value(&card_metrics).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "card_files".to_string(),
+        serde_json::to_value(&task.files).unwrap_or(serde_json::Value::Null),
+    );
+    let mut warnings: Vec<String> = Vec::new();
+
+    let include_images = q.include_images.unwrap_or(true);
+    if include_images {
+        let image_format = q
+            .image_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("jpeg")
+            .to_ascii_lowercase();
+        if !matches!(image_format.as_str(), "jpeg" | "jpg" | "png") {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unsupported image_format '{image_format}': expected \"jpeg\" or \"png\""
+                ),
+            );
+        }
+        let use_jpeg = matches!(image_format.as_str(), "jpeg" | "jpg");
+        let mut read_image = |name: &str| -> Option<(Vec<u8>, String)> {
+            let path = match evidence::resolve_card_file(&state.data_dir, &rep_id, name) {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
+            let raw = fs::read(&path).ok()?;
+            if use_jpeg && name.ends_with(".png") {
+                match transcode_png_to_jpeg(&path, 85) {
+                    Ok(jpeg) => Some((jpeg, "image/jpeg".to_string())),
+                    Err(e) => {
+                        warnings.push(format!("JPEG transcode failed for {name}: {e}"));
+                        Some((raw, "image/png".to_string()))
+                    }
+                }
+            } else {
+                let mime = if name.ends_with(".png") {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                };
+                Some((raw, mime.to_string()))
+            }
+        };
+        let grid = read_image("grid.png");
+        let chart = read_image("chart.png");
+        let reference = if q.include_reference.unwrap_or(true) {
+            read_image("reference.png")
+        } else {
+            None
+        };
+        if let Some((grid_bytes, grid_mime)) = grid {
+            map.insert(
+                "inline_images".to_string(),
+                inline_images_json(
+                    &grid_bytes,
+                    &grid_mime,
+                    chart
+                        .as_ref()
+                        .map(|(b, m)| (b.as_slice(), m.as_str())),
+                    reference
+                        .as_ref()
+                        .map(|(b, m)| (b.as_slice(), m.as_str())),
+                ),
+            );
+        } else if chart.is_some() {
+            warnings.push("grid.png missing from card; inline_images omitted".to_string());
+        }
+    }
+
+    if q.include_signals {
+        let dot_path = {
+            let idx = state.index.read().await;
+            idx.videos
+                .iter()
+                .find(|v| v.video_id == task.video_id)
+                .and_then(|v| v.dot_table_path.clone())
+                .or_else(|| {
+                    idx.testing_videos
+                        .iter()
+                        .find(|v| v.video_id == task.video_id)
+                        .and_then(|v| v.dot_table_path.clone())
+                })
+        };
+        if let Some(dot_path) = dot_path.filter(|p| FsPath::new(p).is_file()) {
+            let exercise_id = task.exercise_id.clone();
+            let start_ms = task.rep.start_ms;
+            let end_ms = task.rep.end_ms;
+            let profile_clone = profile.clone();
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<serde_json::Value>> {
+                let table = read_dot_table(FsPath::new(&dot_path))?;
+                Ok(inspection_signals_json(
+                    &table,
+                    profile_clone.as_ref(),
+                    &exercise_id,
+                    start_ms,
+                    end_ms,
+                    min_score,
+                ))
+            })
+            .await;
+            match res {
+                Ok(Ok(signals)) => {
+                    map.insert("signals".to_string(), serde_json::json!(signals));
+                }
+                Ok(Err(e)) => {
+                    warnings.push(format!("signal computation failed: {e:#}"));
+                    map.insert("signals".to_string(), serde_json::json!([]));
+                }
+                Err(e) => {
+                    warnings.push(format!("signal task failed: {e}"));
+                    map.insert("signals".to_string(), serde_json::json!([]));
+                }
+            }
+        } else {
+            map.insert("signals".to_string(), serde_json::json!([]));
+            warnings.push(format!(
+                "dot table missing for video '{}' so signals could not be computed",
+                task.video_id
+            ));
+        }
+    }
+
+    if q.include_labels {
+        let labels = state.index.read().await;
+        let matching = overlapping_labels_json(
+            &labels.labels,
+            &task.video_id,
+            task.rep.start_ms,
+            task.rep.end_ms,
+        );
+        map.insert("labels".to_string(), serde_json::json!(matching));
+    }
+    if !warnings.is_empty() {
+        map.insert("warnings".to_string(), serde_json::json!(warnings));
+    }
+    Json(serde_json::Value::Object(map)).into_response()
 }
 
 fn configured_api_key_envs() -> Vec<&'static str> {
@@ -286,8 +1517,41 @@ async fn get_python_env_status(
         system_python: None,
         bundled_wheel: None,
         issue: Some("Python environment probe task panicked".to_string()),
+        accelerator: crate::python_env::AcceleratorStatus::default(),
     });
     Json(status)
+}
+
+async fn check_accelerator_endpoint(State(state): State<AppState>) -> Response {
+    let repo_root = state.repo_root.clone();
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::python_env::check_accelerator_python_env(&repo_root, &data_dir)
+    })
+    .await
+    {
+        Ok(env) => {
+            let accelerator = env.accelerator.clone();
+            let python_training_ready = env.ready;
+            let gpu_available = env.gpu_available;
+            let gpu_name = env.gpu_name.clone();
+            let nvidia_gpu_detected = env.nvidia_gpu_detected;
+            Json(serde_json::json!({
+                "ok": true,
+                "accelerator": accelerator,
+                "python_training_ready": python_training_ready,
+                "gpu_available": gpu_available,
+                "gpu_name": gpu_name,
+                "nvidia_gpu_detected": nvidia_gpu_detected,
+                "python_env": env,
+            }))
+            .into_response()
+        }
+        Err(join_err) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Accelerator check failed: {join_err}"),
+        ),
+    }
 }
 
 async fn start_setup_python_job(
@@ -355,10 +1619,19 @@ async fn start_setup_python_job(
 
         match res {
             Ok(Ok(status)) => {
-                let msg = if let Some(ref gpu) = status.gpu_name {
-                    format!("Python training environment ready (GPU: {gpu})")
+                let gpu_ready = status.accelerator.state == "usable"
+                    && status.accelerator.selftest == "pass";
+                let msg = if gpu_ready {
+                    format!("Python training environment ready — {}", status.accelerator.label)
                 } else {
-                    "Python training environment ready".to_string()
+                    let mut m = format!(
+                        "Python training environment ready on CPU — {}",
+                        status.accelerator.detail
+                    );
+                    if let Some(w) = status.accelerator.setup_warning.as_deref() {
+                        m.push_str(&format!(" (warning: {w})"));
+                    }
+                    m
                 };
                 if let Ok(stats) = serde_json::to_value(&status) {
                     state_bg.set_job_stats(&job_id_bg, stats).await;
@@ -368,6 +1641,20 @@ async fn start_setup_python_job(
                     .await;
             }
             Ok(Err(e)) => {
+                if let Some(d) = e.downcast_ref::<crate::python_env::DowngradeRequiredError>() {
+                    state_bg
+                        .set_job_stats(
+                            &job_id_bg,
+                            serde_json::json!({
+                                "reason_code": "downgrade_requires_confirmation",
+                                "installed_version": d.installed_version,
+                                "candidate_version": d.candidate_version,
+                                "channel": d.channel,
+                                "fix": { "action": "setup_python", "allow_downgrade": true },
+                            }),
+                        )
+                        .await;
+                }
                 state_bg.fail_job(&job_id_bg, e.to_string()).await;
             }
             Err(e) => {
@@ -453,6 +1740,7 @@ async fn health(
         system_python: None,
         bundled_wheel: None,
         issue: Some("Python environment probe failed".to_string()),
+        accelerator: crate::python_env::AcceleratorStatus::default(),
     });
     let training_scripts_ready = state.repo_root.join("training").join("train_and_eval.py").is_file()
         && state.repo_root.join("training").join("export_bundle.py").is_file();
@@ -470,6 +1758,7 @@ async fn health(
         .ok()
         .map(|p| fs::canonicalize(&p).unwrap_or(p))
         .map(|p| p.display().to_string());
+    let accelerator = py_status.accelerator.clone();
     let env_json = serde_json::json!({
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
@@ -483,6 +1772,7 @@ async fn health(
         "python_missing_packages": py_status.missing_packages,
         "python_issue": py_status.issue,
         "python_venv_dir": py_status.venv_dir,
+        "accelerator": accelerator.clone(),
         "gpu_available": py_status.gpu_available,
         "gpu_name": py_status.gpu_name,
         "nvidia_gpu_detected": py_status.nvidia_gpu_detected,
@@ -522,6 +1812,7 @@ async fn health(
             "active_mcp_sessions": active_mcp_sessions,
         },
         "configured_api_key_envs": configured_api_key_envs(),
+        "accelerator": accelerator,
         "environment": env_json,
     }))
 }
@@ -713,7 +2004,7 @@ async fn mcp_http_delete(
 }
 
 /// Streamable HTTP MCP endpoint (`2025-03-26` / `2024-11-05`) sharing the exact same
-/// JSON-RPC handler, 51 tools, prompts, and onboarding instructions as stdio `motions mcp`.
+/// JSON-RPC handler, 63 tools, prompts, and onboarding instructions as stdio `motions mcp`.
 async fn mcp_http_post(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1357,6 +2648,17 @@ async fn get_index(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+/// Per-run visual/semantic state of a pipeline step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepRunState {
+    #[default]
+    Pending,
+    Working,
+    Reused,
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineStep {
     pub id: String,
@@ -1364,6 +2666,8 @@ pub struct PipelineStep {
     pub done: bool,
     pub blocked_reason: Option<String>,
     pub detail: String,
+    #[serde(default)]
+    pub run_state: StepRunState,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1386,6 +2690,74 @@ pub struct PipelineLabelCounts {
     pub accepted_test: usize,
 }
 
+/// Lifecycle phase of the current training run iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineRunPhase {
+    #[default]
+    InProgress,
+    Training,
+    Complete,
+}
+
+/// Run-iteration context exposed on `GET /api/pipeline/status` (`pipeline_status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineRunInfo {
+    pub current_number: u32,
+    pub current_id: String,
+    pub phase: PipelineRunPhase,
+    pub completed_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_run_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_run_status: Option<String>,
+    pub has_changes_since_last_run: bool,
+    #[serde(default)]
+    pub change_reasons: Vec<String>,
+    #[serde(default)]
+    pub working_steps: Vec<String>,
+    #[serde(default)]
+    pub new_videos_since_last_run: usize,
+    #[serde(default)]
+    pub new_labels_since_last_run: usize,
+}
+
+impl Default for PipelineRunInfo {
+    fn default() -> Self {
+        Self {
+            current_number: 1,
+            current_id: "run_0001".to_string(),
+            phase: PipelineRunPhase::InProgress,
+            completed_runs: 0,
+            active_run_id: None,
+            active_run_number: None,
+            latest_run_id: None,
+            latest_run_number: None,
+            latest_run_status: None,
+            has_changes_since_last_run: false,
+            change_reasons: Vec::new(),
+            working_steps: Vec::new(),
+            new_videos_since_last_run: 0,
+            new_labels_since_last_run: 0,
+        }
+    }
+}
+
+/// Live in-flight activity fed into [`compute_pipeline_status_with_activity`].
+#[derive(Debug, Clone, Default)]
+pub struct PipelineLiveActivity {
+    pub working_steps: Vec<String>,
+    pub in_flight_train_run_id: Option<String>,
+    pub next_run_id_hint: Option<String>,
+    pub new_video_unlabeled_cards: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExerciseSplitCounts {
     pub people: usize,
@@ -1398,6 +2770,53 @@ pub struct ExerciseSplitCounts {
     pub gold: usize,
 }
 
+/// Locked-test evaluation budget snapshot exposed on pipeline status and runs endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestBudgetInfo {
+    pub used: u32,
+    pub limit: u32,
+    pub fingerprint: String,
+}
+
+/// Canonical fingerprint of the frozen test set: sorted unique test person IDs and video IDs.
+pub fn compute_test_lock_fingerprint(index: &ProjectIndex) -> String {
+    let person_ids: BTreeSet<String> = index
+        .videos
+        .iter()
+        .filter(|v| v.split == Split::Test)
+        .map(|v| v.person_id.clone())
+        .collect();
+    let video_ids: BTreeSet<String> = index
+        .videos
+        .iter()
+        .filter(|v| v.split == Split::Test)
+        .map(|v| v.video_id.clone())
+        .collect();
+    let canonical = serde_json::json!({
+        "person_ids": person_ids.into_iter().collect::<Vec<_>>(),
+        "video_ids": video_ids.into_iter().collect::<Vec<_>>(),
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Computes the current locked-test evaluation budget usage for `index`.
+pub fn compute_test_budget(index: &ProjectIndex) -> TestBudgetInfo {
+    let fingerprint = compute_test_lock_fingerprint(index);
+    let used = index
+        .test_eval_counts
+        .get(&fingerprint)
+        .copied()
+        .unwrap_or(0);
+    TestBudgetInfo {
+        used,
+        limit: index.settings.max_test_evals_per_lock,
+        fingerprint,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineStatus {
     pub steps: Vec<PipelineStep>,
@@ -1408,6 +2827,10 @@ pub struct PipelineStatus {
     pub label_counts: PipelineLabelCounts,
     #[serde(default)]
     pub by_exercise: BTreeMap<String, BTreeMap<String, ExerciseSplitCounts>>,
+    #[serde(default)]
+    pub run: PipelineRunInfo,
+    #[serde(default)]
+    pub test_budget: TestBudgetInfo,
 }
 
 /// Computes deterministic Training-pipeline readiness and the exact next CLI/MCP action.
@@ -1492,6 +2915,7 @@ fn build_by_exercise_matrix(
 }
 
 /// Full pipeline status computation including 0-rep processed tracking, total cards, and calibration.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_pipeline_status_detailed(
     idx: &ProjectIndex,
     benchmark_exists: bool,
@@ -1500,6 +2924,30 @@ pub fn compute_pipeline_status_detailed(
     videos_reps_processed: usize,
     total_rep_cards: usize,
     calibration_available: bool,
+) -> PipelineStatus {
+    compute_pipeline_status_with_activity(
+        idx,
+        benchmark_exists,
+        bundle_loaded,
+        videos_with_reps_cards,
+        videos_reps_processed,
+        total_rep_cards,
+        calibration_available,
+        &PipelineLiveActivity::default(),
+    )
+}
+
+/// Run-aware pipeline status computation incorporating live jobs, leases, and new-clip cards.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pipeline_status_with_activity(
+    idx: &ProjectIndex,
+    benchmark_exists: bool,
+    bundle_loaded: bool,
+    videos_with_reps_cards: usize,
+    videos_reps_processed: usize,
+    total_rep_cards: usize,
+    calibration_available: bool,
+    activity: &PipelineLiveActivity,
 ) -> PipelineStatus {
     let seeing_model_done = idx.active_pose_model_id.as_ref().is_some_and(|aid| {
         idx.models
@@ -1566,19 +3014,197 @@ pub fn compute_pipeline_status_detailed(
         }
     }
     let accepted_label_count = accepted_only_count + gold_label_count;
-    let labels_done = if train_count > 0 && test_count > 0 {
+    let base_labels_done = if train_count > 0 && test_count > 0 {
         accepted_train >= 1 && accepted_test >= 1
     } else {
         accepted_label_count >= 1
     };
-    let trained_done = benchmark_exists;
-    let bundle_done = bundle_loaded;
+
+    // Determine run-iteration context relative to the latest completed run.
+    let latest_run = idx
+        .runs
+        .iter()
+        .max_by_key(|r| (r.created_at_ms, parse_run_number(&r.run_id).unwrap_or(0)));
+    let active_run_id = idx.active_run_id.clone();
+    let active_run_number = active_run_id.as_deref().and_then(parse_run_number);
+    let latest_run_id = latest_run.map(|r| r.run_id.clone());
+    let latest_run_number = latest_run.and_then(|r| {
+        parse_run_number(&r.run_id).or(Some(idx.runs.len() as u32))
+    });
+    let latest_run_status = latest_run.map(|r| r.status.as_str().to_string());
+
+    let mut model_changed = false;
+    let mut videos_changed = false;
+    let mut dots_changed = false;
+    let mut splits_changed = false;
+    let mut reps_changed = false;
+    let mut labels_changed = false;
+    let mut new_videos_since_last_run = 0usize;
+    let mut new_labels_since_last_run = 0usize;
+    let mut change_reasons: Vec<String> = Vec::new();
+    let has_active_work =
+        !activity.working_steps.is_empty() || activity.in_flight_train_run_id.is_some();
+
+    let starting_next_run = if let Some(lr) = latest_run {
+        let lr_ts = lr.created_at_ms;
+        let step_touched = |step_id: &str| {
+            idx.step_updated_at_ms
+                .get(step_id)
+                .is_some_and(|&ts| ts > lr_ts)
+        };
+        model_changed = (!lr.pose_model_id.is_empty()
+            && idx.active_pose_model_id.as_deref() != Some(lr.pose_model_id.as_str()))
+            || step_touched("seeing_model");
+        if model_changed {
+            change_reasons.push("seeing model changed".to_string());
+        }
+
+        new_videos_since_last_run = idx
+            .videos
+            .iter()
+            .filter(|v| v.imported_at_ms > lr_ts)
+            .count();
+        videos_changed = new_videos_since_last_run > 0
+            || idx.videos.len() != lr.videos_total
+            || step_touched("videos");
+        if new_videos_since_last_run > 0 {
+            change_reasons.push(format!(
+                "{new_videos_since_last_run} new video{}",
+                if new_videos_since_last_run == 1 { "" } else { "s" }
+            ));
+        } else if videos_changed {
+            change_reasons.push("videos updated".to_string());
+        }
+
+        dots_changed = (video_count > 0 && videos_with_dots < video_count) || step_touched("dots");
+        if step_touched("dots") {
+            change_reasons.push("re-extracted body dots".to_string());
+        }
+
+        splits_changed = !split_health.ok
+            || train_count != lr.train_videos
+            || test_count != lr.test_videos
+            || step_touched("splits");
+        if splits_changed {
+            change_reasons.push("splits updated".to_string());
+        }
+
+        reps_changed =
+            (videos_with_dots > 0 && videos_reps_processed < videos_with_dots) || step_touched("reps");
+        if step_touched("reps") {
+            change_reasons.push("rep cards regenerated".to_string());
+        }
+
+        let label_ts = |l: &RepLabel| -> u64 {
+            let sub_max = l
+                .submissions
+                .iter()
+                .map(|s| s.submitted_at_ms)
+                .max()
+                .unwrap_or(0);
+            let gold_ts = l
+                .gold_reference
+                .as_ref()
+                .map(|g| g.imported_at_ms)
+                .unwrap_or(0);
+            l.updated_at_ms
+                .unwrap_or(0)
+                .max(l.created_at_ms)
+                .max(sub_max)
+                .max(gold_ts)
+        };
+        new_labels_since_last_run = idx.labels.iter().filter(|l| label_ts(l) > lr_ts).count();
+        labels_changed = new_labels_since_last_run > 0
+            || step_touched("labels")
+            || activity.new_video_unlabeled_cards > 0;
+        if new_labels_since_last_run > 0 {
+            change_reasons.push(format!(
+                "{new_labels_since_last_run} new/updated label{}",
+                if new_labels_since_last_run == 1 { "" } else { "s" }
+            ));
+        }
+        if activity.new_video_unlabeled_cards > 0 {
+            change_reasons.push(format!(
+                "{} unlabeled rep{} on new clips",
+                activity.new_video_unlabeled_cards,
+                if activity.new_video_unlabeled_cards == 1 { "" } else { "s" }
+            ));
+        }
+
+        model_changed
+            || videos_changed
+            || dots_changed
+            || splits_changed
+            || reps_changed
+            || labels_changed
+            || has_active_work
+    } else {
+        false
+    };
+
+    let (current_id, current_number) = if let Some(lr) = latest_run {
+        if starting_next_run {
+            let latest_num = parse_run_number(&lr.run_id).unwrap_or(idx.runs.len() as u32);
+            let cid = activity
+                .in_flight_train_run_id
+                .clone()
+                .or_else(|| activity.next_run_id_hint.clone())
+                .unwrap_or_else(|| format!("run_{:04}", latest_num + 1));
+            let cnum = parse_run_number(&cid).unwrap_or(latest_num + 1);
+            (cid, cnum)
+        } else {
+            let cnum = parse_run_number(&lr.run_id).unwrap_or(idx.runs.len() as u32);
+            (lr.run_id.clone(), cnum)
+        }
+    } else {
+        let cid = activity
+            .in_flight_train_run_id
+            .clone()
+            .unwrap_or_else(|| "run_0001".to_string());
+        let cnum = parse_run_number(&cid).unwrap_or(1);
+        (cid, cnum)
+    };
+
+    if let Some(ref train_rid) = activity.in_flight_train_run_id {
+        change_reasons.push(format!("training {train_rid}"));
+    }
+    let has_changes_since_last_run = latest_run.is_some() && starting_next_run;
+
+    let is_working = |id: &str| activity.working_steps.iter().any(|s| s == id);
+    let step_state_for = |id: &str, step_done: bool, changed_since_last: bool| {
+        if is_working(id) {
+            StepRunState::Working
+        } else if !step_done {
+            StepRunState::Pending
+        } else if starting_next_run && !changed_since_last {
+            StepRunState::Reused
+        } else {
+            StepRunState::Done
+        }
+    };
+
+    let all_dots_processed = videos_with_dots > 0 && videos_reps_processed >= videos_with_dots;
+    let reps_done = all_dots_processed && total_rep_cards > 0;
+    let labels_done =
+        base_labels_done && !(starting_next_run && activity.new_video_unlabeled_cards > 0);
+    let trained_done = if starting_next_run || activity.in_flight_train_run_id.is_some() {
+        false
+    } else {
+        benchmark_exists
+    };
+    let bundle_done = if starting_next_run || activity.in_flight_train_run_id.is_some() {
+        false
+    } else {
+        bundle_loaded
+    };
 
     let mut entries: Vec<(PipelineStep, String, String, serde_json::Value, String)> =
         Vec::with_capacity(8);
+    #[allow(clippy::too_many_arguments)]
     let mut push = |id: &str,
                     title: &str,
                     done: bool,
+                    run_state: StepRunState,
                     blocked_reason: Option<String>,
                     detail: String,
                     command: &str,
@@ -1592,6 +3218,7 @@ pub fn compute_pipeline_status_detailed(
                 done,
                 blocked_reason: if done { None } else { blocked_reason },
                 detail,
+                run_state,
             },
             command.to_string(),
             mcp_tool.to_string(),
@@ -1611,6 +3238,7 @@ pub fn compute_pipeline_status_detailed(
         "seeing_model",
         "Register an active seeing (pose) model",
         seeing_model_done,
+        step_state_for("seeing_model", seeing_model_done, model_changed),
         None,
         seeing_detail,
         "motions models download movenet_lightning --wait",
@@ -1623,6 +3251,7 @@ pub fn compute_pipeline_status_detailed(
         "videos",
         "Import videos",
         videos_done,
+        step_state_for("videos", videos_done, videos_changed),
         (!videos_done).then(|| "Import at least one video before extracting dot tables.".to_string()),
         if videos_done {
             format!("{video_count} video(s) imported.")
@@ -1639,6 +3268,7 @@ pub fn compute_pipeline_status_detailed(
         "dots",
         "Extract body-dot tables",
         dots_done,
+        step_state_for("dots", dots_done, dots_changed),
         (!dots_done && !videos_done)
             .then(|| "Import at least one video first so there are dot tables to extract.".to_string()),
         format!("{videos_with_dots}/{video_count} videos have dot tables extracted."),
@@ -1668,6 +3298,7 @@ pub fn compute_pipeline_status_detailed(
         "splits",
         "Assign person-level train/val/test splits",
         splits_done,
+        step_state_for("splits", splits_done, splits_changed),
         splits_blocked,
         if split_health.ok {
             format!(
@@ -1686,8 +3317,6 @@ pub fn compute_pipeline_status_detailed(
         "Assign splits by person using the configured train/val ratios and split_seed so test people never appear in train.",
     );
 
-    let all_dots_processed = videos_with_dots > 0 && videos_reps_processed >= videos_with_dots;
-    let reps_done = all_dots_processed && total_rep_cards > 0;
     let reps_blocked = if reps_done {
         None
     } else if videos_with_dots == 0 {
@@ -1704,6 +3333,7 @@ pub fn compute_pipeline_status_detailed(
         "reps",
         "Propose rep evidence task cards",
         reps_done,
+        step_state_for("reps", reps_done, reps_changed),
         reps_blocked,
         format!(
             "{videos_with_reps_cards}/{videos_with_dots} videos with dot tables have rep cards ({videos_reps_processed}/{videos_with_dots} processed, {total_rep_cards} card(s) total)."
@@ -1719,12 +3349,19 @@ pub fn compute_pipeline_status_detailed(
         && proposed_label_count == 0
         && total_rep_cards > 0
         && (accepted_label_count + disputed_label_count) >= total_rep_cards;
+    let waiting_on_new_video_labels =
+        starting_next_run && activity.new_video_unlabeled_cards > 0 && !labels_done;
     let labels_blocked = if labels_done {
         None
     } else if !dots_done {
         Some("Extract dot tables so rep boundaries can be reviewed before labeling.".to_string())
     } else if !reps_done {
         Some("Propose rep task cards before labeling so agents can pull tasks from the queue.".to_string())
+    } else if waiting_on_new_video_labels {
+        Some(format!(
+            "{} rep card(s) on newly imported videos still need accepted/gold labels for {current_id}.",
+            activity.new_video_unlabeled_cards
+        ))
     } else if train_count > 0 && test_count > 0 {
         Some(format!(
             "Training requires at least 1 accepted or gold label in BOTH train and test splits (currently train={accepted_train}, test={accepted_test}; proposed={proposed_label_count}, disputed={disputed_label_count})."
@@ -1746,6 +3383,16 @@ pub fn compute_pipeline_status_detailed(
             serde_json::json!({ "status": "disputed" }),
             format!(
                 "No unlabeled or proposed cards remain; {disputed_label_count} label(s) are disputed. Inspect them via `labels_list` + `reps_inspect` and resolve with `label_resolve`."
+            ),
+        )
+    } else if waiting_on_new_video_labels {
+        (
+            "motions label next".to_string(),
+            "label_next_task",
+            serde_json::json!({ "model": "<your-model-name>" }),
+            format!(
+                "{} rep card(s) on newly imported videos still need accepted/gold labels before training {current_id}. Pull tasks via `label_next_task` + `label_submit` (or `label_autolabel`).",
+                activity.new_video_unlabeled_cards
             ),
         )
     } else if proposed_label_count > 0 {
@@ -1770,6 +3417,7 @@ pub fn compute_pipeline_status_detailed(
         "labels",
         "Label reps (agent queue or expert gold)",
         labels_done,
+        step_state_for("labels", labels_done, labels_changed),
         labels_blocked,
         format!(
             "{accepted_label_count} accepted/gold label(s) (train={accepted_train}, test={accepted_test}, gold={gold_label_count}, proposed={proposed_label_count}, disputed={disputed_label_count}) out of {label_count} total."
@@ -1780,42 +3428,92 @@ pub fn compute_pipeline_status_detailed(
         &label_explanation,
     );
 
+    let trained_run_state = if is_working("trained") || activity.in_flight_train_run_id.is_some() {
+        StepRunState::Working
+    } else if trained_done {
+        StepRunState::Done
+    } else {
+        StepRunState::Pending
+    };
+    let trained_detail = if trained_run_state == StepRunState::Working {
+        format!("Training {current_id} in progress...")
+    } else if starting_next_run {
+        let reasons_txt = if change_reasons.is_empty() {
+            "new changes".to_string()
+        } else {
+            change_reasons.join(", ")
+        };
+        if let Some(lr) = latest_run {
+            format!("Ready to train {current_id} (changes since {}: {reasons_txt}).", lr.run_id)
+        } else {
+            format!("Ready to train {current_id} ({reasons_txt}).")
+        }
+    } else if trained_done {
+        if let Some(lr) = latest_run {
+            format!("Latest completed run: {} ({}).", lr.run_id, idx.benchmark_report_path)
+        } else {
+            format!("Benchmark report found at {}.", idx.benchmark_report_path)
+        }
+    } else {
+        format!("Benchmark report not found at {}.", idx.benchmark_report_path)
+    };
     push(
         "trained",
         "Train and benchmark the judging model",
         trained_done,
+        trained_run_state,
         (!trained_done && !labels_done)
             .then(|| "Reach at least 1 accepted or gold label in both train and test splits before running training.".to_string()),
-        if trained_done {
-            format!("Benchmark report found at {}.", idx.benchmark_report_path)
-        } else {
-            format!(
-                "Benchmark report not found at {}.",
-                idx.benchmark_report_path
-            )
-        },
+        trained_detail,
         "motions train --wait",
         "train_start",
         serde_json::json!({ "wait": false }),
         "Run the angle-rule, supervised and JEPA/MAE training benchmark on person-level splits and export the ONNX bundle (locks the test split).",
     );
 
+    let bundle_run_state = if is_working("bundle") {
+        StepRunState::Working
+    } else if bundle_done {
+        StepRunState::Done
+    } else {
+        StepRunState::Pending
+    };
+    let bundle_detail = if starting_next_run || activity.in_flight_train_run_id.is_some() {
+        if let Some(ref aid) = active_run_id {
+            format!("Pending {current_id} (live in Testing: {aid}).")
+        } else {
+            format!("Pending {current_id}.")
+        }
+    } else if bundle_done {
+        if let Some(ref aid) = active_run_id {
+            format!("Trained ONNX judging bundle is loaded in memory (live: {aid}).")
+        } else {
+            "A trained ONNX judging bundle is loaded in memory.".to_string()
+        }
+    } else {
+        "No trained ONNX bundle is currently loaded.".to_string()
+    };
     push(
         "bundle",
         "Load the trained ONNX bundle",
         bundle_done,
+        bundle_run_state,
         (!bundle_done && !trained_done)
             .then(|| "Train and export a bundle before loading it.".to_string()),
-        if bundle_done {
-            "A trained ONNX judging bundle is loaded in memory.".to_string()
-        } else {
-            "No trained ONNX bundle is currently loaded.".to_string()
-        },
+        bundle_detail,
         "motions bundle load",
         "bundle_load",
         serde_json::json!({}),
         "Load the verified ONNX judging bundle into memory so the Testing view can evaluate movement.",
     );
+
+    let phase = if activity.in_flight_train_run_id.is_some() {
+        PipelineRunPhase::Training
+    } else if !starting_next_run && entries.iter().all(|(step, ..)| step.done) {
+        PipelineRunPhase::Complete
+    } else {
+        PipelineRunPhase::InProgress
+    };
 
     let next_action = entries
         .iter()
@@ -1844,11 +3542,35 @@ pub fn compute_pipeline_status_detailed(
             accepted_test,
         },
         by_exercise: build_by_exercise_matrix(idx, &HashMap::new()),
+        run: PipelineRunInfo {
+            current_number,
+            current_id,
+            phase,
+            completed_runs: idx.runs.len(),
+            active_run_id,
+            active_run_number,
+            latest_run_id,
+            latest_run_number,
+            latest_run_status,
+            has_changes_since_last_run,
+            change_reasons,
+            working_steps: activity.working_steps.clone(),
+            new_videos_since_last_run,
+            new_labels_since_last_run,
+        },
+        test_budget: compute_test_budget(idx),
     }
 }
 
 async fn get_pipeline_status(State(state): State<AppState>) -> Response {
-    let (idx, dot_videos) = {
+    let acc_repo = state.repo_root.clone();
+    let acc_data = state.data_dir.clone();
+    let accelerator = tokio::task::spawn_blocking(move || {
+        crate::python_env::inspect_python_env(&acc_repo, &acc_data).accelerator
+    })
+    .await
+    .unwrap_or_default();
+    let (idx, dot_videos, latest_run_ts) = {
         let idx = state.index.read().await;
         let vids: Vec<(String, bool)> = idx
             .videos
@@ -1856,8 +3578,44 @@ async fn get_pipeline_status(State(state): State<AppState>) -> Response {
             .filter(|v| v.dot_table_path.as_deref().is_some_and(|p| !p.trim().is_empty()))
             .map(|v| (v.video_id.clone(), v.reps_proposed))
             .collect();
-        (idx.clone(), vids)
+        let lr_ts = idx
+            .runs
+            .iter()
+            .max_by_key(|r| (r.created_at_ms, parse_run_number(&r.run_id).unwrap_or(0)))
+            .map(|r| r.created_at_ms);
+        (idx.clone(), vids, lr_ts)
     };
+    let mut working_steps: Vec<String> = Vec::new();
+    let mut in_flight_train_run_id: Option<String> = None;
+    {
+        let jobs = state.jobs.read().await;
+        for j in jobs.values() {
+            if j.status.is_terminal() {
+                continue;
+            }
+            if let Some(sid) = job_kind_to_step_id(&j.kind)
+                && !working_steps.iter().any(|s| s == sid)
+            {
+                working_steps.push(sid.to_string());
+            }
+            if j.kind == "train_benchmark"
+                && in_flight_train_run_id.is_none()
+            {
+                in_flight_train_run_id = j
+                    .stats
+                    .as_ref()
+                    .and_then(|s| s.get("run_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+        }
+    }
+    if !state.active_leases_snapshot().await.is_empty()
+        && !working_steps.iter().any(|s| s == "labels")
+    {
+        working_steps.push("labels".to_string());
+    }
+
     let benchmark_exists = FsPath::new(&idx.benchmark_report_path).is_file();
     let bundle_loaded = state
         .bundle_info
@@ -1865,33 +3623,75 @@ async fn get_pipeline_status(State(state): State<AppState>) -> Response {
         .expect("bundle_info mutex")
         .is_some();
     let data_dir = state.data_dir.clone();
-    let (videos_with_cards, videos_processed, total_cards, reps_by_video, calibration_available) =
-        tokio::task::spawn_blocking(move || {
-            let mut with_cards = 0usize;
-            let mut processed = 0usize;
-            for (vid, was_proposed) in &dot_videos {
-                let has_card = evidence::video_has_rep_cards(&data_dir, vid);
-                if has_card {
-                    with_cards += 1;
-                    processed += 1;
-                } else if *was_proposed {
-                    processed += 1;
-                }
-            }
-            let cards = evidence::list_task_cards(&data_dir, None).unwrap_or_default();
-            let total_cards = cards.len();
-            let mut by_video: HashMap<String, usize> = HashMap::new();
-            for c in &cards {
-                if let Some(vid) = c.get("video_id").and_then(|v| v.as_str()) {
-                    *by_video.entry(vid.to_string()).or_insert(0) += 1;
-                }
-            }
-            let cal_avail = data_dir.join("calibration_report.json").is_file();
-            (with_cards, processed, total_cards, by_video, cal_avail)
+    let runs_dir = data_dir.join("runs");
+    let next_run_id_hint = Some(next_run_id(&idx.runs, &runs_dir));
+    let new_video_ids: std::collections::HashSet<String> = latest_run_ts
+        .map(|ts| {
+            idx.videos
+                .iter()
+                .filter(|v| v.imported_at_ms > ts)
+                .map(|v| v.video_id.clone())
+                .collect()
         })
-        .await
-        .unwrap_or((0, 0, 0, HashMap::new(), false));
-    let mut status = compute_pipeline_status_detailed(
+        .unwrap_or_default();
+    let accepted_rep_ids: std::collections::HashSet<String> = idx
+        .labels
+        .iter()
+        .filter(|l| matches!(l.status, LabelStatus::Accepted | LabelStatus::Gold))
+        .filter_map(|l| l.rep_id.clone())
+        .collect();
+
+    let (
+        videos_with_cards,
+        videos_processed,
+        total_cards,
+        reps_by_video,
+        calibration_available,
+        new_video_unlabeled_cards,
+    ) = tokio::task::spawn_blocking(move || {
+        let mut with_cards = 0usize;
+        let mut processed = 0usize;
+        for (vid, was_proposed) in &dot_videos {
+            let has_card = evidence::video_has_rep_cards(&data_dir, vid);
+            if has_card {
+                with_cards += 1;
+                processed += 1;
+            } else if *was_proposed {
+                processed += 1;
+            }
+        }
+        let cards = evidence::list_task_cards(&data_dir, None).unwrap_or_default();
+        let total_cards = cards.len();
+        let mut by_video: HashMap<String, usize> = HashMap::new();
+        let mut new_unlabeled = 0usize;
+        for c in &cards {
+            let vid = c.get("video_id").and_then(|v| v.as_str());
+            if let Some(vid) = vid {
+                *by_video.entry(vid.to_string()).or_insert(0) += 1;
+                if new_video_ids.contains(vid) {
+                    let is_labeled = c
+                        .get("rep_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|rid| accepted_rep_ids.contains(rid));
+                    if !is_labeled {
+                        new_unlabeled += 1;
+                    }
+                }
+            }
+        }
+        let cal_avail = data_dir.join("calibration_report.json").is_file();
+        (with_cards, processed, total_cards, by_video, cal_avail, new_unlabeled)
+    })
+    .await
+    .unwrap_or((0, 0, 0, HashMap::new(), false, 0));
+
+    let activity = PipelineLiveActivity {
+        working_steps,
+        in_flight_train_run_id,
+        next_run_id_hint,
+        new_video_unlabeled_cards,
+    };
+    let mut status = compute_pipeline_status_with_activity(
         &idx,
         benchmark_exists,
         bundle_loaded,
@@ -1899,9 +3699,17 @@ async fn get_pipeline_status(State(state): State<AppState>) -> Response {
         videos_processed,
         total_cards,
         calibration_available,
+        &activity,
     );
     status.by_exercise = build_by_exercise_matrix(&idx, &reps_by_video);
-    Json(status).into_response()
+    let mut value = serde_json::to_value(&status).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "accelerator".to_string(),
+            serde_json::to_value(&accelerator).unwrap_or_default(),
+        );
+    }
+    Json(value).into_response()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1914,6 +3722,9 @@ struct ListVideosQuery {
     person_id: Option<String>,
     #[serde(default)]
     has_dots: Option<bool>,
+    /// Comma-separated tags; all listed tags must be present on the video (AND-match).
+    #[serde(default)]
+    tags: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -1951,6 +3762,7 @@ async fn list_videos(
     };
     let ex_filter = q.exercise_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let person_filter = q.person_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let tags_filter = labeling::parse_tags_filter(q.tags.as_deref());
     let offset = q.offset.unwrap_or(0);
 
     let idx = state.index.read().await;
@@ -1960,6 +3772,11 @@ async fn list_videos(
         .filter(|v| split_filter.is_none_or(|s| v.split == s))
         .filter(|v| ex_filter.is_none_or(|ex| v.exercise_id == ex))
         .filter(|v| person_filter.is_none_or(|p| v.person_id == p))
+        .filter(|v| {
+            tags_filter
+                .iter()
+                .all(|tag| v.tags.iter().any(|vt| vt == tag))
+        })
         .filter(|v| {
             q.has_dots.is_none_or(|want| {
                 let present = v
@@ -2090,8 +3907,10 @@ async fn import_video_shared(
         commercial_ok: extra.commercial_ok,
         camera_view: extra.camera_view,
         reps_proposed: false,
+        tags: Vec::new(),
     };
     idx.videos.push(entry.clone());
+    idx.mark_step_updated("videos");
     if let Err(err) = idx.save_atomic(&state.index_path) {
         return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
     }
@@ -2537,10 +4356,12 @@ async fn upload_video(State(state): State<AppState>, mut multipart: Multipart) -
         commercial_ok: None,
         camera_view: None,
         reps_proposed: false,
+        tags: Vec::new(),
     };
 
     let mut idx = state.index.write().await;
     idx.videos.push(entry.clone());
+    idx.mark_step_updated("videos");
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -2643,6 +4464,187 @@ async fn import_testing_video(
     (StatusCode::CREATED, Json(entry)).into_response()
 }
 
+fn cant_tell_code_faults(
+    rubric: &rubrics::Rubric,
+    reason: &str,
+) -> Vec<CodeFaultEvaluation> {
+    rubric
+        .faults
+        .iter()
+        .filter(|f| f.decided_by == FaultDecider::Code)
+        .map(|f| CodeFaultEvaluation {
+            fault_id: f.id.clone(),
+            decided_by: FaultDecider::Code,
+            verdict: Verdict::CantTell,
+            metric: f
+                .code_rule
+                .as_ref()
+                .map(|r| r.metric.clone())
+                .unwrap_or_default(),
+            measured_value: None,
+            threshold: f
+                .code_rule
+                .as_ref()
+                .map(|r| r.threshold)
+                .or_else(|| f.reference_rule.as_ref().map(|r| r.threshold_pct)),
+            reason: reason.to_string(),
+            deviations: Vec::new(),
+        })
+        .collect()
+}
+
+fn nearest_frame_for_ts(frames: &[DotTableFrame], ts_ms: u64) -> u64 {
+    frames
+        .iter()
+        .min_by_key(|f| (f.timestamp_ms.abs_diff(ts_ms), f.frame_index))
+        .map(|f| f.frame_index)
+        .unwrap_or(0)
+}
+
+/// Computes deterministic live `code_rule` fault evaluations over a rolling window
+/// using the layered exercise profile/rubric plus the recent raw dot-table frames.
+/// Metrics that cannot be measured from the window yield `cant_tell` honestly.
+#[allow(clippy::too_many_arguments)]
+fn compute_live_rubric_code_faults(
+    profile: Option<&ExerciseProfile>,
+    exercise_id: &str,
+    frames: &[DotTableFrame],
+    start_ms: u64,
+    end_ms: u64,
+    skeleton: SkeletonId,
+    min_keypoint_score: f32,
+    reference_profile: Option<&BTreeMap<String, f32>>,
+) -> Vec<CodeFaultEvaluation> {
+    let Some(profile) = profile else {
+        return Vec::new();
+    };
+    let rubric = profile.to_rubric();
+    if !rubric.faults.iter().any(|f| f.decided_by == FaultDecider::Code) {
+        return Vec::new();
+    }
+    let selected: Vec<DotTableFrame> = frames
+        .iter()
+        .filter(|f| f.timestamp_ms >= start_ms && f.timestamp_ms <= end_ms)
+        .cloned()
+        .collect();
+    let mut window_frames = if selected.is_empty() {
+        frames.to_vec()
+    } else {
+        selected
+    };
+    if window_frames.is_empty() {
+        return cant_tell_code_faults(
+            &rubric,
+            "Rolling window has no pose frames yet, so this code rule cannot be measured.",
+        );
+    }
+    window_frames.sort_by_key(|f| (f.timestamp_ms, f.frame_index));
+    let actual_start = start_ms.min(window_frames.first().map(|f| f.timestamp_ms).unwrap_or(start_ms));
+    let actual_end = end_ms.max(window_frames.last().map(|f| f.timestamp_ms).unwrap_or(end_ms));
+    if actual_end <= actual_start {
+        return cant_tell_code_faults(
+            &rubric,
+            "Rolling window duration is zero, so this code rule cannot be measured.",
+        );
+    }
+    let joint_names: Vec<String> = skeleton
+        .joint_names()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let table = DotTable {
+        header: DotTableHeader {
+            video_id: "live_window".to_string(),
+            person_id: "live".to_string(),
+            source_fps: 1.0,
+            width: 640,
+            height: 480,
+            duration_ms: actual_end.saturating_sub(actual_start),
+            skeleton_id: skeleton,
+            joint_names,
+            coordinate_space: CoordinateSpace::Pixels,
+            pose_model_id: "live".to_string(),
+            pose_model_version: "live".to_string(),
+            pose_model_sha256: "0".repeat(64),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
+        },
+        frames: window_frames,
+    };
+    let signal = profile_primary_signal(profile)
+        .or_else(|| evidence::starter_signal_spec_for(exercise_id))
+        .unwrap_or(SignalSpec::TorsoTilt);
+    let smoothing_window = profile_smoothing_window(Some(profile));
+    let primary_stats = compute_signal_stats_in_range(
+        &table,
+        &signal,
+        actual_start,
+        actual_end,
+        smoothing_window,
+        min_keypoint_score,
+    );
+    let (primary_min, primary_max) = match &primary_stats {
+        Some(stats) => (stats.min, stats.max),
+        None => (f32::NAN, f32::NAN),
+    };
+    let peak_ms = actual_start + (actual_end - actual_start) / 2;
+    let segment = RepSegment {
+        index: 0,
+        start_ms: actual_start,
+        peak_ms,
+        end_ms: actual_end,
+        start_frame: nearest_frame_for_ts(&table.frames, actual_start),
+        peak_frame: nearest_frame_for_ts(&table.frames, peak_ms),
+        end_frame: nearest_frame_for_ts(&table.frames, actual_end),
+        primary_signal: signal.name(),
+        primary_min_deg: primary_min,
+        primary_max_deg: primary_max,
+    };
+    let metrics = compute_rep_metrics_for_signal(&table, &segment, &signal, min_keypoint_score);
+    let mut signal_stats: BTreeMap<String, SignalStats> = BTreeMap::new();
+    if let Some(stats) = primary_stats {
+        signal_stats.insert("primary".to_string(), stats);
+    }
+    for (name, spec) in &profile.signals {
+        if let Some(stats) = compute_signal_stats_in_range(
+            &table,
+            spec,
+            actual_start,
+            actual_end,
+            smoothing_window,
+            min_keypoint_score,
+        ) {
+            signal_stats.insert(name.clone(), stats);
+        }
+    }
+    let segment_profile =
+        compute_segment_pose_profile(&table, actual_start, actual_end, min_keypoint_score);
+    rubrics::evaluate_code_faults_full(
+        &rubric,
+        &segment,
+        &metrics,
+        &signal_stats,
+        reference_profile,
+        Some(&segment_profile),
+    )
+}
+
+fn attach_rubric_code_faults(
+    output: serde_json::Value,
+    faults: Vec<CodeFaultEvaluation>,
+) -> serde_json::Value {
+    let mut value = output;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "rubric_code_faults".to_string(),
+            serde_json::to_value(faults).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    value
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct EvaluateTestingVideoRequest {
     #[serde(default)]
@@ -2665,13 +4667,15 @@ async fn evaluate_testing_video(
         }
     };
 
-    let (entry, default_engine, bridge_cfg) = {
+    let (entry, default_engine, bridge_cfg, min_score, all_videos) = {
         let idx = state.index.read().await;
         let found = idx.testing_videos.iter().find(|v| v.video_id == id).cloned();
         (
             found,
             idx.settings.default_judging_engine.clone(),
             idx.settings.bridge.clone(),
+            idx.settings.bridge.min_keypoint_score,
+            idx.videos.clone(),
         )
     };
     let Some(entry) = entry else {
@@ -2685,12 +4689,6 @@ async fn evaluate_testing_video(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_engine.as_str())
         .to_ascii_lowercase();
-    if engine != "onnx" && engine != "baseline" {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            format!("invalid engine '{engine}' (expected 'onnx' or 'baseline')"),
-        );
-    }
 
     let exercise_id_str = req
         .exercise_id
@@ -2699,7 +4697,10 @@ async fn evaluate_testing_video(
         .filter(|s| !s.is_empty())
         .unwrap_or(entry.exercise_id.as_str())
         .to_string();
-    let exercise = parse_exercise(&exercise_id_str);
+    let baseline_exercise = match validate_evaluation_exercise(&engine, &exercise_id_str) {
+        Ok(ex) => ex,
+        Err((status, msg)) => return json_err(status, msg),
+    };
 
     let Some(dot_path_str) = entry.dot_table_path.clone() else {
         return json_err(
@@ -2714,13 +4715,50 @@ async fn evaluate_testing_video(
             "Dot table file is missing on disk for this testing video. Re-run testing extract.",
         );
     }
+    let profile = match load_layered_profile(&state, &exercise_id_str).await {
+        Ok(p) => p.map(|(profile, _)| profile),
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to load profile '{exercise_id_str}': {e}"),
+            );
+        }
+    };
 
     let judging = std::sync::Arc::clone(&state.judging);
     let video_id = entry.video_id.clone();
+    let exercise_id_for_faults = exercise_id_str.clone();
+    let engine_for_faults = engine.clone();
+    let needs_reference_profile = profile
+        .as_ref()
+        .is_some_and(|p| p.faults.iter().any(|f| f.reference_rule.is_some()));
+    let reference_profile = if needs_reference_profile {
+        let videos_for_refs = all_videos.clone();
+        let ex_for_refs = exercise_id_str.clone();
+        let profile_for_refs = profile.clone();
+        tokio::task::spawn_blocking(move || {
+            evidence::compute_reference_pose_profile(
+                &videos_for_refs,
+                &ex_for_refs,
+                None,
+                profile_for_refs.as_ref(),
+                min_score,
+                &RepFinderConfig::default(),
+            )
+            .ok()
+            .flatten()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let eval_res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, (StatusCode, String)> {
         let table = read_dot_table(&dot_path)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed reading dot table: {e}")))?;
         let total_frames = table.frames.len();
+        let window_duration_ms = bridge_cfg.window.duration_ms;
         let mut buffer = BridgeBuffer::new(
             table.header.width,
             table.header.height,
@@ -2737,6 +4775,7 @@ async fn evaluate_testing_video(
         let mut joint_feedback_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut last_phase: Option<String> = None;
         let mut last_evaluation: Option<serde_json::Value> = None;
+        let mut last_named_faults: Option<serde_json::Value> = None;
 
         if engine == "onnx" {
             let mut guard = judging.lock().expect("judging mutex");
@@ -2747,11 +4786,11 @@ async fn evaluate_testing_video(
                 ));
             };
             backend.reset_counters();
-            for frame in table.frames {
+            for frame in table.frames.iter().cloned() {
                 buffer.push(frame);
                 if let Some(window) = buffer.build_latest(None) {
                     let out = backend
-                        .evaluate_window(exercise, &window)
+                        .evaluate_window(&exercise_id_str, &window)
                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                     evaluated_windows += 1;
                     max_rep_count = max_rep_count.max(out.rep_count);
@@ -2767,12 +4806,17 @@ async fn evaluate_testing_video(
                         *joint_feedback_counts.entry(fb.joint_name.clone()).or_insert(0) += 1;
                     }
                     last_phase = Some(out.phase_label.clone());
+                    if !out.named_faults.is_empty() {
+                        last_named_faults = serde_json::to_value(&out.named_faults).ok();
+                    }
                     last_evaluation = serde_json::to_value(&out).ok();
                 }
             }
         } else {
+            let exercise = baseline_exercise
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "baseline engine requires a starter exercise".to_string()))?;
             let mut eval = AngleRuleEvaluator::new(exercise);
-            for frame in table.frames {
+            for frame in table.frames.iter().cloned() {
                 buffer.push(frame);
                 if let Some(window) = buffer.build_latest(None) {
                     let out = eval.evaluate_window(&window);
@@ -2803,11 +4847,23 @@ async fn evaluate_testing_video(
             let max = quality_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             (Some(sum / quality_scores.len() as f32), Some(min), Some(max))
         };
+        let last_ts = table.frames.last().map(|f| f.timestamp_ms).unwrap_or(0);
+        let rolling_start = last_ts.saturating_sub(window_duration_ms);
+        let rubric_code_faults = compute_live_rubric_code_faults(
+            profile.as_ref(),
+            &exercise_id_for_faults,
+            &table.frames,
+            rolling_start,
+            last_ts,
+            table.header.skeleton_id,
+            min_score,
+            reference_profile.as_ref(),
+        );
 
-        Ok(serde_json::json!({
+        let mut summary = serde_json::json!({
             "video_id": video_id,
             "exercise_id": exercise_id_str,
-            "engine": engine,
+            "engine": engine_for_faults,
             "total_frames": total_frames,
             "evaluated_windows": evaluated_windows,
             "rep_count": max_rep_count,
@@ -2819,7 +4875,14 @@ async fn evaluate_testing_video(
             "last_phase": last_phase,
             "joint_feedback_counts": joint_feedback_counts,
             "last_evaluation": last_evaluation,
-        }))
+            "rubric_code_faults": rubric_code_faults,
+        });
+        if let Some(named) = last_named_faults
+            && let Some(obj) = summary.as_object_mut()
+        {
+            obj.insert("named_faults".to_string(), named);
+        }
+        Ok(summary)
     })
     .await;
 
@@ -3169,6 +5232,8 @@ struct UpdateVideoRequest {
     licence: Option<String>,
     #[serde(default)]
     commercial_ok: Option<bool>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
 }
 
 async fn update_video(
@@ -3184,6 +5249,42 @@ async fn update_video(
     } else {
         None
     };
+    let normalized_tags = if let Some(raw_tags) = req.tags.as_ref() {
+        match profiles::normalize_and_validate_tags(raw_tags) {
+            Ok(t) => Some(t),
+            Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+        }
+    } else {
+        None
+    };
+    if let Some(tags) = normalized_tags.as_ref() {
+        let effective_exercise = {
+            let idx = state.index.read().await;
+            let Some(video) = idx.videos.iter().find(|v| v.video_id == id) else {
+                return json_err(StatusCode::NOT_FOUND, "video not found");
+            };
+            req.exercise_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| video.exercise_id.clone())
+        };
+        match load_layered_profile(&state, &effective_exercise).await {
+            Ok(Some((profile, _))) => {
+                if let Err(msg) = profiles::validate_tags_against_profile(&profile, tags) {
+                    return json_err(StatusCode::BAD_REQUEST, msg);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load profile '{effective_exercise}': {e}"),
+                );
+            }
+        }
+    }
 
     let mut idx = state.index.write().await;
     let locked = idx.test_split_locked;
@@ -3216,7 +5317,11 @@ async fn update_video(
         }
         video.exercise_id = ex.trim().to_string();
     }
+    let mut split_changed = false;
     if let Some(s) = req.split {
+        if video.split != s {
+            split_changed = true;
+        }
         video.split = s;
     }
     if let Some(r) = req.is_reference {
@@ -3234,7 +5339,14 @@ async fn update_video(
     if let Some(ok) = req.commercial_ok {
         video.commercial_ok = Some(ok);
     }
+    if let Some(tags) = normalized_tags {
+        video.tags = tags;
+    }
     let updated = video.clone();
+    idx.mark_step_updated("videos");
+    if split_changed {
+        idx.mark_step_updated("splits");
+    }
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -3261,6 +5373,7 @@ async fn delete_video(State(state): State<AppState>, Path(id): Path<String>) -> 
         let before_labels = idx.labels.len();
         idx.labels.retain(|l| l.video_id != id);
         let removed_labels = before_labels - idx.labels.len();
+        idx.mark_step_updated("videos");
         if let Err(e) = idx.save_atomic(&state.index_path) {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
@@ -3526,6 +5639,7 @@ async fn auto_assign_splits(
     }
 
     let health = idx.split_health();
+    idx.mark_step_updated("splits");
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -3565,8 +5679,17 @@ struct CreateLabelRequest {
     quality: String,
     #[serde(default)]
     fault_joints: Vec<String>,
+    /// Optional per-fault verdicts (same shape agents submit). When present, these take
+    /// precedence over `fault_joints`: they are validated against the exercise rubric,
+    /// stored on `label.fault_verdicts`, and `fault_joints` is derived from them.
+    #[serde(default)]
+    fault_verdicts: Option<Vec<crate::state::FaultVerdict>>,
     #[serde(default)]
     notes: String,
+    /// Optional direct-create status (`"proposed"` or `"accepted"`). Omitted defaults
+    /// to `accepted` for humans and `proposed` for `agent:*` callers.
+    #[serde(default)]
+    status: Option<String>,
 }
 
 async fn create_label(
@@ -3580,6 +5703,9 @@ async fn create_label(
     if req.end_ms <= req.start_ms {
         return json_err(StatusCode::BAD_REQUEST, "end_ms must be > start_ms");
     }
+    if req.quality != "good" && req.quality != "needs_work" {
+        return json_err(StatusCode::BAD_REQUEST, "quality must be 'good' or 'needs_work'");
+    }
     let actor = headers
         .get("x-motions-actor")
         .and_then(|v| v.to_str().ok())
@@ -3587,12 +5713,46 @@ async fn create_label(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let is_agent = actor.as_deref().is_some_and(|a| a.starts_with("agent:"));
-    let mut idx = state.index.write().await;
-    let video_meta = idx
-        .videos
-        .iter()
-        .find(|v| v.video_id == req.video_id)
-        .map(|v| (v.person_id.clone(), v.exercise_id.clone()));
+    let status = match req
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => {
+            if is_agent {
+                LabelStatus::Proposed
+            } else {
+                LabelStatus::Accepted
+            }
+        }
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "proposed" => LabelStatus::Proposed,
+            "accepted" => LabelStatus::Accepted,
+            "gold" => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "use label_import_gold for gold labels",
+                );
+            }
+            other => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "invalid status '{other}' (expected 'proposed' or 'accepted'; use label_import_gold for gold labels)"
+                    ),
+                );
+            }
+        },
+    };
+    // Resolve person/exercise from video metadata without holding the index lock across awaits.
+    let video_meta = {
+        let idx = state.index.read().await;
+        idx.videos
+            .iter()
+            .find(|v| v.video_id == req.video_id)
+            .map(|v| (v.person_id.clone(), v.exercise_id.clone()))
+    };
     let person_id = if !req.person_id.trim().is_empty() {
         req.person_id.trim().to_string()
     } else if let Some((p, _)) = &video_meta {
@@ -3607,6 +5767,84 @@ async fn create_label(
     } else {
         return json_err(StatusCode::BAD_REQUEST, "exercise_id is required (video_id not found to auto-fill)");
     };
+
+    // Rubric-based per-fault verdicts (ADR-034 Phase A). Non-empty `fault_verdicts` require a
+    // rubric for `exercise_id`, known non-duplicate `fault_id`s, and no `code`-fault votes from
+    // agents. Humans may override any rubric fault. Quality-only labels (no `fault_verdicts`) are
+    // allowed for any `exercise_id`, including poses without a rubric.
+    let rubric = match labeling::load_rubric_for(&state, &exercise_id).await {
+        Ok(r) => r,
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to load rubric for '{exercise_id}': {e}"),
+            );
+        }
+    };
+    let rubric_version = rubric.as_ref().map(|r| r.rubric_version.clone());
+    let mut fault_verdicts: Vec<crate::state::FaultVerdict> = Vec::new();
+    if let Some(fvs) = req.fault_verdicts.filter(|v| !v.is_empty()) {
+        let Some(r) = &rubric else {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "no rubric for exercise '{exercise_id}'; omit fault_verdicts or add rubrics/{exercise_id}.json"
+                ),
+            );
+        };
+        let fault_map: BTreeMap<&str, &rubrics::RubricFault> =
+            r.faults.iter().map(|f| (f.id.as_str(), f)).collect();
+        let mut seen = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(fvs.len());
+        for mut fv in fvs {
+            fv.fault_id = fv.fault_id.trim().to_string();
+            if fv.fault_id.is_empty()
+                || !fv.confidence.is_finite()
+                || !(0.0..=1.0).contains(&fv.confidence)
+            {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "invalid fault_verdicts entry: fault_id must be non-empty and confidence in 0..=1 (fault '{}')",
+                        fv.fault_id
+                    ),
+                );
+            }
+            if !seen.insert(fv.fault_id.clone()) {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("duplicate fault_id '{}' in fault_verdicts", fv.fault_id),
+                );
+            }
+            let Some(rf) = fault_map.get(fv.fault_id.as_str()) else {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "unknown fault_id '{}' for exercise '{}' rubric",
+                        fv.fault_id, exercise_id
+                    ),
+                );
+            };
+            if is_agent && rf.decided_by == crate::state::FaultDecider::Code {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "fault '{}' is decided by code and cannot be voted on by agents",
+                        fv.fault_id
+                    ),
+                );
+            }
+            fv.decided_by = rf.decided_by;
+            normalized.push(fv);
+        }
+        fault_verdicts = normalized;
+    }
+    let fault_joints = if !fault_verdicts.is_empty() {
+        labeling::fault_joints_from_verdicts(&fault_verdicts)
+    } else {
+        req.fault_joints
+    };
+
     let label = RepLabel {
         label_id: format!("lbl_{}", now_ms()),
         video_id: req.video_id,
@@ -3615,24 +5853,128 @@ async fn create_label(
         start_ms: req.start_ms,
         end_ms: req.end_ms,
         quality: req.quality,
-        fault_joints: req.fault_joints,
+        fault_joints,
         notes: req.notes,
         created_at_ms: now_ms(),
         rep_id: None,
-        status: LabelStatus::Accepted,
+        status,
         source: if is_agent { LabelSource::Agent } else { LabelSource::Human },
-        rubric_version: None,
+        rubric_version,
         card_sha256: None,
-        fault_verdicts: Vec::new(),
+        fault_verdicts,
         submissions: Vec::new(),
         gold_reference: None,
         resolved_by: is_agent.then_some(actor).flatten(),
+        updated_at_ms: Some(now_ms()),
+        tags: Vec::new(),
     };
+    let mut idx = state.index.write().await;
     idx.labels.push(label.clone());
+    idx.mark_step_updated("labels");
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     (StatusCode::CREATED, Json(label)).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LabelTagsRequest {
+    #[serde(default)]
+    add: Option<Vec<String>>,
+    #[serde(default)]
+    remove: Option<Vec<String>>,
+    #[serde(default)]
+    set: Option<Vec<String>>,
+}
+
+/// `PATCH /api/labels/{id}/tags` — add, remove, or replace a label's tags only.
+/// Rejects mixing `set` with `add`/`remove`; enforces tag grammar and profile `tag_fields`.
+async fn update_label_tags(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: LabelTagsRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid label tags request body: {e}"),
+            );
+        }
+    };
+    let add_raw = req.add.unwrap_or_default();
+    let remove_raw = req.remove.unwrap_or_default();
+    let set_raw = req.set;
+    if set_raw.is_some() && (!add_raw.is_empty() || !remove_raw.is_empty()) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "cannot mix 'set' with 'add' or 'remove' in the same request",
+        );
+    }
+    let set_norm = match set_raw {
+        Some(list) => match profiles::normalize_and_validate_tags(&list) {
+            Ok(t) => Some(t),
+            Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
+    };
+    let add_norm = match profiles::normalize_and_validate_tags(&add_raw) {
+        Ok(t) => t,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
+    let remove_norm = match profiles::normalize_and_validate_tags(&remove_raw) {
+        Ok(t) => t,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let (exercise_id, existing_tags) = {
+        let idx = state.index.read().await;
+        let Some(label) = idx.labels.iter().find(|l| l.label_id == id) else {
+            return json_err(StatusCode::NOT_FOUND, "label not found");
+        };
+        (label.exercise_id.clone(), label.tags.clone())
+    };
+    let final_tags = if let Some(set_tags) = set_norm {
+        set_tags
+    } else {
+        let mut cur = existing_tags;
+        if !remove_norm.is_empty() {
+            cur.retain(|tag| !remove_norm.iter().any(|r| r == tag));
+        }
+        cur.extend(add_norm);
+        match profiles::normalize_and_validate_tags(&cur) {
+            Ok(t) => t,
+            Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+        }
+    };
+    match load_layered_profile(&state, &exercise_id).await {
+        Ok(Some((profile, _))) => {
+            if let Err(msg) = profiles::validate_tags_against_profile(&profile, &final_tags) {
+                return json_err(StatusCode::BAD_REQUEST, msg);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to load profile '{exercise_id}': {e}"),
+            );
+        }
+    }
+
+    let mut idx = state.index.write().await;
+    let Some(label) = idx.labels.iter_mut().find(|l| l.label_id == id) else {
+        return json_err(StatusCode::NOT_FOUND, "label not found");
+    };
+    label.tags = final_tags;
+    label.updated_at_ms = Some(now_ms());
+    let updated = label.clone();
+    idx.mark_step_updated("labels");
+    if let Err(e) = idx.save_atomic(&state.index_path) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(updated).into_response()
 }
 
 async fn delete_label(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -3642,10 +5984,97 @@ async fn delete_label(State(state): State<AppState>, Path(id): Path<String>) -> 
     if idx.labels.len() == before {
         return json_err(StatusCode::NOT_FOUND, "label not found");
     }
+    idx.mark_step_updated("labels");
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     Json(serde_json::json!({ "deleted": id })).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SaveMethodRequest {
+    #[serde(default)]
+    train_py: String,
+    #[serde(default)]
+    export_py: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    packages: Vec<String>,
+}
+
+fn resolve_methods_python(state: &AppState) -> PathBuf {
+    let resolved = resolve_training_python(&state.repo_root, &state.data_dir);
+    if resolved.is_file() {
+        resolved
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
+async fn api_list_methods(State(state): State<AppState>) -> Response {
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::methods::list_methods(&data_dir)).await {
+        Ok(methods) => Json(serde_json::json!({ "methods": methods })).into_response(),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("method listing task failed: {e}"),
+        ),
+    }
+}
+
+async fn api_get_method(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    let data_dir = state.data_dir.clone();
+    let res =
+        tokio::task::spawn_blocking(move || crate::methods::load_method(&data_dir, &name)).await;
+    match res {
+        Ok(Ok(Some(detail))) => Json(detail).into_response(),
+        Ok(Ok(None)) => json_err(StatusCode::NOT_FOUND, "method not found"),
+        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("method load task failed: {e}"),
+        ),
+    }
+}
+
+async fn api_put_method(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<SaveMethodRequest>,
+) -> Response {
+    let actor = headers
+        .get("x-motions-actor")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ui")
+        .to_string();
+    let python_bin = resolve_methods_python(&state);
+    let data_dir = state.data_dir.clone();
+    let description = req.description.unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::methods::save_method_atomic(
+            &data_dir,
+            &python_bin,
+            &name,
+            &req.train_py,
+            &req.export_py,
+            &description,
+            &req.packages,
+            &actor,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(metadata)) => Json(serde_json::json!({ "metadata": metadata })).into_response(),
+        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("method save task failed: {e}"),
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3690,6 +6119,59 @@ struct RegisterModelRequest {
     output_format: Option<OneStageFormat>,
     #[serde(default)]
     input_size: Option<Vec<usize>>,
+    #[serde(default)]
+    joint_map: Option<BTreeMap<String, usize>>,
+    #[serde(default)]
+    source_keypoint_count: Option<usize>,
+}
+
+fn validate_model_joint_map(
+    skeleton_id: SkeletonId,
+    joint_map: &BTreeMap<String, usize>,
+    source_keypoint_count: Option<usize>,
+) -> Result<(), String> {
+    let joint_names = skeleton_id.joint_names();
+    let bad_keys: Vec<&str> = joint_map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !joint_names.contains(k))
+        .collect();
+    if !bad_keys.is_empty() {
+        return Err(format!(
+            "joint_map contains unknown joint name(s) for skeleton {:?}: {}",
+            skeleton_id,
+            bad_keys.join(", ")
+        ));
+    }
+    let anchors = ["left_shoulder", "right_shoulder", "left_hip", "right_hip"];
+    let missing: Vec<&str> = anchors
+        .iter()
+        .copied()
+        .filter(|a| !joint_map.contains_key(*a))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "joint_map is missing required core bridge anchor joint(s): {}",
+            missing.join(", ")
+        ));
+    }
+    if let Some(k) = source_keypoint_count {
+        if k == 0 {
+            return Err("source_keypoint_count must be >= 1".to_string());
+        }
+        let bad_indices: Vec<String> = joint_map
+            .iter()
+            .filter(|(_, idx)| **idx >= k)
+            .map(|(joint, idx)| format!("{joint}={idx}"))
+            .collect();
+        if !bad_indices.is_empty() {
+            return Err(format!(
+                "joint_map source index out of range for source_keypoint_count {k}: {}",
+                bad_indices.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn register_model(
@@ -3703,6 +6185,11 @@ async fn register_model(
             StatusCode::BAD_REQUEST,
             "input_size must be a 4-element array of positive integers (e.g. [1, 192, 192, 3] or [1, 3, 256, 256])",
         );
+    }
+    if let Some(map) = &req.joint_map
+        && let Err(msg) = validate_model_joint_map(req.skeleton_id, map, req.source_keypoint_count)
+    {
+        return json_err(StatusCode::BAD_REQUEST, msg);
     }
     let path = PathBuf::from(req.local_path.trim());
     let actual_sha = match AppState::register_local_model_sha(&path) {
@@ -3742,12 +6229,15 @@ async fn register_model(
         sha256: Some(actual_sha),
         input_size: resolved_input_size,
         output_format: req.output_format.unwrap_or(OneStageFormat::SimpleKeypoints),
+        joint_map: req.joint_map,
+        source_keypoint_count: req.source_keypoint_count,
         notes: "Locally registered ONNX pose model (SHA-256 verified).".into(),
     };
     let mut idx = state.index.write().await;
     idx.models.retain(|m| m.model_id != req.model_id);
     idx.models.push(entry.clone());
     idx.active_pose_model_id = Some(req.model_id);
+    idx.mark_step_updated("seeing_model");
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -3818,6 +6308,8 @@ async fn start_download_model_job(
                 sha256: Some(spec_bg.sha256.clone()),
                 input_size: spec_bg.input_size.clone(),
                 output_format: spec_bg.output_format,
+                joint_map: None,
+                source_keypoint_count: None,
                 notes: spec_bg.description.clone(),
             };
             {
@@ -3834,6 +6326,7 @@ async fn start_download_model_job(
                 idx.models.push(entry);
                 if active_missing {
                     idx.active_pose_model_id = Some(spec_bg.model_id.clone());
+                    idx.mark_step_updated("seeing_model");
                 }
                 if let Err(e) = idx.save_atomic(&state_bg.index_path) {
                     state_bg.fail_job(&job_id_bg, e.to_string()).await;
@@ -3968,6 +6461,8 @@ async fn start_download_model_job(
                     sha256: Some(actual_sha.clone()),
                     input_size: spec_bg.input_size.clone(),
                     output_format: spec_bg.output_format,
+                    joint_map: None,
+                    source_keypoint_count: None,
                     notes: spec_bg.description.clone(),
                 };
                 {
@@ -3984,6 +6479,7 @@ async fn start_download_model_job(
                     idx.models.push(entry);
                     if active_missing {
                         idx.active_pose_model_id = Some(spec_bg.model_id.clone());
+                        idx.mark_step_updated("seeing_model");
                     }
                     if let Err(e) = idx.save_atomic(&state_bg.index_path) {
                         state_bg.fail_job(&job_id_bg, e.to_string()).await;
@@ -4061,6 +6557,7 @@ async fn set_active_model(
         );
     }
     idx.active_pose_model_id = Some(req.model_id.clone());
+    idx.mark_step_updated("seeing_model");
     if let Err(e) = idx.save_atomic(&state.index_path) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -4205,17 +6702,58 @@ struct ExtractJobRequest {
     #[serde(default)]
     pose_model_path: Option<String>,
     #[serde(default)]
+    pose_model_id: Option<String>,
+    #[serde(default)]
     skip_existing: bool,
+    #[serde(default)]
+    reextract_mismatched: bool,
+}
+
+/// Reads a dot table's header `pose_model_sha256` from disk without needing the full frames.
+fn read_dot_table_pose_sha(path: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct HeaderSha {
+        #[serde(default)]
+        pose_model_sha256: String,
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        header: HeaderSha,
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let env: Envelope = serde_json::from_str(&raw).ok()?;
+    let sha = env.header.pose_model_sha256.trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
 }
 
 async fn start_extract_job(
     State(state): State<AppState>,
     Json(req): Json<ExtractJobRequest>,
 ) -> Response {
-    let (all_targets, missing_ids, tracker_cfg, active_model): (
+    let requested_pose_model_id = req
+        .pose_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let override_path = req
+        .pose_model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if requested_pose_model_id.is_some() && override_path.is_some() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "pose_model_id and pose_model_path are mutually exclusive; pass only one",
+        );
+    }
+
+    let (all_targets, missing_ids, tracker_cfg, active_model, requested_model): (
         Vec<VideoEntry>,
         Vec<String>,
         motions_core::TrackerConfig,
+        Option<ModelEntry>,
         Option<ModelEntry>,
     ) = {
         let idx = state.index.read().await;
@@ -4234,7 +6772,10 @@ async fn start_extract_job(
         let reg = idx.active_pose_model_id.as_ref().and_then(|aid| {
             idx.models.iter().find(|m| &m.model_id == aid).cloned()
         });
-        (list, missing, idx.settings.tracker, reg)
+        let requested = requested_pose_model_id.as_ref().and_then(|mid| {
+            idx.models.iter().find(|m| &m.model_id == mid).cloned()
+        });
+        (list, missing, idx.settings.tracker, reg, requested)
     };
 
     if !missing_ids.is_empty() {
@@ -4252,38 +6793,27 @@ async fn start_extract_job(
             "No imported videos found to extract. Import a local video first.",
         );
     }
+    let using_pose_model_id = requested_pose_model_id.is_some();
+    if using_pose_model_id && requested_model.is_none() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Unknown pose_model_id '{}'. Register or register one via models_list first.",
+                requested_pose_model_id.as_deref().unwrap_or("")
+            ),
+        );
+    }
 
-    let skipped_existing: usize;
-    let targets: Vec<VideoEntry> = if req.skip_existing {
-        let mut kept = Vec::new();
-        let mut skipped = 0usize;
-        for v in all_targets {
-            if v.dot_table_path
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty() && FsPath::new(p).is_file())
-            {
-                skipped += 1;
-            } else {
-                kept.push(v);
-            }
-        }
-        skipped_existing = skipped;
-        kept
+    let model_path_opt = if using_pose_model_id {
+        requested_model
+            .as_ref()
+            .and_then(|m| m.local_path.clone())
+            .filter(|p| !p.trim().is_empty())
     } else {
-        skipped_existing = 0;
-        all_targets
+        override_path
+            .clone()
+            .or_else(|| active_model.as_ref().and_then(|m| m.local_path.clone()))
     };
-
-    let override_path = req
-        .pose_model_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let model_path_opt = override_path
-        .clone()
-        .or_else(|| active_model.as_ref().and_then(|m| m.local_path.clone()));
-
     let Some(model_path_str) = model_path_opt else {
         return json_err(
             StatusCode::BAD_REQUEST,
@@ -4297,14 +6827,20 @@ async fn start_extract_job(
         );
     }
 
-    let using_different_override = override_path.as_deref().is_some_and(|ov| {
-        active_model
-            .as_ref()
-            .and_then(|m| m.local_path.as_deref())
-            != Some(ov)
-    });
+    let using_different_override = !using_pose_model_id
+        && override_path.as_deref().is_some_and(|ov| {
+            active_model
+                .as_ref()
+                .and_then(|m| m.local_path.as_deref())
+                != Some(ov)
+        });
 
-    let model_id = if using_different_override {
+    let model_id = if using_pose_model_id {
+        requested_model
+            .as_ref()
+            .map(|m| m.model_id.clone())
+            .unwrap_or_else(|| "registered_pose".to_string())
+    } else if using_different_override {
         let stem = FsPath::new(&model_path_str)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -4316,7 +6852,12 @@ async fn start_extract_job(
             .map(|m| m.model_id.clone())
             .unwrap_or_else(|| "registered_pose".to_string())
     };
-    let skeleton_id = if using_different_override {
+    let skeleton_id = if using_pose_model_id {
+        requested_model
+            .as_ref()
+            .map(|m| m.skeleton_id)
+            .unwrap_or(SkeletonId::Coco17)
+    } else if using_different_override {
         SkeletonId::Coco17
     } else {
         active_model
@@ -4334,9 +6875,17 @@ async fn start_extract_job(
     } else {
         None
     };
-    let input_size_vec = override_detected_size
-        .or_else(|| active_model.as_ref().map(|m| m.input_size.clone()))
-        .unwrap_or_else(|| vec![1, 3, 256, 256]);
+    let input_size_vec = if using_pose_model_id {
+        requested_model
+            .as_ref()
+            .map(|m| m.input_size.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![1, 3, 256, 256])
+    } else {
+        override_detected_size
+            .or_else(|| active_model.as_ref().map(|m| m.input_size.clone()))
+            .unwrap_or_else(|| vec![1, 3, 256, 256])
+    };
     let (input_h, input_w) = if input_size_vec.len() == 4 && input_size_vec[3] == 3 {
         (input_size_vec[1], input_size_vec[2])
     } else {
@@ -4345,7 +6894,12 @@ async fn start_extract_job(
             input_size_vec.get(3).copied().unwrap_or(256),
         )
     };
-    let output_format = if using_different_override {
+    let output_format = if using_pose_model_id {
+        requested_model
+            .as_ref()
+            .map(|m| m.output_format)
+            .unwrap_or(OneStageFormat::SimpleKeypoints)
+    } else if using_different_override {
         if input_size_vec.len() == 4 && input_size_vec[3] == 3 {
             OneStageFormat::MoveNet17
         } else {
@@ -4356,6 +6910,72 @@ async fn start_extract_job(
             .as_ref()
             .map(|m| m.output_format)
             .unwrap_or(OneStageFormat::SimpleKeypoints)
+    };
+
+    let joint_map_for_extract: Option<BTreeMap<String, usize>> = if using_pose_model_id {
+        requested_model.as_ref().and_then(|m| m.joint_map.clone())
+    } else if using_different_override {
+        None
+    } else {
+        active_model.as_ref().and_then(|m| m.joint_map.clone())
+    };
+
+    let hash_path = PathBuf::from(&model_path_str);
+    let target_model_sha = match tokio::task::spawn_blocking(move || sha256_file(&hash_path)).await {
+        Ok(Ok(sha)) => sha,
+        Ok(Err(e)) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("cannot hash pose model file: {e}"),
+            );
+        }
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("pose model hash task failed: {e}"),
+            );
+        }
+    };
+
+    let skipped_existing: usize;
+    let targets: Vec<VideoEntry> = if req.reextract_mismatched {
+        let mut kept = Vec::new();
+        let mut skipped = 0usize;
+        for v in all_targets {
+            let existing_sha = v
+                .dot_table_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty() && FsPath::new(p).is_file())
+                .and_then(read_dot_table_pose_sha);
+            if existing_sha
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&target_model_sha))
+            {
+                skipped += 1;
+            } else {
+                kept.push(v);
+            }
+        }
+        skipped_existing = skipped;
+        kept
+    } else if req.skip_existing {
+        let mut kept = Vec::new();
+        let mut skipped = 0usize;
+        for v in all_targets {
+            if v.dot_table_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty() && FsPath::new(p).is_file())
+            {
+                skipped += 1;
+            } else {
+                kept.push(v);
+            }
+        }
+        skipped_existing = skipped;
+        kept
+    } else {
+        skipped_existing = 0;
+        all_targets
     };
 
     let (job_id, scope_guard) = match state.try_create_exclusive_job("extract_dots", "extract_dots").await {
@@ -4447,15 +7067,17 @@ async fn start_extract_job(
                 .join("dots")
                 .join(format!("{vid_id}.json"));
             let b_clone = std::sync::Arc::clone(&backend);
+            let joint_map_for_video = joint_map_for_extract.clone();
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
                 let mut guard = b_clone.lock().expect("pose backend mutex");
-                let (table, _, _) = extract_dot_table(
+                let (table, _, _) = extract_dot_table_with_joint_map(
                     std::path::Path::new(&video.local_path),
                     &video.video_id,
                     &video.person_id,
                     &mut *guard,
                     tracker_cfg,
                     None,
+                    joint_map_for_video.as_ref(),
                 )?;
                 write_dot_table(&dots_out, &table)?;
                 Ok(table.frames.len())
@@ -4476,6 +7098,7 @@ async fn start_extract_job(
                         v.dot_table_path = Some(dot_str);
                         v.reps_proposed = false;
                     }
+                    idx.mark_step_updated("dots");
                     let _ = idx.save_atomic(&state_bg.index_path);
                     let prog = (i + 1) as f32 / total as f32;
                     state_bg
@@ -4537,9 +7160,24 @@ struct RepsJobRequest {
     #[serde(default)]
     video_id: Option<String>,
     #[serde(default)]
+    video_ids: Vec<String>,
+    #[serde(default)]
     keyframes: Option<usize>,
     #[serde(default)]
     overwrite: bool,
+    #[serde(default)]
+    segmentation: Option<SegmentationSpec>,
+    #[serde(default)]
+    intervals: Option<BTreeMap<String, Vec<TimeRange>>>,
+}
+
+#[derive(Clone)]
+struct ResolvedRepsTarget {
+    video: VideoEntry,
+    segmentation: SegmentationSpec,
+    explicit_intervals: Option<Vec<TimeRange>>,
+    primary_signal: SignalSpec,
+    named_signals: BTreeMap<String, SignalSpec>,
 }
 
 async fn start_reps_job(
@@ -4573,19 +7211,29 @@ async fn start_reps_job(
         );
     }
 
-    let requested_video_id = req
+    let mut requested_video_ids: Vec<String> = Vec::new();
+    if let Some(vid) = req
         .video_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    {
+        requested_video_ids.push(vid.to_string());
+    }
+    for vid in &req.video_ids {
+        let trimmed = vid.trim();
+        if !trimmed.is_empty() && !requested_video_ids.iter().any(|v| v == trimmed) {
+            requested_video_ids.push(trimmed.to_string());
+        }
+    }
 
     let (targets, all_videos): (Vec<VideoEntry>, Vec<VideoEntry>) = {
         let idx = state.index.read().await;
         let all = idx.videos.clone();
-        match requested_video_id.as_deref() {
-            Some(want) => {
-                let Some(v) = all.iter().find(|v| v.video_id == want) else {
+        if !requested_video_ids.is_empty() {
+            let mut picked = Vec::with_capacity(requested_video_ids.len());
+            for want in &requested_video_ids {
+                let Some(v) = all.iter().find(|v| v.video_id == *want) else {
                     return json_err(
                         StatusCode::BAD_REQUEST,
                         format!("Video '{want}' is not imported in the project index."),
@@ -4602,20 +7250,20 @@ async fn start_reps_job(
                         ),
                     );
                 }
-                (vec![v.clone()], all)
+                picked.push(v.clone());
             }
-            None => {
-                let with_dots: Vec<VideoEntry> = all
-                    .iter()
-                    .filter(|v| {
-                        v.dot_table_path
-                            .as_deref()
-                            .is_some_and(|p| !p.trim().is_empty())
-                    })
-                    .cloned()
-                    .collect();
-                (with_dots, all)
-            }
+            (picked, all)
+        } else {
+            let with_dots: Vec<VideoEntry> = all
+                .iter()
+                .filter(|v| {
+                    v.dot_table_path
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                })
+                .cloned()
+                .collect();
+            (with_dots, all)
         }
     };
 
@@ -4627,17 +7275,81 @@ async fn start_reps_job(
         );
     }
 
-    for v in &targets {
-        if evidence::parse_card_exercise(&v.exercise_id).is_none() {
+    let explicit_map = req.intervals.unwrap_or_default();
+    let request_segmentation = req.segmentation;
+    let mut resolved_targets: Vec<ResolvedRepsTarget> = Vec::with_capacity(targets.len());
+    for video in targets {
+        let explicit_intervals = explicit_map.get(&video.video_id).cloned();
+        if let Some(ranges) = &explicit_intervals {
+            for (idx, range) in ranges.iter().enumerate() {
+                if range.end_ms <= range.start_ms {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Invalid interval {idx} for video '{}': end_ms ({}) must be greater than start_ms ({}).",
+                            video.video_id, range.end_ms, range.start_ms
+                        ),
+                    );
+                }
+            }
+        }
+        let profile = match load_layered_profile(&state, &video.exercise_id).await {
+            Ok(p) => p.map(|(profile, _)| profile),
+            Err(e) => {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load profile '{}': {e}", video.exercise_id),
+                );
+            }
+        };
+        let segmentation = if explicit_intervals.is_some() {
+            SegmentationSpec::Intervals {}
+        } else if let Some(seg) = request_segmentation.clone() {
+            seg
+        } else if let Some(profile) = profile.as_ref() {
+            profile.segmentation.clone()
+        } else {
             return json_err(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "Video '{}' has unsupported exercise_id '{}' for rep finding. Supported exercises: squat, glute_bridge, bird_dog.",
-                    v.video_id, v.exercise_id
+                    "no segmentation profile for exercise '{}'",
+                    video.exercise_id
+                ),
+            );
+        };
+        if matches!(segmentation, SegmentationSpec::Intervals {})
+            && explicit_intervals.is_none()
+        {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "intervals segmentation requires explicit intervals for video '{}'",
+                    video.video_id
                 ),
             );
         }
+        let primary_signal = match &segmentation {
+            SegmentationSpec::Cycle { signal, .. }
+            | SegmentationSpec::Hold { signal, .. } => signal.clone(),
+            SegmentationSpec::Intervals {} => profile
+                .as_ref()
+                .and_then(profile_primary_signal)
+                .or_else(|| evidence::starter_signal_spec_for(&video.exercise_id))
+                .unwrap_or(SignalSpec::TorsoTilt),
+        };
+        let named_signals = profile
+            .as_ref()
+            .map(|p| p.signals.clone())
+            .unwrap_or_default();
+        resolved_targets.push(ResolvedRepsTarget {
+            video,
+            segmentation,
+            explicit_intervals,
+            primary_signal,
+            named_signals,
+        });
     }
+    let targets = resolved_targets;
 
     let keyframes = req
         .keyframes
@@ -4690,7 +7402,7 @@ async fn start_reps_job(
 
         let total_videos = targets.len();
         let mut summaries = Vec::with_capacity(total_videos);
-        for (i, video) in targets.into_iter().enumerate() {
+        for (i, target) in targets.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 state_bg
                     .set_job_stats(
@@ -4703,13 +7415,71 @@ async fn start_reps_job(
                     .await;
                 return;
             }
+            let video = target.video;
             let vid_id = video.video_id.clone();
             let vid_name = video.filename.clone();
             let b_clone = std::sync::Arc::clone(&builder);
             let all_videos_bg = all_videos.clone();
             let res = tokio::task::spawn_blocking(move || {
+                let dot_path = video
+                    .dot_table_path
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("video '{}' has no dot table path", video.video_id))?;
+                let table = read_dot_table(FsPath::new(&dot_path))
+                    .map_err(|e| anyhow::anyhow!("failed reading dot table for '{}': {e}", video.video_id))?;
+                let min_score = motions_core::RepFinderConfig::default().min_keypoint_score;
+                let (segments, segment_kind, merged_count) = find_segments_for_spec(
+                    &table,
+                    &target.segmentation,
+                    target.explicit_intervals.as_deref(),
+                    min_score,
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+                let extra_signal_stats: BTreeMap<String, SignalStats> = if target.named_signals.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let start_ms = table.frames.first().map(|f| f.timestamp_ms).unwrap_or(0);
+                    let end_ms = table.frames.last().map(|f| f.timestamp_ms).unwrap_or(0);
+                    let smoothing_window = match &target.segmentation {
+                        SegmentationSpec::Cycle { smoothing_window, .. }
+                        | SegmentationSpec::Hold { smoothing_window, .. } => (*smoothing_window).max(1),
+                        SegmentationSpec::Intervals {} => {
+                            motions_core::RepFinderConfig::default().smoothing_window
+                        }
+                    };
+                    target
+                        .named_signals
+                        .iter()
+                        .filter_map(|(name, spec)| {
+                            compute_signal_stats_in_range(
+                                &table,
+                                spec,
+                                start_ms,
+                                end_ms,
+                                smoothing_window,
+                                min_score,
+                            )
+                            .map(|stats| (name.clone(), stats))
+                        })
+                        .collect()
+                };
                 let mut guard = b_clone.lock().expect("evidence builder mutex");
-                guard.build_for_video(&video, &all_videos_bg)
+                let mut summary = guard.build_for_video_with_segments(
+                    &video,
+                    &all_videos_bg,
+                    &video.exercise_id,
+                    &target.primary_signal,
+                    segment_kind,
+                    &segments,
+                    &extra_signal_stats,
+                )?;
+                if merged_count > 0 {
+                    summary.warnings.push(format!(
+                        "Merged or dropped {merged_count} overlapping/empty interval(s)."
+                    ));
+                }
+                Ok::<_, anyhow::Error>(summary)
             })
             .await;
 
@@ -4721,8 +7491,9 @@ async fn start_reps_job(
                             && !v.reps_proposed
                         {
                             v.reps_proposed = true;
-                            let _ = idx.save_atomic(&state_bg.index_path);
                         }
+                        idx.mark_step_updated("reps");
+                        let _ = idx.save_atomic(&state_bg.index_path);
                     }
                     let line = if summary.reps_found == 0 {
                         format!(
@@ -5032,11 +7803,92 @@ async fn serve_label_task_file(
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+fn default_method_name() -> String {
+    "builtin".to_string()
+}
+
+fn default_train_device_mode() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Deserialize)]
 struct TrainJobRequest {
     epochs: Option<u32>,
     #[serde(default)]
     force_promote: bool,
+    #[serde(default)]
+    allow_mixed_pose_models: bool,
+    #[serde(default = "default_method_name")]
+    method: String,
+    #[serde(default)]
+    config: serde_json::Value,
+    #[serde(default)]
+    acknowledge_test_reuse: bool,
+    #[serde(default = "default_train_device_mode")]
+    device: String,
+}
+
+#[derive(Debug, Clone)]
+struct ContributingDotHeader {
+    video_id: String,
+    filename: String,
+    pose_model_id: String,
+    pose_model_sha256: String,
+    skeleton_id: SkeletonId,
+}
+
+/// Reads header provenance for every dot table contributing to training:
+/// videos carrying accepted/gold labels plus `is_reference` videos in the train split.
+fn collect_contributing_dot_headers(
+    index: &ProjectIndex,
+) -> Result<Vec<ContributingDotHeader>, String> {
+    let mut wanted: BTreeMap<String, &VideoEntry> = BTreeMap::new();
+    for label in &index.labels {
+        if matches!(label.status, LabelStatus::Accepted | LabelStatus::Gold)
+            && let Some(video) = index.videos.iter().find(|v| v.video_id == label.video_id)
+        {
+            wanted.insert(video.video_id.clone(), video);
+        }
+    }
+    for video in &index.videos {
+        if video.split == Split::Train && video.is_reference {
+            wanted.insert(video.video_id.clone(), video);
+        }
+    }
+    let mut out = Vec::new();
+    for (_id, video) in wanted {
+        let Some(dot_path) = video
+            .dot_table_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty() && FsPath::new(p).is_file())
+        else {
+            continue;
+        };
+        #[derive(Deserialize)]
+        struct HeaderEnvelope {
+            header: DotTableHeader,
+        }
+        let raw = fs::read_to_string(dot_path).map_err(|e| {
+            format!(
+                "failed to read dot table header for video '{}' ({}): {e}",
+                video.video_id, dot_path
+            )
+        })?;
+        let env: HeaderEnvelope = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to parse dot table header for video '{}' ({}): {e}",
+                video.video_id, dot_path
+            )
+        })?;
+        out.push(ContributingDotHeader {
+            video_id: video.video_id.clone(),
+            filename: video.filename.clone(),
+            pose_model_id: env.header.pose_model_id,
+            pose_model_sha256: env.header.pose_model_sha256.to_ascii_lowercase(),
+            skeleton_id: env.header.skeleton_id,
+        });
+    }
+    Ok(out)
 }
 
 struct ParsedBenchmarkSummary {
@@ -5044,11 +7896,38 @@ struct ParsedBenchmarkSummary {
     metrics: TrainingRunMetrics,
     unique_people: usize,
     labels_used: usize,
+    selected_per_tag: Option<serde_json::Value>,
 }
 
 fn parse_benchmark_summary(report_path: &FsPath) -> anyhow::Result<ParsedBenchmarkSummary> {
     let raw = fs::read_to_string(report_path)?;
     let report: serde_json::Value = serde_json::from_str(&raw)?;
+    let bridge_version = report
+        .get("bridge_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if bridge_version != motions_core::BRIDGE_VERSION {
+        anyhow::bail!(
+            "benchmark_report.json bridge_version '{}' does not match required BRIDGE_VERSION '{}'",
+            bridge_version,
+            motions_core::BRIDGE_VERSION
+        );
+    }
+    let split_summary = report
+        .get("split_summary")
+        .ok_or_else(|| anyhow::anyhow!("benchmark_report.json missing split_summary"))?;
+    if !split_summary.is_object() {
+        anyhow::bail!("benchmark_report.json split_summary must be an object");
+    }
+    if split_summary
+        .get("unique_people")
+        .and_then(|v| v.as_u64())
+        .is_none()
+    {
+        anyhow::bail!(
+            "benchmark_report.json split_summary missing numeric unique_people"
+        );
+    }
     let selected_model = report
         .get("selected_model")
         .and_then(|v| v.as_str())
@@ -5085,6 +7964,10 @@ fn parse_benchmark_summary(report_path: &FsPath) -> anyhow::Result<ParsedBenchma
         None => (0.0, 0.0, 0.0, 0.0),
     };
     let combined_score = phase_accuracy + quality_f1 + fault_f1;
+    let val_combined_score = pick_row
+        .and_then(|r| r.get("val_combined_score"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
     let unique_people = report
         .get("split_summary")
         .and_then(|s| s.get("unique_people"))
@@ -5095,6 +7978,10 @@ fn parse_benchmark_summary(report_path: &FsPath) -> anyhow::Result<ParsedBenchma
         .and_then(|s| s.get("used_for_training"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
+    let selected_per_tag = report
+        .get("selected_per_tag")
+        .filter(|v| !v.is_null())
+        .cloned();
 
     Ok(ParsedBenchmarkSummary {
         selected_model,
@@ -5104,16 +7991,283 @@ fn parse_benchmark_summary(report_path: &FsPath) -> anyhow::Result<ParsedBenchma
             quality_f1,
             fault_f1,
             combined_score,
+            val_combined_score,
         },
         unique_people,
         labels_used,
+        selected_per_tag,
     })
+}
+
+/// Uniform training argv shared by the built-in `train_and_eval.py` and custom `train.py` methods
+/// (ADR-036 item 6): every argument, including `--device <cuda|mps|cpu>`, is passed uniformly.
+struct TrainCommandSpec<'a> {
+    train_script: &'a FsPath,
+    index_path: &'a FsPath,
+    out_dir: &'a FsPath,
+    rubrics_dir: &'a FsPath,
+    profiles_dir: &'a FsPath,
+    config_path: &'a FsPath,
+    epochs: u32,
+    device: &'a str,
+}
+
+fn build_train_command_args(spec: &TrainCommandSpec<'_>) -> Vec<std::ffi::OsString> {
+    vec![
+        spec.train_script.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--index-path"),
+        spec.index_path.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--out-dir"),
+        spec.out_dir.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--rubrics-dir"),
+        spec.rubrics_dir.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--profiles-dir"),
+        spec.profiles_dir.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--config"),
+        spec.config_path.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--epochs"),
+        std::ffi::OsString::from(spec.epochs.to_string()),
+        std::ffi::OsString::from("--device"),
+        std::ffi::OsString::from(spec.device),
+    ]
+}
+
+/// Extra environment for every training child process (Apple Metal fallback for missing ops).
+fn build_train_command_env() -> [(&'static str, &'static str); 1] {
+    [("PYTORCH_ENABLE_MPS_FALLBACK", "1")]
+}
+
+/// Reads `report["device"]` when present and non-empty, otherwise returns `fallback`.
+fn report_device_or_fallback(report: &serde_json::Value, fallback: &str) -> String {
+    report
+        .get("device")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 async fn start_train_job(
     State(state): State<AppState>,
     Json(req): Json<TrainJobRequest>,
 ) -> Response {
+    let method = {
+        let trimmed = req.method.trim();
+        if trimmed.is_empty() {
+            default_method_name()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let method_config = match &req.config {
+        serde_json::Value::Null => serde_json::json!({}),
+        serde_json::Value::Object(_) => req.config.clone(),
+        _ => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "config must be a JSON object when provided",
+            );
+        }
+    };
+
+    // ADR-036 item 6: device/accelerator pre-flight runs at the very top, before any
+    // side effects (custom-method checks, split checks, job creation, test-split lock).
+    let requested_device = req.device.clone();
+    let py_repo = state.repo_root.clone();
+    let py_data = state.data_dir.clone();
+    let pre_env = match tokio::task::spawn_blocking(move || {
+        crate::python_env::check_accelerator_python_env(&py_repo, &py_data)
+    })
+    .await
+    {
+        Ok(env) => env,
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Accelerator pre-flight task failed: {e}"),
+            );
+        }
+    };
+    let decision = crate::python_env::plan_train_device(&requested_device, &pre_env.accelerator);
+    if !decision.ok {
+        let mut suggested_tools: Vec<GuardrailSuggestedTool> = Vec::new();
+        if let Some(fix_obj) = decision.suggested_fix.as_object()
+            && fix_obj.get("action").and_then(serde_json::Value::as_str) == Some("setup_python")
+        {
+            let mut args = serde_json::Map::new();
+            for key in ["cuda", "cuda_channel", "recreate"] {
+                if let Some(v) = fix_obj.get(key) {
+                    args.insert(key.to_string(), v.clone());
+                }
+            }
+            if let Some(v) = fix_obj.get("allow_downgrade") {
+                args.insert("allow_downgrade".to_string(), v.clone());
+            }
+            args.insert("wait".to_string(), serde_json::json!(false));
+            suggested_tools.push(GuardrailSuggestedTool {
+                tool: "environment_setup_python".to_string(),
+                args: Some(serde_json::Value::Object(args)),
+            });
+        }
+        suggested_tools.push(GuardrailSuggestedTool {
+            tool: "server_health".to_string(),
+            args: Some(serde_json::json!({ "refresh_accelerator": true })),
+        });
+        let fix_none = decision
+            .suggested_fix
+            .as_str()
+            .is_some_and(|s| s == "none");
+        if fix_none {
+            suggested_tools.push(GuardrailSuggestedTool {
+                tool: "train_start".to_string(),
+                args: Some(serde_json::json!({ "device": "cpu" })),
+            });
+        }
+        let reason_code = decision
+            .reason_code
+            .clone()
+            .unwrap_or_else(|| "accelerator_not_usable".to_string());
+        let error_message = decision
+            .error_message
+            .clone()
+            .unwrap_or_else(|| "Training device is not usable".to_string());
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            &reason_code,
+            error_message,
+            Some(serde_json::json!({
+                "requested_device": requested_device,
+                "accelerator": pre_env.accelerator.clone(),
+                "fix": decision.suggested_fix.clone(),
+            })),
+            suggested_tools,
+        )
+        .into_response();
+    }
+    let resolved_device = decision.device_arg.clone();
+    let gpu_warning = decision.gpu_warning.clone();
+    let acc_kind = pre_env.accelerator.kind.clone();
+    let acc_name = pre_env.accelerator.name.clone();
+
+    if method != "builtin" {
+        if !state.is_loopback_bind {
+            return guardrail_error(
+                StatusCode::BAD_REQUEST,
+                "custom_method_non_loopback",
+                format!(
+                    "Custom training method '{method}' cannot run because the server is bound to a non-loopback address. Custom Python methods are only allowed on a loopback-only bind."
+                ),
+                Some(serde_json::json!({ "method": method })),
+                vec![GuardrailSuggestedTool {
+                    tool: "train_start".to_string(),
+                    args: Some(serde_json::json!({ "method": "builtin" })),
+                }],
+            )
+            .into_response();
+        }
+        let allow_custom = state.index.read().await.settings.allow_custom_training_methods;
+        if !allow_custom {
+            return guardrail_error(
+                StatusCode::BAD_REQUEST,
+                "custom_methods_disabled",
+                format!(
+                    "Custom training methods are disabled (allow_custom_training_methods=false). Enable it in Settings to run trusted local Python method '{method}' on loopback, or use method='builtin'."
+                ),
+                Some(serde_json::json!({ "method": method })),
+                vec![
+                    GuardrailSuggestedTool {
+                        tool: "settings_set".to_string(),
+                        args: Some(serde_json::json!({ "allow_custom_training_methods": true })),
+                    },
+                    GuardrailSuggestedTool {
+                        tool: "train_start".to_string(),
+                        args: Some(serde_json::json!({ "method": "builtin" })),
+                    },
+                ],
+            )
+            .into_response();
+        }
+        let method_for_check = method.clone();
+        let data_dir_for_check = state.data_dir.clone();
+        let python_for_check = resolve_methods_python(&state);
+        let check = tokio::task::spawn_blocking(move || -> Result<Option<crate::methods::MethodDetail>, String> {
+            let detail = crate::methods::load_method(&data_dir_for_check, &method_for_check)?;
+            let Some(detail) = detail else {
+                return Ok(None);
+            };
+            if let Err(missing) =
+                crate::methods::check_method_packages(&python_for_check, &detail.metadata.packages)
+            {
+                return Err(format!(
+                    "method '{}' requires Python package(s) not installed in the training environment: {}",
+                    method_for_check,
+                    missing.join(", ")
+                ));
+            }
+            Ok(Some(detail))
+        })
+        .await;
+        match check {
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Custom training method '{method}' not found. Save it first via PUT /api/methods/{method}."),
+                );
+            }
+            Ok(Err(e)) => return json_err(StatusCode::BAD_REQUEST, e),
+            Err(e) => {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("custom method pre-flight task failed: {e}"),
+                );
+            }
+        }
+    }
+
+    let (test_budget, latest_run_id) = {
+        let idx = state.index.read().await;
+        (
+            compute_test_budget(&idx),
+            idx.runs.last().map(|r| r.run_id.clone()),
+        )
+    };
+    if test_budget.used >= test_budget.limit && !req.acknowledge_test_reuse {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "test_budget_exhausted",
+            format!(
+                "Locked-test evaluation budget exhausted ({}/{} used for test set {}). Iterate on split='val' via runs_evaluate, or pass acknowledge_test_reuse=true.",
+                test_budget.used, test_budget.limit, test_budget.fingerprint
+            ),
+            Some(serde_json::json!({
+                "test_eval_count": test_budget.used,
+                "budget": test_budget.limit,
+                "test_lock_fingerprint": test_budget.fingerprint,
+                "val_hint": "Use runs_evaluate with split='val' to iterate on validation data without consuming the locked-test budget.",
+            })),
+            vec![
+                GuardrailSuggestedTool {
+                    tool: "runs_evaluate".to_string(),
+                    args: Some(serde_json::json!({
+                        "run_id": latest_run_id.unwrap_or_else(|| "<latest>".to_string()),
+                        "split": "val"
+                    })),
+                },
+                GuardrailSuggestedTool {
+                    tool: "train_start".to_string(),
+                    args: Some(serde_json::json!({
+                        "method": method,
+                        "config": method_config,
+                        "acknowledge_test_reuse": true
+                    })),
+                },
+            ],
+        )
+        .into_response();
+    }
+
     // Rule #4 hard gate: refuse to train if person leakage or missing real data exists.
     let (
         split_health,
@@ -5236,6 +8390,176 @@ async fn start_train_job(
         .map(usize::to_string)
         .collect::<Vec<_>>()
         .join(",");
+    let allow_mixed_pose_models = req.allow_mixed_pose_models;
+    let contributing_headers = {
+        let idx = state.index.read().await;
+        match collect_contributing_dot_headers(&idx) {
+            Ok(headers) => headers,
+            Err(e) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to read contributing dot table headers: {e}"),
+                );
+            }
+        }
+    };
+    let external_dots_only = contributing_headers
+        .iter()
+        .any(|h| h.pose_model_id.trim().starts_with("external:"));
+    if !allow_mixed_pose_models && !contributing_headers.is_empty() {
+        let mut groups: BTreeMap<String, Vec<&ContributingDotHeader>> = BTreeMap::new();
+        for header in &contributing_headers {
+            groups
+                .entry(header.pose_model_sha256.to_ascii_lowercase())
+                .or_default()
+                .push(header);
+        }
+        if groups.len() > 1 {
+            let dominant = groups
+                .iter()
+                .max_by(|(sha_a, list_a), (sha_b, list_b)| {
+                    list_a.len().cmp(&list_b.len()).then_with(|| sha_b.cmp(sha_a))
+                })
+                .map(|(sha, list)| (sha.clone(), list.clone()))
+                .expect("non-empty groups");
+            let dominant_sha = dominant.0;
+            let dominant_model_id = dominant
+                .1
+                .iter()
+                .find(|h| !h.pose_model_id.trim().is_empty())
+                .map(|h| h.pose_model_id.clone())
+                .unwrap_or_else(|| pose_model_id.clone());
+            let groups_json: Vec<serde_json::Value> = groups
+                .iter()
+                .map(|(sha, list)| {
+                    let video_ids: Vec<&str> = list
+                        .iter()
+                        .take(20)
+                        .map(|h| h.video_id.as_str())
+                        .collect();
+                    let filenames: Vec<&str> = list
+                        .iter()
+                        .take(20)
+                        .map(|h| h.filename.as_str())
+                        .collect();
+                    serde_json::json!({
+                        "pose_model_sha256": sha,
+                        "sha_prefix": sha.chars().take(12).collect::<String>(),
+                        "pose_model_id": list.first().map(|h| h.pose_model_id.clone()).unwrap_or_default(),
+                        "skeleton_id": list.first().map(|h| h.skeleton_id),
+                        "count": list.len(),
+                        "video_ids": video_ids,
+                        "filenames": filenames,
+                        "truncated": list.len() > 20,
+                    })
+                })
+                .collect();
+            let details = serde_json::json!({
+                "distinct_pose_model_count": groups.len(),
+                "total_videos": contributing_headers.len(),
+                "dominant_pose_model_sha256": dominant_sha,
+                "dominant_pose_model_id": dominant_model_id,
+                "groups": groups_json,
+            });
+            return guardrail_error(
+                StatusCode::BAD_REQUEST,
+                "mixed_pose_models",
+                format!(
+                    "Training dot tables use {} different seeing models (pose_model_sha256); re-extract mismatched videos with one registered pose_model_id or set allow_mixed_pose_models=true.",
+                    groups.len()
+                ),
+                Some(details),
+                vec![GuardrailSuggestedTool {
+                    tool: "extract_dots".to_string(),
+                    args: Some(serde_json::json!({
+                        "pose_model_id": dominant_model_id,
+                        "reextract_mismatched": true,
+                        "wait": false,
+                    })),
+                }],
+            )
+            .into_response();
+        }
+        let target_sha = pose_model
+            .sha256
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| sha256_file(FsPath::new(&pose_path_str)).ok())
+            .unwrap_or_default();
+        let mismatched: Vec<&ContributingDotHeader> = contributing_headers
+            .iter()
+            .filter(|h| {
+                !h.pose_model_id.trim().starts_with("external:")
+                    && !h.pose_model_sha256.eq_ignore_ascii_case(&target_sha)
+            })
+            .collect();
+        if !mismatched.is_empty() {
+            let groups_json: Vec<serde_json::Value> = groups
+                .iter()
+                .map(|(sha, list)| {
+                    let video_ids: Vec<&str> = list
+                        .iter()
+                        .take(20)
+                        .map(|h| h.video_id.as_str())
+                        .collect();
+                    let filenames: Vec<&str> = list
+                        .iter()
+                        .take(20)
+                        .map(|h| h.filename.as_str())
+                        .collect();
+                    serde_json::json!({
+                        "pose_model_sha256": sha,
+                        "sha_prefix": sha.chars().take(12).collect::<String>(),
+                        "pose_model_id": list.first().map(|h| h.pose_model_id.clone()).unwrap_or_default(),
+                        "count": list.len(),
+                        "video_ids": video_ids,
+                        "filenames": filenames,
+                        "truncated": list.len() > 20,
+                    })
+                })
+                .collect();
+            let mismatched_video_ids: Vec<&str> = mismatched
+                .iter()
+                .take(20)
+                .map(|h| h.video_id.as_str())
+                .collect();
+            let mismatched_filenames: Vec<&str> = mismatched
+                .iter()
+                .take(20)
+                .map(|h| h.filename.as_str())
+                .collect();
+            let details = serde_json::json!({
+                "target_pose_model_id": pose_model_id,
+                "target_pose_model_sha256": target_sha,
+                "total_mismatched": mismatched.len(),
+                "mismatched_video_ids": mismatched_video_ids,
+                "mismatched_filenames": mismatched_filenames,
+                "truncated": mismatched.len() > 20,
+                "groups": groups_json,
+            });
+            return guardrail_error(
+                StatusCode::BAD_REQUEST,
+                "bundle_pose_model_mismatch",
+                format!(
+                    "{} contributing dot table(s) were extracted with a different seeing model than the bundled pose model '{}' ({}). Re-extract them with pose_model_id='{}' and reextract_mismatched=true, or set allow_mixed_pose_models=true.",
+                    mismatched.len(),
+                    pose_model_id,
+                    target_sha.chars().take(12).collect::<String>(),
+                    pose_model_id
+                ),
+                Some(details),
+                vec![GuardrailSuggestedTool {
+                    tool: "extract_dots".to_string(),
+                    args: Some(serde_json::json!({
+                        "pose_model_id": pose_model_id,
+                        "reextract_mismatched": true,
+                        "wait": false,
+                    })),
+                }],
+            )
+            .into_response();
+        }
+    }
     let resolved_bundle_dir = state.resolve_bundle_dir(&bundle_dir);
     let force_promote = req.force_promote;
 
@@ -5278,17 +8602,46 @@ async fn start_train_job(
         let te = idx.videos.iter().filter(|v| v.split == Split::Test).count();
         (rid, total, tr, te)
     };
+    let mut initial_stats = serde_json::Map::new();
+    initial_stats.insert("run_id".to_string(), serde_json::json!(run_id));
+    initial_stats.insert(
+        "device".to_string(),
+        serde_json::json!(resolved_device.clone()),
+    );
+    if let Some(w) = &gpu_warning {
+        initial_stats.insert("gpu_warning".to_string(), serde_json::json!(w));
+    }
+    state
+        .set_job_stats(&job_id, serde_json::Value::Object(initial_stats))
+        .await;
 
     let state_bg = state.clone();
     let job_id_bg = job_id.clone();
     let run_id_bg = run_id.clone();
+    let method_name_bg = method.clone();
+    let method_config_bg = method_config.clone();
+    let test_adaptive_reuse = req.acknowledge_test_reuse;
+    let test_fingerprint_bg = test_budget.fingerprint.clone();
+    let resolved_device_bg = resolved_device.clone();
+    let requested_device_bg = requested_device.clone();
+    let gpu_warning_bg = gpu_warning.clone();
+    let acc_kind_bg = acc_kind.clone();
+    let acc_name_bg = acc_name.clone();
 
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
         let _guard = scope_guard;
+        if let Some(ref w) = gpu_warning_bg {
+            state_bg
+                .push_job_log(
+                    &job_id_bg,
+                    JobStatus::Running,
+                    0.1,
+                    format!("GPU warning: {w}"),
+                )
+                .await;
+        }
         let python = resolve_training_python(&state_bg.repo_root, &state_bg.data_dir);
-        let train_script = state_bg.repo_root.join("training").join("train_and_eval.py");
-        let export_script = state_bg.repo_root.join("training").join("export_bundle.py");
         let live_artifacts_dir = state_bg.repo_root.join("training").join("artifacts");
         let run_dir = runs_root.join(&run_id_bg);
         let run_artifacts_dir = run_dir.join("artifacts");
@@ -5310,8 +8663,13 @@ async fn start_train_job(
                 .await;
             return;
         }
-        if let Err(e) = fs::create_dir_all(&run_artifacts_dir)
+        let rubrics_snapshot_dir = run_dir.join("rubrics_snapshot");
+        let profiles_snapshot_dir = run_dir.join("profiles_snapshot");
+        if let Err(e) = fs::create_dir_all(&run_dir)
+            .and_then(|_| fs::create_dir_all(&run_artifacts_dir))
             .and_then(|_| fs::create_dir_all(&run_bundle_dir))
+            .and_then(|_| fs::create_dir_all(&rubrics_snapshot_dir))
+            .and_then(|_| fs::create_dir_all(&profiles_snapshot_dir))
         {
             state_bg
                 .fail_job(
@@ -5320,6 +8678,111 @@ async fn start_train_job(
                 )
                 .await;
             return;
+        }
+        let method_snapshot_dir = run_dir.join("method_snapshot");
+        let method_sha256 = if method_name_bg == "builtin" {
+            None
+        } else {
+            match crate::methods::snapshot_method_to(
+                &state_bg.data_dir,
+                &method_name_bg,
+                &method_snapshot_dir,
+            ) {
+                Ok(meta) => Some(meta.method_sha256),
+                Err(e) => {
+                    state_bg
+                        .fail_job(
+                            &job_id_bg,
+                            format!("Failed to snapshot custom method '{}': {e}", method_name_bg),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        };
+        let (train_script, export_script) = if method_name_bg == "builtin" {
+            (
+                state_bg.repo_root.join("training").join("train_and_eval.py"),
+                state_bg.repo_root.join("training").join("export_bundle.py"),
+            )
+        } else {
+            (
+                method_snapshot_dir.join("train.py"),
+                method_snapshot_dir.join("export.py"),
+            )
+        };
+        let method_config_path = run_dir.join("method_config.json");
+        match serde_json::to_vec_pretty(&method_config_bg) {
+            Ok(bytes) => {
+                if let Err(e) = fs::write(&method_config_path, bytes) {
+                    state_bg
+                        .fail_job(
+                            &job_id_bg,
+                            format!(
+                                "Failed to write method_config.json at {}: {e}",
+                                method_config_path.display()
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+            }
+            Err(e) => {
+                state_bg
+                    .fail_job(&job_id_bg, format!("Failed to serialize method config: {e}"))
+                    .await;
+                return;
+            }
+        }
+
+        // Freeze all resolved linked profiles as both plain Rubric JSON (Phase A
+        // `training/dataset.py` shape) and full ExerciseProfile JSON before spawning Python.
+        let snapshot_data_dir = state_bg.data_dir.clone();
+        let snapshot_repo_root = state_bg.repo_root.clone();
+        let snapshot_rubrics_dir = rubrics_snapshot_dir.clone();
+        let snapshot_profiles_dir = profiles_snapshot_dir.clone();
+        let snap_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let (profiles_list, errors) =
+                profiles::list_profiles_layered(&snapshot_data_dir, &snapshot_repo_root);
+            for (file, err) in errors {
+                eprintln!("warning: skipping invalid profile during training snapshot {file}: {err}");
+            }
+            for (profile, _source) in profiles_list {
+                let rubric = profile.to_rubric();
+                let rubric_bytes = serde_json::to_vec_pretty(&rubric)?;
+                fs::write(
+                    snapshot_rubrics_dir.join(format!("{}.json", profile.exercise_id)),
+                    rubric_bytes,
+                )?;
+                let profile_bytes = serde_json::to_vec_pretty(&profile)?;
+                fs::write(
+                    snapshot_profiles_dir.join(format!("{}.json", profile.exercise_id)),
+                    profile_bytes,
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+        match snap_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Failed to write frozen profile snapshot: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            Err(e) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Profile snapshot task failed: {e}"),
+                    )
+                    .await;
+                return;
+            }
         }
 
         if !missing_test_exercises.is_empty() {
@@ -5345,12 +8808,17 @@ async fn start_train_job(
             .await;
 
         let mut child = match Command::new(&python)
-            .arg(&train_script)
-            .arg("--index-path")
-            .arg(&state_bg.index_path)
-            .arg("--out-dir")
-            .arg(&run_artifacts_dir)
-            .args(["--epochs", &epochs.to_string()])
+            .args(build_train_command_args(&TrainCommandSpec {
+                train_script: &train_script,
+                index_path: &state_bg.index_path,
+                out_dir: &run_artifacts_dir,
+                rubrics_dir: &rubrics_snapshot_dir,
+                profiles_dir: &profiles_snapshot_dir,
+                config_path: &method_config_path,
+                epochs,
+                device: &resolved_device_bg,
+            }))
+            .envs(build_train_command_env())
             .current_dir(&state_bg.repo_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5431,7 +8899,8 @@ async fn start_train_job(
                 format!("Exporting ONNX shipping bundle snapshot for {run_id_bg}..."),
             )
             .await;
-        let export_child = match Command::new(&python)
+        let mut export_cmd = Command::new(&python);
+        export_cmd
             .arg(&export_script)
             .arg("--artifacts-dir")
             .arg(&run_artifacts_dir)
@@ -5443,6 +8912,19 @@ async fn start_train_job(
             .arg(&pose_licence)
             .arg("--pose-input-size")
             .arg(&pose_input_csv)
+            .arg("--rubrics-dir")
+            .arg(&rubrics_snapshot_dir)
+            .arg("--profiles-dir")
+            .arg(&profiles_snapshot_dir)
+            .arg("--training-method")
+            .arg(&method_name_bg);
+        if let Some(sha) = &method_sha256 {
+            export_cmd.arg("--method-sha256").arg(sha);
+        }
+        if test_adaptive_reuse {
+            export_cmd.arg("--test-adaptive-reuse");
+        }
+        let export_child = match export_cmd
             .current_dir(&state_bg.repo_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5485,6 +8967,45 @@ async fn start_train_job(
             }
         }
 
+        if method_name_bg != "builtin" {
+            let probe_path = run_bundle_dir.join("parity_probe.json");
+            if !probe_path.is_file() {
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!(
+                            "Custom method '{}' export must produce {} (bridge parity probe contract, Protocol P2).",
+                            method_name_bg,
+                            probe_path.display()
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        }
+        let verify_target = run_bundle_dir.clone();
+        match tokio::task::spawn_blocking(move || verify_bundle(&verify_target)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Exported bundle failed verification: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg
+                    .fail_job(&job_id_bg, format!("Bundle verification task failed: {e}"))
+                    .await;
+                return;
+            }
+        }
+
         let report_path = run_artifacts_dir.join("benchmark_report.json");
         let parsed = match parse_benchmark_summary(&report_path) {
             Ok(p) => p,
@@ -5498,6 +9019,11 @@ async fn start_train_job(
                 return;
             }
         };
+        let actual_device = fs::read(&report_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .map(|report| report_device_or_fallback(&report, &resolved_device_bg))
+            .unwrap_or_else(|| resolved_device_bg.clone());
 
         let git_commit = detect_git_commit(&state_bg.repo_root);
         let live_bundle_exists = resolved_bundle_dir.join("manifest.json").is_file();
@@ -5507,12 +9033,16 @@ async fn start_train_job(
                 .active_run_id
                 .as_deref()
                 .and_then(|aid| idx.runs.iter().find(|r| r.run_id == aid));
-            let dec = decide_run_promotion(
+            let mut dec = decide_run_promotion(
                 parsed.metrics.combined_score,
                 champ,
                 live_bundle_exists,
                 force_promote,
             );
+            if external_dots_only {
+                dec.promote = false;
+                dec.note = "Blocked promotion: contributing dot tables contain research/offline-only external landmarks (external_dots_not_shippable). Register a matching ONNX seeing model and re-extract dots before shipping.".to_string();
+            }
             (
                 dec,
                 champ.map(|c| c.run_id.clone()),
@@ -5585,9 +9115,56 @@ async fn start_train_job(
                 RunPromotionStatus::KeptAsArchive
             },
             promotion_note: decision.note.clone(),
+            method: method_name_bg.clone(),
+            method_sha256: method_sha256.clone(),
+            method_config: Some(method_config_bg.clone()),
+            test_adaptive_reuse,
+            external_dots_only,
+            last_val_metrics: None,
+            selected_per_tag: parsed.selected_per_tag.clone(),
+            device: Some(actual_device.clone()),
+            accelerator: Some(RunAcceleratorInfo {
+                kind: acc_kind_bg.clone(),
+                name: acc_name_bg.clone(),
+            }),
         };
 
-        {
+        let run_device_payload = serde_json::json!({
+            "run_id": run_id_bg.clone(),
+            "device": actual_device.clone(),
+            "requested_device": requested_device_bg.clone(),
+            "accelerator": {
+                "kind": acc_kind_bg.clone(),
+                "name": acc_name_bg.clone(),
+            },
+            "gpu_warning": gpu_warning_bg.clone(),
+        });
+        match serde_json::to_vec_pretty(&run_device_payload) {
+            Ok(bytes) => {
+                if let Err(e) = fs::write(run_dir.join("run_device.json"), bytes) {
+                    state_bg
+                        .push_job_log(
+                            &job_id_bg,
+                            JobStatus::Running,
+                            0.95,
+                            format!("Warning: failed to write run_device.json: {e}"),
+                        )
+                        .await;
+                }
+            }
+            Err(e) => {
+                state_bg
+                    .push_job_log(
+                        &job_id_bg,
+                        JobStatus::Running,
+                        0.95,
+                        format!("Warning: failed to serialize run_device.json: {e}"),
+                    )
+                    .await;
+            }
+        }
+
+        let test_eval_count_after = {
             let mut idx = state_bg.index.write().await;
             if decision.promote {
                 for r in idx.runs.iter_mut() {
@@ -5597,6 +9174,14 @@ async fn start_train_job(
                 }
                 idx.active_run_id = Some(run_id_bg.clone());
             }
+            let next_count = idx
+                .test_eval_counts
+                .get(&test_fingerprint_bg)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            idx.test_eval_counts
+                .insert(test_fingerprint_bg.clone(), next_count);
             idx.runs.push(entry);
             if let Err(e) = idx.save_atomic(&state_bg.index_path) {
                 state_bg
@@ -5607,29 +9192,42 @@ async fn start_train_job(
                     .await;
                 return;
             }
-        }
+            next_count
+        };
 
-        state_bg
-            .set_job_stats(
-                &job_id_bg,
-                serde_json::json!({
-                    "run_id": run_id_bg,
-                    "promoted": decision.promote,
-                    "status": if decision.promote { "promoted" } else { "kept_as_archive" },
-                    "selected_model": parsed.selected_model,
-                    "combined_score": parsed.metrics.combined_score,
-                    "phase_accuracy": parsed.metrics.phase_accuracy,
-                    "rep_count_mae": parsed.metrics.rep_count_mae,
-                    "quality_f1": parsed.metrics.quality_f1,
-                    "fault_f1": parsed.metrics.fault_f1,
-                    "git_commit": git_commit,
-                    "previous_champion_run_id": prev_champion_id,
-                    "previous_champion_score": prev_champion_score,
-                    "bundle_version": loaded_bundle_ver,
-                    "promotion_note": decision.note,
-                }),
-            )
-            .await;
+        let mut final_stats = serde_json::json!({
+            "run_id": run_id_bg,
+            "device": actual_device,
+            "promoted": decision.promote,
+            "status": if decision.promote { "promoted" } else { "kept_as_archive" },
+            "selected_model": parsed.selected_model,
+            "combined_score": parsed.metrics.combined_score,
+            "phase_accuracy": parsed.metrics.phase_accuracy,
+            "rep_count_mae": parsed.metrics.rep_count_mae,
+            "quality_f1": parsed.metrics.quality_f1,
+            "fault_f1": parsed.metrics.fault_f1,
+            "git_commit": git_commit,
+            "previous_champion_run_id": prev_champion_id,
+            "previous_champion_score": prev_champion_score,
+            "bundle_version": loaded_bundle_ver,
+            "promotion_note": decision.note,
+            "method": method_name_bg,
+            "method_sha256": method_sha256,
+            "test_adaptive_reuse": test_adaptive_reuse,
+            "external_dots_only": external_dots_only,
+            "test_eval_count_after": test_eval_count_after,
+            "promotion_reason_code": if external_dots_only {
+                Some("external_dots_not_shippable")
+            } else {
+                None
+            },
+        });
+        if let Some(w) = &gpu_warning_bg
+            && let Some(obj) = final_stats.as_object_mut()
+        {
+            obj.insert("gpu_warning".to_string(), serde_json::json!(w));
+        }
+        state_bg.set_job_stats(&job_id_bg, final_stats).await;
 
         let final_line = if let Some(ver) = loaded_bundle_ver {
             format!(
@@ -5649,6 +9247,814 @@ async fn start_train_job(
         Json(serde_json::json!({ "job_id": job_id, "run_id": run_id })),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct EvaluateRunRequest {
+    run_id: String,
+    #[serde(default)]
+    split: Option<String>,
+    #[serde(default)]
+    acknowledge_test_reuse: bool,
+}
+
+fn parse_eval_metrics_report(
+    report: &serde_json::Value,
+    expected_split: &str,
+) -> anyhow::Result<TrainingRunMetrics> {
+    let report_split = report
+        .get("split")
+        .and_then(|v| v.as_str())
+        .unwrap_or(expected_split);
+    if report_split != expected_split {
+        anyhow::bail!(
+            "eval_report.json split '{}' does not match requested split '{}'",
+            report_split,
+            expected_split
+        );
+    }
+    if let Some(ver) = report.get("bridge_version").and_then(|v| v.as_str())
+        && ver != motions_core::BRIDGE_VERSION
+    {
+        anyhow::bail!(
+            "eval_report.json bridge_version '{}' does not match {}",
+            ver,
+            motions_core::BRIDGE_VERSION
+        );
+    }
+    let phase_accuracy = report
+        .get("phase_accuracy")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| anyhow::anyhow!("eval_report.json missing numeric phase_accuracy"))?;
+    let rep_count_mae = report
+        .get("rep_count_mae")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| anyhow::anyhow!("eval_report.json missing numeric rep_count_mae"))?;
+    let quality_f1 = report
+        .get("quality_f1")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| anyhow::anyhow!("eval_report.json missing numeric quality_f1"))?;
+    let fault_f1 = report
+        .get("fault_f1")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| anyhow::anyhow!("eval_report.json missing numeric fault_f1"))?;
+    let combined_score = report
+        .get("combined_score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(phase_accuracy + quality_f1 + fault_f1);
+    if ![
+        phase_accuracy,
+        rep_count_mae,
+        quality_f1,
+        fault_f1,
+        combined_score,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    {
+        anyhow::bail!("eval_report.json contains non-finite metrics");
+    }
+    Ok(TrainingRunMetrics {
+        phase_accuracy,
+        rep_count_mae,
+        quality_f1,
+        fault_f1,
+        combined_score,
+        val_combined_score: if expected_split == "val" {
+            Some(combined_score as f32)
+        } else {
+            None
+        },
+    })
+}
+
+async fn start_evaluate_run_job(
+    State(state): State<AppState>,
+    Json(req): Json<EvaluateRunRequest>,
+) -> Response {
+    let run_id = req.run_id.trim().to_string();
+    if run_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "run_id is required");
+    }
+    let split = req
+        .split
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("val")
+        .to_ascii_lowercase();
+    if split != "val" && split != "test" {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid split '{split}' (expected 'val' or 'test'; 'train' is never allowed for evaluation)"),
+        );
+    }
+
+    let (run_opt, budget) = {
+        let idx = state.index.read().await;
+        (
+            idx.runs.iter().find(|r| r.run_id == run_id).cloned(),
+            compute_test_budget(&idx),
+        )
+    };
+    let Some(run) = run_opt else {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("Training run '{run_id}' not found."),
+        );
+    };
+
+    if split == "test" && budget.used >= budget.limit && !req.acknowledge_test_reuse {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "test_budget_exhausted",
+            format!(
+                "Locked-test evaluation budget exhausted ({}/{} used for test set {}). Iterate on split='val' or pass acknowledge_test_reuse=true.",
+                budget.used, budget.limit, budget.fingerprint
+            ),
+            Some(serde_json::json!({
+                "test_eval_count": budget.used,
+                "budget": budget.limit,
+                "test_lock_fingerprint": budget.fingerprint,
+                "val_hint": "Run evaluate-run with split='val' to iterate without consuming locked-test budget.",
+            })),
+            vec![
+                GuardrailSuggestedTool {
+                    tool: "runs_evaluate".to_string(),
+                    args: Some(serde_json::json!({ "run_id": run_id, "split": "val" })),
+                },
+                GuardrailSuggestedTool {
+                    tool: "runs_evaluate".to_string(),
+                    args: Some(serde_json::json!({
+                        "run_id": run_id,
+                        "split": "test",
+                        "acknowledge_test_reuse": true
+                    })),
+                },
+            ],
+        )
+        .into_response();
+    }
+
+    let (job_id, scope_guard) = match state
+        .try_create_exclusive_job("run_eval", "train_benchmark")
+        .await
+    {
+        Ok(pair) => pair,
+        Err(active_job_id) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("A training or evaluation job is already running (job_id: {active_job_id})"),
+                    "active_job_id": active_job_id,
+                })),
+            )
+                .into_response();
+        }
+    };
+    state
+        .set_job_stats(
+            &job_id,
+            serde_json::json!({ "run_id": run_id, "split": split }),
+        )
+        .await;
+
+    let state_bg = state.clone();
+    let job_id_bg = job_id.clone();
+    let run_id_bg = run_id.clone();
+    let split_bg = split.clone();
+    let fingerprint_bg = budget.fingerprint.clone();
+    let run_dir = PathBuf::from(&run.run_dir);
+    let bundle_dir = PathBuf::from(&run.bundle_dir);
+    let rubrics_dir = run_dir.join("rubrics_snapshot");
+
+    tokio::spawn(async move {
+        let cancel = scope_guard.cancel_handle();
+        let _guard = scope_guard;
+        let python = resolve_training_python(&state_bg.repo_root, &state_bg.data_dir);
+        let train_script = state_bg
+            .repo_root
+            .join("training")
+            .join("train_and_eval.py");
+        let py_status =
+            crate::python_env::inspect_python_env(&state_bg.repo_root, &state_bg.data_dir);
+        if !py_status.ready {
+            state_bg
+                .fail_job(
+                    &job_id_bg,
+                    format!(
+                        "{} (run `motions setup python` or call `environment_setup_python`)",
+                        py_status.issue.unwrap_or_else(|| format!(
+                            "Python training environment not ready at {}",
+                            python.display()
+                        ))
+                    ),
+                )
+                .await;
+            return;
+        }
+        if !run_dir.is_dir() {
+            state_bg
+                .fail_job(
+                    &job_id_bg,
+                    format!("Run directory not found: {}", run_dir.display()),
+                )
+                .await;
+            return;
+        }
+        state_bg
+            .push_job_log(
+                &job_id_bg,
+                JobStatus::Running,
+                0.1,
+                format!("Evaluating run {run_id_bg} on split '{split_bg}'..."),
+            )
+            .await;
+        let out = Command::new(&python)
+            .arg(&train_script)
+            .arg("--eval-only-bundle")
+            .arg(&bundle_dir)
+            .arg("--index-path")
+            .arg(&state_bg.index_path)
+            .arg("--split")
+            .arg(&split_bg)
+            .arg("--rubrics-dir")
+            .arg(&rubrics_dir)
+            .arg("--out-dir")
+            .arg(&run_dir)
+            .current_dir(&state_bg.repo_root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        let child = match out {
+            Ok(c) => c,
+            Err(e) => {
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+                return;
+            }
+        };
+        let output = tokio::select! {
+            res = child.wait_with_output() => Some(res),
+            _ = cancel.cancelled() => None,
+        };
+        let Some(output) = output else {
+            return;
+        };
+        match output {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let stderr_msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let stdout_msg = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let detail = if !stderr_msg.is_empty() {
+                    format!("train_and_eval.py --eval-only-bundle failed: {stderr_msg}")
+                } else if !stdout_msg.is_empty() {
+                    format!("train_and_eval.py --eval-only-bundle failed: {stdout_msg}")
+                } else {
+                    format!("train_and_eval.py --eval-only-bundle exited with {}", o.status)
+                };
+                state_bg.fail_job(&job_id_bg, detail).await;
+                return;
+            }
+            Err(e) => {
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+                return;
+            }
+        }
+
+        let report_path = run_dir.join("eval_report.json");
+        let report_raw = match fs::read_to_string(&report_path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!(
+                            "Evaluation finished but failed to read {}: {e}",
+                            report_path.display()
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let report: serde_json::Value = match serde_json::from_str(&report_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Evaluation report {} is invalid JSON: {e}", report_path.display()),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let metrics = match parse_eval_metrics_report(&report, &split_bg) {
+            Ok(m) => m,
+            Err(e) => {
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+                return;
+            }
+        };
+
+        let test_eval_count_after = {
+            let mut idx = state_bg.index.write().await;
+            if split_bg == "test" {
+                let next = idx
+                    .test_eval_counts
+                    .get(&fingerprint_bg)
+                    .copied()
+                    .unwrap_or(0)
+                    + 1;
+                idx.test_eval_counts.insert(fingerprint_bg.clone(), next);
+            } else if let Some(r) = idx.runs.iter_mut().find(|r| r.run_id == run_id_bg) {
+                r.last_val_metrics = Some(metrics.clone());
+            }
+            if let Err(e) = idx.save_atomic(&state_bg.index_path) {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Failed to persist evaluation results to project_index.json: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            if split_bg == "test" {
+                idx.test_eval_counts.get(&fingerprint_bg).copied()
+            } else {
+                None
+            }
+        };
+
+        state_bg
+            .set_job_stats(
+                &job_id_bg,
+                serde_json::json!({
+                    "run_id": run_id_bg,
+                    "split": split_bg,
+                    "eval_report_path": report_path.display().to_string(),
+                    "metrics": metrics,
+                    "test_eval_count_after": test_eval_count_after,
+                }),
+            )
+            .await;
+        state_bg
+            .push_job_log(
+                &job_id_bg,
+                JobStatus::Succeeded,
+                1.0,
+                format!(
+                    "Evaluation of {run_id_bg} on split '{split_bg}' finished (combined_score={:.3}).",
+                    metrics.combined_score
+                ),
+            )
+            .await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "job_id": job_id, "run_id": run_id, "split": split })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct ImportDotsKeypoint {
+    x: f32,
+    y: f32,
+    score: f32,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct ImportDotsFrame {
+    timestamp_ms: u64,
+    keypoints: Vec<ImportDotsKeypoint>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportDotsSource {
+    model_id: String,
+    model_version: String,
+    licence: String,
+    #[serde(default)]
+    commercial_ok: bool,
+    #[serde(default)]
+    model_sha256: Option<String>,
+    source_skeleton_name: String,
+    #[serde(default)]
+    score_divisor: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportDotsRequest {
+    video_id: String,
+    source: ImportDotsSource,
+    coordinate_space: String,
+    joint_map: BTreeMap<String, usize>,
+    #[serde(default)]
+    target_skeleton_id: Option<SkeletonId>,
+    frames: Vec<ImportDotsFrame>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+fn is_lowercase_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn start_import_dots_job(
+    State(state): State<AppState>,
+    payload: Result<Json<ImportDotsRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(json) => json,
+        Err(err) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid import-dots request body: {err}"),
+            );
+        }
+    };
+    // Validate video and dimensions.
+    let video = {
+        let idx = state.index.read().await;
+        idx.videos.iter().find(|v| v.video_id == req.video_id).cloned()
+    };
+    let Some(video) = video else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("video '{}' not found in project index", req.video_id),
+        );
+    };
+    if video.width == 0 || video.height == 0 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "video '{}' has unknown dimensions ({}x{}); width and height must be > 0",
+                video.video_id, video.width, video.height
+            ),
+        );
+    }
+    if req.source.licence.trim().is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "source.licence is required and must be non-empty",
+        );
+    }
+    if req.source.model_id.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "source.model_id is required");
+    }
+    if req.source.model_version.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "source.model_version is required");
+    }
+    if req.source.source_skeleton_name.trim().is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "source.source_skeleton_name is required",
+        );
+    }
+    let coord_space_normalized = match req.coordinate_space.trim().to_ascii_lowercase().as_str() {
+        "normalized" => true,
+        "pixels" => false,
+        other => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid coordinate_space '{other}' (expected 'normalized' or 'pixels')"),
+            );
+        }
+    };
+    let coord_space_str = if coord_space_normalized { "normalized" } else { "pixels" };
+    if req.frames.is_empty() || req.frames.len() > 20_000 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "frames must contain between 1 and 20000 frames (got {})",
+                req.frames.len()
+            ),
+        );
+    }
+    for i in 1..req.frames.len() {
+        if req.frames[i].timestamp_ms <= req.frames[i - 1].timestamp_ms {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "non_monotonic_timestamps: frame {i} timestamp_ms {} must be strictly greater than frame {} timestamp_ms {}",
+                    req.frames[i].timestamp_ms,
+                    i - 1,
+                    req.frames[i - 1].timestamp_ms
+                ),
+            );
+        }
+    }
+    let frame_kp_count = req.frames[0].keypoints.len();
+    for (i, frame) in req.frames.iter().enumerate() {
+        if frame.keypoints.len() != frame_kp_count {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "ragged frames: frame {i} has {} keypoints, expected uniform {} from frame 0",
+                    frame.keypoints.len(),
+                    frame_kp_count
+                ),
+            );
+        }
+    }
+    let target_skeleton = req.target_skeleton_id.unwrap_or(SkeletonId::Coco17);
+    let joint_names = target_skeleton.joint_names();
+    let bad_keys: Vec<&str> = req
+        .joint_map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !joint_names.contains(k))
+        .collect();
+    if !bad_keys.is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "joint_map contains unknown joint name(s) for skeleton {:?}: {}",
+                target_skeleton,
+                bad_keys.join(", ")
+            ),
+        );
+    }
+    if let Some(max_idx) = req.joint_map.values().copied().max()
+        && max_idx >= frame_kp_count
+    {
+        let offending: Vec<String> = req
+            .joint_map
+            .iter()
+            .filter(|(_, idx)| **idx >= frame_kp_count)
+            .map(|(joint, idx)| format!("{joint}={idx}"))
+            .collect();
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "joint_map source index out of range for frame keypoint count {frame_kp_count}: {}",
+                offending.join(", ")
+            ),
+        );
+    }
+    let score_divisor = req.source.score_divisor.unwrap_or(1.0);
+    if !score_divisor.is_finite() || score_divisor <= 0.0 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "source.score_divisor must be finite and > 0 (got {score_divisor})"
+            ),
+        );
+    }
+    for (fi, frame) in req.frames.iter().enumerate() {
+        for (ki, kp) in frame.keypoints.iter().enumerate() {
+            if !kp.x.is_finite() || !kp.y.is_finite() || !kp.score.is_finite() {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "non-finite keypoint value at frame {fi} keypoint {ki}: x={}, y={}, score={}",
+                        kp.x, kp.y, kp.score
+                    ),
+                );
+            }
+            let scaled = kp.score / score_divisor;
+            if !scaled.is_finite() || !(0.0..=1.0).contains(&scaled) {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "keypoint score {} at frame {fi} keypoint {ki} scales to {scaled} which is outside 0.0..=1.0 after dividing by score_divisor={score_divisor}; pass an explicit source.score_divisor (e.g. 100.0 for 0-100 scores) so scores normalize to 0..=1",
+                        kp.score
+                    ),
+                );
+            }
+        }
+    }
+
+    let dot_path = state
+        .data_dir
+        .join("dots")
+        .join(format!("{}.json", video.video_id));
+    let existing_dot = video
+        .dot_table_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && FsPath::new(p).is_file())
+        .is_some()
+        || dot_path.is_file();
+    if existing_dot && !req.overwrite {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "video '{}' already has a dot table; pass overwrite=true to replace it",
+                video.video_id
+            ),
+        );
+    }
+
+    let (job_id, scope_guard) = match state
+        .try_create_exclusive_job("import_dots", "extract_dots")
+        .await
+    {
+        Ok(pair) => pair,
+        Err(active_job_id) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("A dot extraction/import job is already running (job_id: {active_job_id})"),
+                    "active_job_id": active_job_id,
+                })),
+            )
+                .into_response();
+        }
+    };
+    {
+        let _guard = scope_guard;
+        state
+            .push_job_log(
+                &job_id,
+                JobStatus::Running,
+                0.2,
+                format!(
+                    "Importing {} external landmark frame(s) for {}...",
+                    req.frames.len(),
+                    video.video_id
+                ),
+            )
+            .await;
+
+        // Raw frames JSON sidecar + provenance hash.
+        let frames_bytes = match serde_json::to_vec(&req.frames) {
+            Ok(b) => b,
+            Err(e) => {
+                state.fail_job(&job_id, format!("serialize raw frames: {e}")).await;
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(&frames_bytes);
+        let source_landmarks_sha256 = format!("{:x}", hasher.finalize());
+
+        let (pose_model_id, pose_model_sha256) =
+            if let Some(raw_sha) = req.source.model_sha256.as_deref() {
+                let sha = raw_sha.trim();
+                if !is_lowercase_sha256_hex(sha) {
+                    state
+                        .fail_job(
+                            &job_id,
+                            "source.model_sha256 must be 64 lowercase hex characters".to_string(),
+                        )
+                        .await;
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        "source.model_sha256 must be 64 lowercase hex characters",
+                    );
+                }
+                (req.source.model_id.clone(), sha.to_string())
+            } else {
+                let mut descriptor: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+                descriptor.insert("external_model_id", serde_json::json!(req.source.model_id));
+                descriptor.insert("model_version", serde_json::json!(req.source.model_version));
+                descriptor.insert(
+                    "source_skeleton_name",
+                    serde_json::json!(req.source.source_skeleton_name),
+                );
+                descriptor.insert("joint_map", serde_json::json!(req.joint_map));
+                descriptor.insert("coordinate_space", serde_json::json!(coord_space_str));
+                descriptor.insert("score_divisor", serde_json::json!(score_divisor));
+                let bytes = serde_json::to_vec(&descriptor).unwrap_or_default();
+                let mut h = Sha256::new();
+                h.update(bytes);
+                let sha = format!("{:x}", h.finalize());
+                (format!("external:{}", req.source.model_id), sha)
+            };
+
+        let raw_dir = state.data_dir.join("dots_raw");
+        if let Err(e) = fs::create_dir_all(&raw_dir) {
+            state.fail_job(&job_id, e.to_string()).await;
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        let raw_path = raw_dir.join(format!(
+            "{}_{}.json",
+            video.video_id, source_landmarks_sha256
+        ));
+        if !raw_path.is_file() {
+            let tmp = raw_path.with_extension("json.tmp");
+            if let Err(e) = fs::write(&tmp, &frames_bytes).and_then(|_| fs::rename(&tmp, &raw_path))
+            {
+                let _ = fs::remove_file(&tmp);
+                state.fail_job(&job_id, e.to_string()).await;
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+
+        let width = video.width as f32;
+        let height = video.height as f32;
+        let canonical_names: Vec<String> =
+            target_skeleton.joint_names().iter().map(|s| s.to_string()).collect();
+        let mut frames = Vec::with_capacity(req.frames.len());
+        for (i, frame) in req.frames.iter().enumerate() {
+            let mut keypoints = Vec::with_capacity(canonical_names.len());
+            for joint in target_skeleton.joint_names() {
+                if let Some(&src_idx) = req.joint_map.get(*joint) {
+                    let kp = &frame.keypoints[src_idx];
+                    let x = if coord_space_normalized {
+                        kp.x * width
+                    } else {
+                        kp.x
+                    };
+                    let y = if coord_space_normalized {
+                        kp.y * height
+                    } else {
+                        kp.y
+                    };
+                    let score = (kp.score / score_divisor).clamp(0.0, 1.0);
+                    keypoints.push(motions_core::Keypoint::new(x, y, score));
+                } else {
+                    keypoints.push(motions_core::Keypoint::new(0.0, 0.0, 0.0));
+                }
+            }
+            frames.push(DotTableFrame {
+                frame_index: i as u64,
+                timestamp_ms: frame.timestamp_ms,
+                person_bbox: None,
+                keypoints,
+            });
+        }
+        let duration_ms = req.frames.last().map(|f| f.timestamp_ms).unwrap_or(0);
+        let table = DotTable {
+            header: DotTableHeader {
+                video_id: video.video_id.clone(),
+                person_id: video.person_id.clone(),
+                source_fps: video.fps,
+                width: video.width,
+                height: video.height,
+                duration_ms,
+                skeleton_id: target_skeleton,
+                joint_names: canonical_names,
+                coordinate_space: CoordinateSpace::Pixels,
+                pose_model_id: pose_model_id.clone(),
+                pose_model_version: req.source.model_version.clone(),
+                pose_model_sha256: pose_model_sha256.clone(),
+                detector_model_id: None,
+                detector_model_sha256: None,
+                source_joint_map: Some(req.joint_map.clone()),
+                source_landmarks_sha256: Some(source_landmarks_sha256.clone()),
+            },
+            frames,
+        };
+        if let Err(e) = write_dot_table(&dot_path, &table) {
+            state.fail_job(&job_id, e.to_string()).await;
+            return json_err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+        let dot_path_str = dot_path.display().to_string();
+        let raw_path_str = raw_path.display().to_string();
+        let frame_count = table.frames.len();
+        {
+            let mut idx = state.index.write().await;
+            if let Some(v) = idx
+                .videos
+                .iter_mut()
+                .find(|v| v.video_id == video.video_id)
+            {
+                v.dot_table_path = Some(dot_path_str.clone());
+                v.reps_proposed = false;
+            }
+            idx.mark_step_updated("dots");
+            if let Err(e) = idx.save_atomic(&state.index_path) {
+                state.fail_job(&job_id, e.to_string()).await;
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+        let result = serde_json::json!({
+            "video_id": video.video_id,
+            "dot_table_path": dot_path_str,
+            "raw_landmarks_path": raw_path_str,
+            "pose_model_id": pose_model_id,
+            "pose_model_sha256": pose_model_sha256,
+            "source_landmarks_sha256": source_landmarks_sha256,
+            "frame_count": frame_count,
+        });
+        state.set_job_stats(&job_id, result.clone()).await;
+        state
+            .push_job_log(
+                &job_id,
+                JobStatus::Succeeded,
+                1.0,
+                format!(
+                    "Imported {frame_count} external landmark frame(s) for {} (pose_model_id={}{}).",
+                    video.video_id,
+                    pose_model_id,
+                    if req.source.commercial_ok { ", commercial_ok=true" } else { "" }
+                ),
+            )
+            .await;
+        let mut response = result;
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("job_id".to_string(), serde_json::json!(job_id));
+        }
+        (StatusCode::ACCEPTED, Json(response)).into_response()
+    }
 }
 
 async fn ws_job_logs(
@@ -5743,18 +10149,27 @@ async fn handle_activity_ws(mut socket: WebSocket, state: AppState) {
             job_evt = job_rx.recv() => {
                 match job_evt {
                     Ok(evt) => {
-                        let kind = state
-                            .jobs
-                            .read()
-                            .await
-                            .get(&evt.job_id)
-                            .map(|j| j.kind.clone());
+                        let (kind, run_id) = {
+                            let jobs = state.jobs.read().await;
+                            match jobs.get(&evt.job_id) {
+                                Some(j) => (
+                                    Some(j.kind.clone()),
+                                    j.stats
+                                        .as_ref()
+                                        .and_then(|s| s.get("run_id"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string),
+                                ),
+                                None => (None, None),
+                            }
+                        };
                         let step_id = kind.as_deref().and_then(job_kind_to_step_id);
                         let msg = serde_json::json!({
                             "type": "job",
                             "event": evt,
                             "kind": kind,
                             "step_id": step_id,
+                            "run_id": run_id,
                         });
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             break;
@@ -5820,9 +10235,13 @@ async fn list_runs(
         Ok(Query(q)) => q,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid query: {e}")),
     };
-    let (active_run_id, mut runs) = {
+    let (active_run_id, mut runs, test_budget) = {
         let idx = state.index.read().await;
-        (idx.active_run_id.clone(), idx.runs.clone())
+        (
+            idx.active_run_id.clone(),
+            idx.runs.clone(),
+            compute_test_budget(&idx),
+        )
     };
     runs.reverse(); // newest first
     let total = runs.len();
@@ -5835,6 +10254,7 @@ async fn list_runs(
         "offset": offset,
         "limit": limit,
         "runs": slice,
+        "test_budget": test_budget,
     }))
     .into_response()
 }
@@ -5888,6 +10308,37 @@ async fn promote_run(State(state): State<AppState>, Path(id): Path<String>) -> R
     let Some(run) = run_opt else {
         return json_err(StatusCode::NOT_FOUND, format!("Training run '{id}' not found."));
     };
+    if run.external_dots_only {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "external_dots_not_shippable",
+            format!(
+                "Run '{id}' was trained on research/offline-only external landmark dots and cannot be promoted to the live shipping bundle. Register a matching ONNX seeing model and re-extract dot tables, then train again."
+            ),
+            Some(serde_json::json!({
+                "run_id": id,
+                "external_dots_only": true,
+            })),
+            vec![
+                GuardrailSuggestedTool {
+                    tool: "models_register".to_string(),
+                    args: Some(serde_json::json!({})),
+                },
+                GuardrailSuggestedTool {
+                    tool: "models_catalog".to_string(),
+                    args: None,
+                },
+                GuardrailSuggestedTool {
+                    tool: "extract_dots".to_string(),
+                    args: Some(serde_json::json!({
+                        "reextract_mismatched": true,
+                        "wait": false
+                    })),
+                },
+            ],
+        )
+        .into_response();
+    }
     let src_bundle_dir = PathBuf::from(&run.bundle_dir);
     if !src_bundle_dir.join("manifest.json").is_file() {
         return json_err(
@@ -6371,6 +10822,30 @@ pub fn settings_schema() -> Vec<serde_json::Value> {
             None,
             "Duration in seconds that a leased label task card is reserved for one (actor, model) before another reviewer can claim it; must be between 30 and 3600.",
         ),
+        (
+            "distinct_models_for_consensus",
+            "bool",
+            None,
+            None,
+            None,
+            "When true, agent label consensus only promotes to accepted when agreeing votes span at least consensus_min_votes distinct model strings.",
+        ),
+        (
+            "max_test_evals_per_lock",
+            "int",
+            Some(serde_json::json!(1)),
+            Some(serde_json::json!(1000)),
+            None,
+            "Maximum number of locked-test evaluations allowed per frozen test set fingerprint before an explicit acknowledge_test_reuse override is required; must be between 1 and 1000.",
+        ),
+        (
+            "allow_custom_training_methods",
+            "bool",
+            None,
+            None,
+            None,
+            "Allow train_start to execute custom Python training methods saved under <data_dir>/methods/. When enabled, custom methods run as trusted local Python code with your OS user permissions (this is not an OS security sandbox). Requires a loopback-only server bind; default false.",
+        ),
     ];
 
     let defaults = serde_json::to_value(WorkbenchSettings::default()).unwrap_or_default();
@@ -6424,13 +10899,33 @@ struct UpdateSettingsQuery {
     dry_run: bool,
 }
 
+fn merge_json_values(base: &mut serde_json::Value, patch: &serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                match base_map.get_mut(k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge_json_values(existing, v);
+                    }
+                    _ => {
+                        base_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (base_slot, patch_val) => {
+            *base_slot = patch_val.clone();
+        }
+    }
+}
+
 async fn update_settings(
     State(state): State<AppState>,
     query: Result<Query<UpdateSettingsQuery>, axum::extract::rejection::QueryRejection>,
-    payload: Result<Json<WorkbenchSettings>, JsonRejection>,
+    payload: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
     let dry_run = query.ok().is_some_and(|q| q.0.dry_run);
-    let Json(settings) = match payload {
+    let Json(patch) = match payload {
         Ok(j) => j,
         Err(err) => {
             let msg = format!("invalid settings body: {err}");
@@ -6449,9 +10944,46 @@ async fn update_settings(
             return json_err(StatusCode::BAD_REQUEST, msg);
         }
     };
+    if !patch.is_object() {
+        let msg = "invalid settings body: expected a JSON object".to_string();
+        if dry_run {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "dry_run": true,
+                    "valid": false,
+                    "error": msg,
+                    "changes": [],
+                })),
+            )
+                .into_response();
+        }
+        return json_err(StatusCode::BAD_REQUEST, msg);
+    }
+    let old_settings = state.index.read().await.settings.clone();
+    let old_json = serde_json::to_value(&old_settings).unwrap_or_default();
+    let mut merged_json = old_json.clone();
+    merge_json_values(&mut merged_json, &patch);
+    let settings: WorkbenchSettings = match serde_json::from_value(merged_json) {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("invalid settings body: {err}");
+            if dry_run {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "dry_run": true,
+                        "valid": false,
+                        "error": msg,
+                        "changes": [],
+                    })),
+                )
+                    .into_response();
+            }
+            return json_err(StatusCode::BAD_REQUEST, msg);
+        }
+    };
     if dry_run {
-        let old_settings = state.index.read().await.settings.clone();
-        let old_json = serde_json::to_value(&old_settings).unwrap_or_default();
         let new_json = serde_json::to_value(&settings).unwrap_or_default();
         let mut changes = Vec::new();
         diff_json_values("", &old_json, &new_json, &mut changes);
@@ -6538,8 +11070,54 @@ async fn evaluate_frame(
     State(state): State<AppState>,
     Json(req): Json<EvaluateFrameRequest>,
 ) -> Response {
-    let exercise = parse_exercise(&req.exercise_id);
-    let bridge_cfg = state.index.read().await.settings.bridge.clone();
+    let engine = req.engine.trim().to_ascii_lowercase();
+    let exercise_id = req.exercise_id.trim().to_string();
+    let baseline_exercise = match validate_evaluation_exercise(&engine, &exercise_id) {
+        Ok(ex) => ex,
+        Err((status, msg)) => return json_err(status, msg),
+    };
+    let (bridge_cfg, min_score, all_videos) = {
+        let idx = state.index.read().await;
+        (
+            idx.settings.bridge.clone(),
+            idx.settings.bridge.min_keypoint_score,
+            idx.videos.clone(),
+        )
+    };
+    let profile = match load_layered_profile(&state, &exercise_id).await {
+        Ok(p) => p.map(|(profile, _)| profile),
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to load profile '{exercise_id}': {e}"),
+            );
+        }
+    };
+    let needs_reference_profile = profile
+        .as_ref()
+        .is_some_and(|p| p.faults.iter().any(|f| f.reference_rule.is_some()));
+    let reference_profile = if needs_reference_profile {
+        let videos_for_refs = all_videos;
+        let ex_for_refs = exercise_id.clone();
+        let profile_for_refs = profile.clone();
+        tokio::task::spawn_blocking(move || {
+            evidence::compute_reference_pose_profile(
+                &videos_for_refs,
+                &ex_for_refs,
+                None,
+                profile_for_refs.as_ref(),
+                min_score,
+                &RepFinderConfig::default(),
+            )
+            .ok()
+            .flatten()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let window = build_window(
         &req.frames,
         req.frame_width,
@@ -6550,8 +11128,24 @@ async fn evaluate_frame(
         req.camera_roll_rad,
         &bridge_cfg,
     );
+    let rolling_start = window
+        .end_timestamp_ms
+        .saturating_sub(window.window_config.duration_ms);
+    let rolling_end = window.end_timestamp_ms;
+    let code_faults = || {
+        compute_live_rubric_code_faults(
+            profile.as_ref(),
+            &exercise_id,
+            &req.frames,
+            rolling_start,
+            rolling_end,
+            req.skeleton_id,
+            min_score,
+            reference_profile.as_ref(),
+        )
+    };
 
-    if req.engine == "onnx" {
+    if engine == "onnx" {
         let mut guard = state.judging.lock().expect("judging mutex");
         let Some(backend) = guard.as_mut() else {
             return json_err(
@@ -6559,15 +11153,27 @@ async fn evaluate_frame(
                 "No trained ONNX judging bundle is loaded. Complete Training Steps 1–5 to train and export a model first.",
             );
         };
-        return match backend.evaluate_window(exercise, &window) {
-            Ok(out) => Json(out).into_response(),
+        return match backend.evaluate_window(&exercise_id, &window) {
+            Ok(out) => {
+                let value = serde_json::to_value(&out)
+                    .unwrap_or_else(|_| serde_json::json!({ "error": "failed to serialize evaluation" }));
+                Json(attach_rubric_code_faults(value, code_faults())).into_response()
+            }
             Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
     }
 
+    let Some(exercise) = baseline_exercise else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "baseline engine requires one of the starter exercises".to_string(),
+        );
+    };
     let mut eval = AngleRuleEvaluator::new(exercise);
     let out = eval.evaluate_window(&window);
-    Json(out).into_response()
+    let value = serde_json::to_value(&out)
+        .unwrap_or_else(|_| serde_json::json!({ "error": "failed to serialize evaluation" }));
+    Json(attach_rubric_code_faults(value, code_faults())).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -6594,6 +11200,9 @@ async fn ws_live(ws: WebSocketUpgrade, State(state): State<AppState>) -> Respons
 
 async fn handle_live_ws(mut socket: WebSocket, state: AppState) {
     let mut session: Option<LiveSession> = None;
+    let mut session_profile: Option<ExerciseProfile> = None;
+    let mut session_reference_profile: Option<BTreeMap<String, f32>> = None;
+    let mut session_min_score: f32 = 0.3;
 
     while let Some(Ok(msg)) = socket.recv().await {
         let Message::Text(text) = msg else { continue };
@@ -6609,29 +11218,117 @@ async fn handle_live_ws(mut socket: WebSocket, state: AppState) {
             }
         };
 
-        let exercise = parse_exercise(&parsed.exercise_id);
-        let bridge_cfg = if session.is_none() {
-            Some(state.index.read().await.settings.bridge.clone())
-        } else {
-            None
-        };
-        let s = session.get_or_insert_with(|| {
-            LiveSession::new(
-                exercise,
+        let engine = parsed.engine.trim().to_ascii_lowercase();
+        if let Err((_, msg)) =
+            validate_evaluation_exercise(&engine, &parsed.exercise_id)
+        {
+            let err = serde_json::to_string(&LiveErrorMessage { error: msg })
+                .unwrap_or_default();
+            let _ = socket.send(Message::Text(err.into())).await;
+            continue;
+        }
+        let exercise_id = parsed.exercise_id.trim().to_string();
+
+        // Recreate the session (and reset baseline counters) whenever the incoming
+        // exercise_id, engine, or geometry changes mid-connection.
+        let needs_recreate = session.as_ref().is_none_or(|s| {
+            s.exercise_id != exercise_id
+                || s.engine != engine
+                || s.width != parsed.frame_width
+                || s.height != parsed.frame_height
+                || s.skeleton_id != parsed.skeleton_id
+        });
+        if needs_recreate {
+            if engine == "onnx" {
+                let mut guard = state.judging.lock().expect("judging mutex");
+                if let Some(backend) = guard.as_mut() {
+                    backend.reset_counters();
+                }
+            }
+            let (bridge_cfg, min_score, all_videos) = {
+                let idx = state.index.read().await;
+                (
+                    idx.settings.bridge.clone(),
+                    idx.settings.bridge.min_keypoint_score,
+                    idx.videos.clone(),
+                )
+            };
+            let profile = match load_layered_profile(&state, &exercise_id).await {
+                Ok(p) => p.map(|(profile, _)| profile),
+                Err(e) => {
+                    let err = serde_json::to_string(&LiveErrorMessage {
+                        error: format!("failed to load profile '{exercise_id}': {e}"),
+                    })
+                    .unwrap_or_default();
+                    let _ = socket.send(Message::Text(err.into())).await;
+                    continue;
+                }
+            };
+            let needs_reference_profile = profile
+                .as_ref()
+                .is_some_and(|p| p.faults.iter().any(|f| f.reference_rule.is_some()));
+            let reference_profile = if needs_reference_profile {
+                let videos_for_refs = all_videos;
+                let ex_for_refs = exercise_id.clone();
+                let profile_for_refs = profile.clone();
+                tokio::task::spawn_blocking(move || {
+                    evidence::compute_reference_pose_profile(
+                        &videos_for_refs,
+                        &ex_for_refs,
+                        None,
+                        profile_for_refs.as_ref(),
+                        min_score,
+                        &RepFinderConfig::default(),
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            session = Some(LiveSession::new(
+                exercise_id.clone(),
+                engine.clone(),
                 parsed.frame_width,
                 parsed.frame_height,
                 parsed.skeleton_id,
-                bridge_cfg.unwrap_or_default(),
-            )
-        });
-        s.buffer.push(parsed.frame);
+                bridge_cfg,
+            ));
+            session_profile = profile;
+            session_reference_profile = reference_profile;
+            session_min_score = min_score;
+        }
 
-        if let Some(window) = s.buffer.build_latest(parsed.camera_roll_rad) {
-            let payload = if parsed.engine == "onnx" {
+        let s = session.as_mut().expect("session exists");
+        s.push_frame(parsed.frame);
+
+        if let Some(window) = s.build_window(parsed.camera_roll_rad) {
+            let rolling_end = window.end_timestamp_ms;
+            let rolling_start = rolling_end.saturating_sub(window.window_config.duration_ms);
+            let faults = compute_live_rubric_code_faults(
+                session_profile.as_ref(),
+                &exercise_id,
+                &s.recent_frames,
+                rolling_start,
+                rolling_end,
+                s.skeleton_id,
+                session_min_score,
+                session_reference_profile.as_ref(),
+            );
+
+            let payload = if engine == "onnx" {
                 let mut guard = state.judging.lock().expect("judging mutex");
                 match guard.as_mut() {
-                    Some(backend) => match backend.evaluate_window(exercise, &window) {
-                        Ok(out) => serde_json::to_string(&out).unwrap_or_default(),
+                    Some(backend) => match backend.evaluate_window(&exercise_id, &window) {
+                        Ok(out) => {
+                            let value = serde_json::to_value(&out)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            serde_json::to_string(&attach_rubric_code_faults(value, faults))
+                                .unwrap_or_default()
+                        }
                         Err(e) => serde_json::to_string(&LiveErrorMessage {
                             error: e.to_string(),
                         })
@@ -6643,8 +11340,19 @@ async fn handle_live_ws(mut socket: WebSocket, state: AppState) {
                     .unwrap_or_default(),
                 }
             } else {
-                let out = s.baseline.evaluate_window(&window);
-                serde_json::to_string(&out).unwrap_or_default()
+                match s.evaluate(&window) {
+                    Some(out) => {
+                        let value = serde_json::to_value(&out)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        serde_json::to_string(&attach_rubric_code_faults(value, faults))
+                            .unwrap_or_default()
+                    }
+                    None => serde_json::to_string(&LiveErrorMessage {
+                        error: "Angle Rules baseline only available for squat, glute_bridge, bird_dog"
+                            .to_string(),
+                    })
+                    .unwrap_or_default(),
+                }
             };
 
             if socket.send(Message::Text(payload.into())).await.is_err() {
@@ -6654,11 +11362,46 @@ async fn handle_live_ws(mut socket: WebSocket, state: AppState) {
     }
 }
 
-fn parse_exercise(id: &str) -> ExerciseId {
-    match id {
-        "glute_bridge" => ExerciseId::GluteBridge,
-        "bird_dog" => ExerciseId::BirdDog,
-        _ => ExerciseId::Squat,
+fn parse_exercise(id: &str) -> Option<ExerciseId> {
+    match id.trim() {
+        "squat" => Some(ExerciseId::Squat),
+        "glute_bridge" => Some(ExerciseId::GluteBridge),
+        "bird_dog" => Some(ExerciseId::BirdDog),
+        _ => None,
+    }
+}
+
+/// Validates `(engine, exercise_id)` for Testing and `/ws/live` evaluation:
+/// `onnx` accepts any non-empty `exercise_id`; `baseline` (Angle Rules) stays starter-3 only.
+fn validate_evaluation_exercise(
+    engine: &str,
+    exercise_id: &str,
+) -> Result<Option<ExerciseId>, (StatusCode, String)> {
+    let engine_lower = engine.trim().to_ascii_lowercase();
+    if engine_lower != "onnx" && engine_lower != "baseline" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid engine '{engine}' (expected 'onnx' or 'baseline')"),
+        ));
+    }
+    let ex = exercise_id.trim();
+    if ex.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "exercise_id must not be empty".to_string(),
+        ));
+    }
+    if engine_lower == "onnx" {
+        return Ok(parse_exercise(ex));
+    }
+    match parse_exercise(ex) {
+        Some(exercise) => Ok(Some(exercise)),
+        None => Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "exercise '{ex}' is not supported for evaluation: Angle Rules baseline only available for squat, glute_bridge, bird_dog"
+            ),
+        )),
     }
 }
 
@@ -6818,6 +11561,9 @@ pub fn classify_activity(
         ("POST", ["api", "environment", "setup-python"]) => {
             (None, None, "Started Python training environment setup".to_string())
         }
+        ("POST", ["api", "environment", "accelerator", "check"]) => {
+            (None, None, "Re-checked accelerator (GPU self-test)".to_string())
+        }
         ("GET", ["api", "guide"]) => (None, None, "Read motions-lab guide".to_string()),
         ("GET", ["api", "guide", topic]) => {
             (None, None, format!("Read motions-lab guide ({topic})"))
@@ -6964,6 +11710,8 @@ mod tests {
             sha256: None,
             input_size: vec![1, 192, 192, 3],
             output_format: OneStageFormat::MoveNet17,
+            joint_map: None,
+            source_keypoint_count: None,
             notes: String::new(),
         }
     }
@@ -6988,6 +11736,7 @@ mod tests {
             commercial_ok: Some(true),
             camera_view: Some("side".to_string()),
             reps_proposed: false,
+            tags: Vec::new(),
         }
     }
 
@@ -7191,6 +11940,246 @@ mod tests {
         assert_eq!(st_disp.label_counts.disputed, 1);
     }
 
+    fn completed_run_fixture(run_id: &str, created_at_ms: u64, videos_total: usize, train_videos: usize, test_videos: usize) -> TrainingRunEntry {
+        TrainingRunEntry {
+            run_id: run_id.to_string(),
+            created_at_ms,
+            epochs: 12,
+            selected_model: "baseline_2_supervised_tcn".to_string(),
+            metrics: TrainingRunMetrics {
+                phase_accuracy: 0.8,
+                rep_count_mae: 0.2,
+                quality_f1: 0.75,
+                fault_f1: 0.7,
+                combined_score: 2.25,
+                val_combined_score: None,
+            },
+            videos_total,
+            train_videos,
+            test_videos,
+            unique_people: 2,
+            labels_used: 2,
+            pose_model_id: "mv2".to_string(),
+            git_commit: None,
+            run_dir: format!("/runs/{run_id}"),
+            bundle_dir: format!("/runs/{run_id}/bundle"),
+            status: RunPromotionStatus::Promoted,
+            promotion_note: String::new(),
+            method: "builtin".to_string(),
+            method_sha256: None,
+            method_config: None,
+            test_adaptive_reuse: false,
+            external_dots_only: false,
+            last_val_metrics: None,
+            selected_per_tag: None,
+            device: None,
+            accelerator: None,
+        }
+    }
+
+    #[test]
+    fn train_command_args_and_env_are_uniform_for_builtin_and_custom_methods() {
+        let dir = FsPath::new("/tmp/motions_run_0001");
+        let index = FsPath::new("/tmp/data/project_index.json");
+        let out = dir.join("artifacts");
+        let rubrics = dir.join("rubrics_snapshot");
+        let profiles = dir.join("profiles_snapshot");
+        let config = dir.join("method_config.json");
+        let builtin_script = FsPath::new("/repo/training/train_and_eval.py");
+        let custom_script = dir.join("method_snapshot").join("train.py");
+
+        for script in [builtin_script, custom_script.as_path()] {
+            for dev in ["cuda", "mps", "cpu"] {
+                let args = build_train_command_args(&TrainCommandSpec {
+                    train_script: script,
+                    index_path: index,
+                    out_dir: &out,
+                    rubrics_dir: &rubrics,
+                    profiles_dir: &profiles,
+                    config_path: &config,
+                    epochs: 12,
+                    device: dev,
+                });
+                assert_eq!(args[0], script.as_os_str());
+                // Exact uniform shape ending in --device <dev>.
+                let expected_tail: Vec<std::ffi::OsString> = vec![
+                    "--rubrics-dir".into(),
+                    rubrics.as_os_str().to_os_string(),
+                    "--profiles-dir".into(),
+                    profiles.as_os_str().to_os_string(),
+                    "--config".into(),
+                    config.as_os_str().to_os_string(),
+                    "--epochs".into(),
+                    "12".into(),
+                    "--device".into(),
+                    dev.into(),
+                ];
+                assert!(args.ends_with(&expected_tail), "args={args:?}");
+                assert_eq!(
+                    args.iter().filter(|a| *a == "--device").count(),
+                    1,
+                    "exactly one --device for {script:?} / {dev}"
+                );
+                let device_pos = args.iter().position(|a| a == "--device").unwrap();
+                assert_eq!(args[device_pos + 1], std::ffi::OsString::from(dev));
+                for required in ["--index-path", "--out-dir", "--rubrics-dir", "--profiles-dir", "--config", "--epochs"] {
+                    assert_eq!(args.iter().filter(|a| *a == required).count(), 1, "missing/duplicate {required}");
+                }
+            }
+        }
+
+        let env = build_train_command_env();
+        assert!(env.contains(&("PYTORCH_ENABLE_MPS_FALLBACK", "1")));
+        assert_eq!(env.len(), 1);
+    }
+
+    fn ready_project_after_run1() -> ProjectIndex {
+        let mut idx = test_project();
+        idx.models.push(test_model("mv2"));
+        idx.active_pose_model_id = Some("mv2".to_string());
+        let mut v1 = test_video("v1", "p1", Split::Train, true);
+        v1.imported_at_ms = 100;
+        let mut v2 = test_video("v2", "p2", Split::Test, true);
+        v2.imported_at_ms = 110;
+        idx.videos.push(v1);
+        idx.videos.push(v2);
+        idx.labels.push(RepLabel {
+            label_id: "l1".to_string(),
+            video_id: "v1".to_string(),
+            person_id: "p1".to_string(),
+            exercise_id: "squat".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            quality: "good".to_string(),
+            created_at_ms: 200,
+            ..RepLabel::default()
+        });
+        idx.labels.push(RepLabel {
+            label_id: "l2".to_string(),
+            video_id: "v2".to_string(),
+            person_id: "p2".to_string(),
+            exercise_id: "squat".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            quality: "good".to_string(),
+            created_at_ms: 210,
+            ..RepLabel::default()
+        });
+        idx.runs.push(completed_run_fixture("run_0001", 1000, 2, 1, 1));
+        idx.active_run_id = Some("run_0001".to_string());
+        idx
+    }
+
+    #[test]
+    fn pipeline_status_tracks_run1_complete_and_run2_transitions() {
+        // 1) Run 1 complete with no changes since run_0001.
+        let idx = ready_project_after_run1();
+        let st1 = compute_pipeline_status_with_activity(
+            &idx,
+            true,
+            true,
+            2,
+            2,
+            2,
+            false,
+            &PipelineLiveActivity::default(),
+        );
+        assert_eq!(st1.run.current_number, 1);
+        assert_eq!(st1.run.current_id, "run_0001");
+        assert_eq!(st1.run.phase, PipelineRunPhase::Complete);
+        assert!(st1.steps.iter().all(|s| s.done && s.run_state == StepRunState::Done));
+        assert!(st1.next_action.is_none());
+
+        // 2) Run 2 triggered by importing a new video after run_0001.
+        let mut idx2 = ready_project_after_run1();
+        let mut v3 = test_video("v3", "p3", Split::Train, false);
+        v3.imported_at_ms = 2000;
+        idx2.videos.push(v3);
+        idx2.step_updated_at_ms.insert("videos".to_string(), 2000);
+        let st2 = compute_pipeline_status_with_activity(
+            &idx2,
+            true,
+            true,
+            2,
+            2,
+            2,
+            false,
+            &PipelineLiveActivity::default(),
+        );
+        assert_eq!(st2.run.current_number, 2);
+        assert_eq!(st2.run.current_id, "run_0002");
+        assert_eq!(st2.run.phase, PipelineRunPhase::InProgress);
+        assert_eq!(st2.steps[0].run_state, StepRunState::Reused); // seeing_model
+        assert_eq!(st2.steps[1].run_state, StepRunState::Done); // videos
+        assert_eq!(st2.steps[2].run_state, StepRunState::Pending); // dots
+        assert!(!st2.steps[6].done && st2.steps[6].run_state == StepRunState::Pending); // trained
+        assert!(!st2.steps[7].done && st2.steps[7].run_state == StepRunState::Pending); // bundle
+        assert_eq!(st2.next_action.as_ref().unwrap().step_id, "dots");
+
+        // 3) New video has dots & rep cards, but cards are still unlabeled -> blocks labels step.
+        idx2.videos[2].dot_table_path = Some("/dots/v3.json".to_string());
+        idx2.videos[2].reps_proposed = true;
+        let st3 = compute_pipeline_status_with_activity(
+            &idx2,
+            true,
+            true,
+            3,
+            3,
+            3,
+            false,
+            &PipelineLiveActivity {
+                new_video_unlabeled_cards: 1,
+                ..PipelineLiveActivity::default()
+            },
+        );
+        assert!(!st3.steps[5].done);
+        assert_eq!(st3.steps[5].run_state, StepRunState::Pending);
+        assert_eq!(st3.next_action.as_ref().unwrap().step_id, "labels");
+
+        // 4) Run 2 triggered by active train_benchmark job with no new videos.
+        let st4 = compute_pipeline_status_with_activity(
+            &idx,
+            true,
+            true,
+            2,
+            2,
+            2,
+            false,
+            &PipelineLiveActivity {
+                working_steps: vec!["trained".to_string()],
+                in_flight_train_run_id: Some("run_0002".to_string()),
+                ..PipelineLiveActivity::default()
+            },
+        );
+        assert_eq!(st4.run.current_number, 2);
+        assert_eq!(st4.run.current_id, "run_0002");
+        assert_eq!(st4.run.phase, PipelineRunPhase::Training);
+        assert!((0..6).all(|i| st4.steps[i].run_state == StepRunState::Reused));
+        assert!(!st4.steps[6].done && st4.steps[6].run_state == StepRunState::Working);
+        assert!(!st4.steps[7].done && st4.steps[7].run_state == StepRunState::Pending);
+
+        // 5) Run 2 triggered by re-extracting dots (stays Run 2 after job completes).
+        let mut idx5 = ready_project_after_run1();
+        idx5.step_updated_at_ms.insert("dots".to_string(), 2500);
+        let st5 = compute_pipeline_status_with_activity(
+            &idx5,
+            true,
+            true,
+            2,
+            2,
+            2,
+            false,
+            &PipelineLiveActivity::default(),
+        );
+        assert_eq!(st5.run.current_number, 2);
+        assert_eq!(st5.run.phase, PipelineRunPhase::InProgress);
+        assert_eq!(st5.steps[2].run_state, StepRunState::Done); // dots
+        assert_eq!(st5.steps[0].run_state, StepRunState::Reused); // seeing_model
+        assert!(!st5.steps[6].done && st5.steps[6].run_state == StepRunState::Pending);
+        assert!(!st5.steps[7].done && st5.steps[7].run_state == StepRunState::Pending);
+        assert_eq!(st5.next_action.as_ref().unwrap().step_id, "trained");
+    }
+
     fn collect_leaf_keys(value: &serde_json::Value, prefix: &str, out: &mut BTreeSet<String>) {
         if let Some(map) = value.as_object() {
             for (k, v) in map {
@@ -7231,7 +12220,7 @@ mod tests {
             assert!(
                 matches!(
                     entry["type"].as_str(),
-                    Some("int" | "float" | "string" | "enum")
+                    Some("int" | "float" | "string" | "enum" | "bool")
                 ),
                 "unexpected type for {key}: {}",
                 entry["type"]
@@ -7399,5 +12388,21 @@ mod tests {
         let (step, _, summary) = classify_activity("PUT", "/api/updates/prefs", 200);
         assert!(step.is_none());
         assert_eq!(summary, "Updated software update preferences");
+    }
+
+    #[test]
+    fn report_device_or_fallback_prefers_non_empty_report_device() {
+        assert_eq!(
+            report_device_or_fallback(&serde_json::json!({"device": "mps"}), "cpu"),
+            "mps"
+        );
+        assert_eq!(
+            report_device_or_fallback(&serde_json::json!({}), "cuda"),
+            "cuda"
+        );
+        assert_eq!(
+            report_device_or_fallback(&serde_json::json!({"device": "  "}), "cpu"),
+            "cpu"
+        );
     }
 }

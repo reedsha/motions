@@ -157,9 +157,10 @@ fn write_video_and_cards(
             rep_id: rep_id.clone(),
             video_id: video_id.to_string(),
             exercise_id: "squat".to_string(),
+            segment_kind: motions_core::SegmentKind::Cycle,
             person_id: person_id.to_string(),
             split: Split::Train,
-            camera_view: Some("side".to_string()),
+            camera_view: None,
             dataset: None,
             licence: None,
             rep,
@@ -170,7 +171,7 @@ fn write_video_and_cards(
                 clip: None,
                 reference: None,
             },
-            not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![] },
+            not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![], missing_required_joints: false },
             rubric: rubric_json,
             warnings: vec![],
             card_sha256: format!("sha_{rep_id}"),
@@ -202,8 +203,9 @@ fn write_video_and_cards(
         dataset: Some("gold_fixture".to_string()),
         licence: Some("CC-BY-4.0".to_string()),
         commercial_ok: Some(true),
-        camera_view: Some("side".to_string()),
+        camera_view: None,
         reps_proposed: false,
+        tags: Vec::new(),
     });
     rep_ids
 }

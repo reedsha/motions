@@ -14,7 +14,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use motions_core::{RepMetrics, RepSegment};
+use motions_core::{ANGLE_STEMS, RepMetrics, RepSegment, SignalStats};
 use serde::{Deserialize, Serialize};
 
 pub use crate::state::{FaultDecider, Verdict};
@@ -41,20 +41,64 @@ pub const SCALAR_METRICS: [&str; 16] = [
     "primary_rom_deg",
 ];
 
-const ANGLE_STEMS: [&str; 9] = [
-    "left_knee",
-    "right_knee",
-    "left_hip",
-    "right_hip",
-    "left_shoulder",
-    "right_shoulder",
-    "left_elbow",
-    "right_elbow",
-    "torso_tilt",
-];
+/// Statistic suffixes accepted for named-signal `code_rule.metric` values
+/// (`<signal_name>.<stat>`).
+pub const SIGNAL_STATS: [&str; 5] = ["min", "max", "mean", "std", "range"];
+
+/// Returns true when `name` is a valid named-signal key (`^[a-z][a-z0-9_]*$`).
+pub fn is_valid_signal_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Splits a `<signal_name>.<stat>` metric into its signal name and statistic suffix.
+/// Returns `None` when the metric is not in named-signal form.
+pub fn parse_signal_stat_metric(metric: &str) -> Option<(&str, &str)> {
+    let (name, stat) = metric.rsplit_once('.')?;
+    if is_valid_signal_name(name) && SIGNAL_STATS.contains(&stat) {
+        Some((name, stat))
+    } else {
+        None
+    }
+}
 
 fn default_auto_label_enabled() -> bool {
     true
+}
+
+fn default_top_n() -> usize {
+    3
+}
+
+/// Deterministic reference-profile deviation rule for a `code` fault.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceDeviationRule {
+    pub threshold_pct: f32,
+    #[serde(default = "default_top_n")]
+    pub top_n: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_rep_id: Option<String>,
+}
+
+/// One feature's measured deviation from the reference pose profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeatureDeviation {
+    pub feature: String,
+    pub measured: f32,
+    pub reference: f32,
+    pub diff_pct: f32,
+}
+
+/// Summary of comparing a segment pose profile against a reference pose profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceComparisonSummary {
+    pub deviation_pct: f32,
+    pub comparable_features: usize,
+    pub top_deviations: Vec<FeatureDeviation>,
 }
 
 /// Comparison operator for a numeric code rule (`gt`, `gte`, `lt`, `lte`).
@@ -105,6 +149,9 @@ pub struct CodeFaultRule {
     pub explanation_template: String,
 }
 
+/// Canonical 12 body-part joint fault targets shared by training and ONNX `joint_fault_logits`.
+pub const TARGET_JOINT_NAMES: [&str; 12] = motions_inference::judging::JOINT_FAULT_NAMES;
+
 /// One fault checklist entry inside an exercise rubric.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RubricFault {
@@ -118,12 +165,19 @@ pub struct RubricFault {
     pub focus_phases: Vec<String>,
     #[serde(default)]
     pub code_rule: Option<CodeFaultRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_rule: Option<ReferenceDeviationRule>,
     #[serde(default)]
     pub good_example: Option<String>,
     #[serde(default)]
     pub bad_example: Option<String>,
     #[serde(default = "default_auto_label_enabled")]
     pub auto_label_enabled: bool,
+    /// Joint fault targets this rubric fault maps to during training (`yes` verdict).
+    /// Must be a subset of `TARGET_JOINT_NAMES`. An explicit empty array means the fault
+    /// intentionally has no joint target; legacy files that omit the key use the starter fallback.
+    #[serde(default)]
+    pub target_joints: Vec<String>,
 }
 
 /// Versioned form rubric for one exercise.
@@ -168,9 +222,34 @@ impl Rubric {
                     );
                 }
             }
-            if fault.decided_by == FaultDecider::Code && fault.code_rule.is_none() {
+            let mut seen_joints = BTreeSet::new();
+            for joint in &fault.target_joints {
+                if !TARGET_JOINT_NAMES.contains(&joint.as_str()) {
+                    bail!(
+                        "fault '{}' target_joints contains invalid joint '{}' (expected one of the 12 core body joints)",
+                        fault.id,
+                        joint
+                    );
+                }
+                if !seen_joints.insert(joint.as_str()) {
+                    bail!(
+                        "fault '{}' target_joints has duplicate joint '{}'",
+                        fault.id,
+                        joint
+                    );
+                }
+            }
+            if fault.decided_by == FaultDecider::Code
+                && (fault.code_rule.is_some() == fault.reference_rule.is_some())
+            {
                 bail!(
-                    "fault '{}' has decided_by='code' and must define a code_rule",
+                    "fault '{}' has decided_by='code' and must define exactly one of code_rule or reference_rule",
+                    fault.id
+                );
+            }
+            if fault.decided_by == FaultDecider::Llm && fault.reference_rule.is_some() {
+                bail!(
+                    "fault '{}' has decided_by='llm' and must not define reference_rule",
                     fault.id
                 );
             }
@@ -187,6 +266,25 @@ impl Rubric {
                         "fault '{}' code_rule threshold must be finite (got {})",
                         fault.id,
                         rule.threshold
+                    );
+                }
+            }
+            if let Some(rule) = &fault.reference_rule {
+                if !rule.threshold_pct.is_finite()
+                    || rule.threshold_pct <= 0.0
+                    || rule.threshold_pct > 500.0
+                {
+                    bail!(
+                        "fault '{}' reference_rule threshold_pct must be finite and in (0, 500] (got {})",
+                        fault.id,
+                        rule.threshold_pct
+                    );
+                }
+                if !(1..=10).contains(&rule.top_n) {
+                    bail!(
+                        "fault '{}' reference_rule top_n must be between 1 and 10 (got {})",
+                        fault.id,
+                        rule.top_n
                     );
                 }
             }
@@ -221,11 +319,22 @@ pub fn is_valid_metric(metric: &str) -> bool {
             return true;
         }
     }
-    false
+    parse_signal_stat_metric(metric).is_some()
 }
 
 fn finite_opt(v: f32) -> Option<f32> {
     v.is_finite().then_some(v)
+}
+
+fn angle_stat_value(metrics: &RepMetrics, stem: &str, stat: &str) -> Option<f32> {
+    let key = format!("{stem}_deg");
+    let range = metrics.per_angle.get(&key)?;
+    match stat {
+        "min" => finite_opt(range.min),
+        "max" => finite_opt(range.max),
+        "range" => finite_opt(range.range),
+        _ => None,
+    }
 }
 
 /// Reads a measurable metric value from `RepSegment` / `RepMetrics`, returning `None` when unavailable.
@@ -239,6 +348,9 @@ pub fn metric_value(metric: &str, segment: &RepSegment, metrics: &RepMetrics) ->
         "duration_ms" => return finite_opt(metrics.duration_ms as f32),
         "descent_ms" => return finite_opt(metrics.descent_ms as f32),
         "ascent_ms" => return finite_opt(metrics.ascent_ms as f32),
+        "torso_tilt_min_deg" => return angle_stat_value(metrics, "torso_tilt", "min"),
+        "torso_tilt_max_deg" => return angle_stat_value(metrics, "torso_tilt", "max"),
+        "torso_tilt_range_deg" => return angle_stat_value(metrics, "torso_tilt", "range"),
         "knee_lr_diff_deg" => return metrics.left_right_diff_deg.knee_deg.and_then(finite_opt),
         "hip_lr_diff_deg" => return metrics.left_right_diff_deg.hip_deg.and_then(finite_opt),
         "shoulder_lr_diff_deg" => {
@@ -253,22 +365,56 @@ pub fn metric_value(metric: &str, segment: &RepSegment, metrics: &RepMetrics) ->
     }
 
     for stem in ANGLE_STEMS {
-        if metric == format!("{stem}_min_deg")
-            || metric == format!("{stem}_max_deg")
-            || metric == format!("{stem}_range_deg")
-        {
-            let key = format!("{stem}_deg");
-            let range = metrics.per_angle.get(&key)?;
-            if metric == format!("{stem}_min_deg") {
-                return finite_opt(range.min);
-            }
-            if metric == format!("{stem}_max_deg") {
-                return finite_opt(range.max);
-            }
-            return finite_opt(range.range);
+        if metric == format!("{stem}_min_deg") {
+            return angle_stat_value(metrics, stem, "min");
+        }
+        if metric == format!("{stem}_max_deg") {
+            return angle_stat_value(metrics, stem, "max");
+        }
+        if metric == format!("{stem}_range_deg") {
+            return angle_stat_value(metrics, stem, "range");
         }
     }
     None
+}
+
+fn signal_stat_value(stats: &SignalStats, stat: &str) -> Option<f32> {
+    match stat {
+        "min" => finite_opt(stats.min),
+        "max" => finite_opt(stats.max),
+        "mean" => finite_opt(stats.mean),
+        "std" => finite_opt(stats.std),
+        "range" => finite_opt(stats.range),
+        _ => None,
+    }
+}
+
+/// Reads `<signal_name>.<stat>` from `signal_stats` first, otherwise falls back to the
+/// existing scalar/angle metric map.
+pub fn metric_value_with_signals(
+    metric: &str,
+    segment: &RepSegment,
+    metrics: &RepMetrics,
+    signal_stats: &BTreeMap<String, SignalStats>,
+) -> Option<f32> {
+    if let Some((name, stat)) = parse_signal_stat_metric(metric)
+        && let Some(stats) = signal_stats.get(name)
+    {
+        return signal_stat_value(stats, stat);
+    }
+    metric_value(metric, segment, metrics)
+}
+
+fn primary_signal_stats(segment: &RepSegment) -> SignalStats {
+    let min = segment.primary_min_deg;
+    let max = segment.primary_max_deg;
+    SignalStats {
+        min,
+        max,
+        mean: (min + max) / 2.0,
+        std: 0.0,
+        range: max - min,
+    }
 }
 
 fn fmt_num(v: f32) -> String {
@@ -289,10 +435,150 @@ pub struct CodeFaultEvaluation {
     pub measured_value: Option<f32>,
     pub threshold: Option<f32>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deviations: Vec<FeatureDeviation>,
 }
 
-fn evaluate_rule(fault_id: &str, rule: &CodeFaultRule, segment: &RepSegment, metrics: &RepMetrics) -> CodeFaultEvaluation {
-    let measured = metric_value(&rule.metric, segment, metrics).filter(|v| v.is_finite());
+/// Denominator floor (in percentage-point terms) for one pose-profile feature:
+/// 15.0 degrees for the 8 canonical angle features, 0.15 for torso-scaled ratios.
+fn reference_feature_floor(feature: &str) -> f32 {
+    if ANGLE_STEMS.contains(&feature) {
+        15.0
+    } else {
+        0.15
+    }
+}
+
+/// Compares a segment pose profile against a reference pose profile.
+///
+/// Requires at least 4 comparable features present (with finite values) in both maps.
+/// Uses a per-feature-type denominator floor so near-zero side-view width ratios cannot
+/// blow up the unweighted mean deviation.
+pub fn compare_pose_profiles(
+    segment_profile: &BTreeMap<String, f32>,
+    reference_profile: &BTreeMap<String, f32>,
+    top_n: usize,
+) -> Result<ReferenceComparisonSummary, String> {
+    let mut deviations = Vec::new();
+    for (feature, &measured) in segment_profile {
+        let Some(&reference) = reference_profile.get(feature) else {
+            continue;
+        };
+        if !measured.is_finite() || !reference.is_finite() {
+            continue;
+        }
+        let floor = reference_feature_floor(feature);
+        let diff_pct = 100.0 * (measured - reference).abs() / reference.abs().max(floor);
+        deviations.push(FeatureDeviation {
+            feature: feature.clone(),
+            measured,
+            reference,
+            diff_pct,
+        });
+    }
+    if deviations.len() < 4 {
+        return Err("too few comparable features (<4)".to_string());
+    }
+    let comparable_features = deviations.len();
+    let deviation_pct =
+        deviations.iter().map(|d| d.diff_pct).sum::<f32>() / comparable_features as f32;
+    deviations.sort_by(|a, b| {
+        b.diff_pct
+            .total_cmp(&a.diff_pct)
+            .then_with(|| a.feature.cmp(&b.feature))
+    });
+    deviations.truncate(top_n);
+    Ok(ReferenceComparisonSummary {
+        deviation_pct,
+        comparable_features,
+        top_deviations: deviations,
+    })
+}
+
+fn evaluate_reference_rule(
+    fault: &RubricFault,
+    rule: &ReferenceDeviationRule,
+    reference_profile: Option<&BTreeMap<String, f32>>,
+    segment_profile: Option<&BTreeMap<String, f32>>,
+) -> CodeFaultEvaluation {
+    let metric = "reference_deviation_pct".to_string();
+    let (Some(reference_profile), Some(segment_profile)) = (reference_profile, segment_profile)
+    else {
+        return CodeFaultEvaluation {
+            fault_id: fault.id.clone(),
+            decided_by: FaultDecider::Code,
+            verdict: Verdict::CantTell,
+            metric,
+            measured_value: None,
+            threshold: Some(rule.threshold_pct),
+            reason: format!(
+                "Cannot compare reference pose profile for '{}': missing reference or segment profile.",
+                fault.id
+            ),
+            deviations: Vec::new(),
+        };
+    };
+    match compare_pose_profiles(segment_profile, reference_profile, rule.top_n) {
+        Err(err) => CodeFaultEvaluation {
+            fault_id: fault.id.clone(),
+            decided_by: FaultDecider::Code,
+            verdict: Verdict::CantTell,
+            metric,
+            measured_value: None,
+            threshold: Some(rule.threshold_pct),
+            reason: format!("Cannot compare reference pose profile for '{}': {err}.", fault.id),
+            deviations: Vec::new(),
+        },
+        Ok(summary) => {
+            let holds = summary.deviation_pct > rule.threshold_pct;
+            let verdict = if holds { Verdict::Yes } else { Verdict::No };
+            let top_text = if summary.top_deviations.is_empty() {
+                "none".to_string()
+            } else {
+                summary
+                    .top_deviations
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{} {:.1}% (measured {:.2}, reference {:.2})",
+                            d.feature, d.diff_pct, d.measured, d.reference
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let reason = format!(
+                "Reference deviation {:.1}% (threshold {:.1}%); top deviations: {}. [reference rule: {} -> {}]",
+                summary.deviation_pct,
+                rule.threshold_pct,
+                top_text,
+                if holds { "fault present" } else { "fault not present" },
+                if holds { "yes" } else { "no" }
+            );
+            CodeFaultEvaluation {
+                fault_id: fault.id.clone(),
+                decided_by: FaultDecider::Code,
+                verdict,
+                metric,
+                measured_value: Some(summary.deviation_pct),
+                threshold: Some(rule.threshold_pct),
+                reason,
+                deviations: summary.top_deviations,
+            }
+        }
+    }
+}
+
+fn evaluate_rule(
+    fault_id: &str,
+    rule: &CodeFaultRule,
+    segment: &RepSegment,
+    metrics: &RepMetrics,
+    signal_stats: &BTreeMap<String, SignalStats>,
+) -> CodeFaultEvaluation {
+    let measured =
+        metric_value_with_signals(&rule.metric, segment, metrics, signal_stats)
+            .filter(|v| v.is_finite());
     match measured {
         Some(val) => {
             let holds = rule.op.apply(val, rule.threshold);
@@ -322,6 +608,7 @@ fn evaluate_rule(fault_id: &str, rule: &CodeFaultRule, segment: &RepSegment, met
                 measured_value: Some(val),
                 threshold: Some(rule.threshold),
                 reason,
+                deviations: Vec::new(),
             }
         }
         None => CodeFaultEvaluation {
@@ -335,35 +622,84 @@ fn evaluate_rule(fault_id: &str, rule: &CodeFaultRule, segment: &RepSegment, met
                 "Cannot measure '{}' from this rep's keypoints (missing or low-confidence joints), so '{}' cannot be decided by code.",
                 rule.metric, fault_id
             ),
+            deviations: Vec::new(),
         },
     }
 }
 
-/// Deterministically evaluates every `decided_by == Code` fault in rubric order.
-pub fn evaluate_code_faults(
+/// Deterministically evaluates every `decided_by == Code` fault in rubric order,
+/// resolving `<signal_name>.<stat>` metrics against `signal_stats` and comparing
+/// pose profiles for `reference_rule` faults when both profiles are available.
+pub fn evaluate_code_faults_full(
     rubric: &Rubric,
     segment: &RepSegment,
     metrics: &RepMetrics,
+    signal_stats: &BTreeMap<String, SignalStats>,
+    reference_profile: Option<&BTreeMap<String, f32>>,
+    segment_profile: Option<&BTreeMap<String, f32>>,
 ) -> Vec<CodeFaultEvaluation> {
     let mut out = Vec::new();
     for fault in &rubric.faults {
         if fault.decided_by != FaultDecider::Code {
             continue;
         }
-        match &fault.code_rule {
-            Some(rule) => out.push(evaluate_rule(&fault.id, rule, segment, metrics)),
-            None => out.push(CodeFaultEvaluation {
+        if let Some(rule) = &fault.code_rule {
+            out.push(evaluate_rule(
+                &fault.id,
+                rule,
+                segment,
+                metrics,
+                signal_stats,
+            ));
+        } else if let Some(rule) = &fault.reference_rule {
+            out.push(evaluate_reference_rule(
+                fault,
+                rule,
+                reference_profile,
+                segment_profile,
+            ));
+        } else {
+            out.push(CodeFaultEvaluation {
                 fault_id: fault.id.clone(),
                 decided_by: FaultDecider::Code,
                 verdict: Verdict::CantTell,
                 metric: String::new(),
                 measured_value: None,
                 threshold: None,
-                reason: format!("Code fault '{}' has no code_rule configured.", fault.id),
-            }),
+                reason: format!(
+                    "Code fault '{}' has no code_rule or reference_rule configured.",
+                    fault.id
+                ),
+                deviations: Vec::new(),
+            });
         }
     }
     out
+}
+
+/// Deterministically evaluates every `decided_by == Code` fault in rubric order,
+/// resolving `<signal_name>.<stat>` metrics against `signal_stats`.
+pub fn evaluate_code_faults_with_signals(
+    rubric: &Rubric,
+    segment: &RepSegment,
+    metrics: &RepMetrics,
+    signal_stats: &BTreeMap<String, SignalStats>,
+) -> Vec<CodeFaultEvaluation> {
+    evaluate_code_faults_full(rubric, segment, metrics, signal_stats, None, None)
+}
+
+/// Deterministically evaluates every `decided_by == Code` fault in rubric order.
+///
+/// Builds signal stats for `"primary"` from the segment's primary min/max angles so
+/// existing callers keep working unchanged.
+pub fn evaluate_code_faults(
+    rubric: &Rubric,
+    segment: &RepSegment,
+    metrics: &RepMetrics,
+) -> Vec<CodeFaultEvaluation> {
+    let mut signal_stats = BTreeMap::new();
+    signal_stats.insert("primary".to_string(), primary_signal_stats(segment));
+    evaluate_code_faults_with_signals(rubric, segment, metrics, &signal_stats)
 }
 
 /// Checks whether an LLM verdict directly contradicts an optional `code_rule` cross-check.
@@ -438,35 +774,202 @@ pub fn load_rubrics_from_dir(dir: &Path) -> Result<BTreeMap<String, Rubric>> {
     Ok(out)
 }
 
+/// Returns true when `exercise_id` is a safe single-path component (no separators/traversal).
+pub fn is_safe_rubric_id(exercise_id: &str) -> bool {
+    !exercise_id.is_empty()
+        && exercise_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Per-file error entry for rubrics that failed to parse or validate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RubricLoadError {
+    pub file: String,
+    pub error: String,
+}
+
+/// Loads and validates all `*.json` rubric files in `dir`, skipping invalid files instead of
+/// failing every rubric because of one broken custom file. Returns the valid map plus per-file errors.
+pub fn load_rubrics_resilient(rubrics_dir: &Path) -> (BTreeMap<String, Rubric>, Vec<RubricLoadError>) {
+    let mut out = BTreeMap::new();
+    let mut errors = Vec::new();
+    if !rubrics_dir.is_dir() {
+        return (out, errors);
+    }
+    let entries = match fs::read_dir(rubrics_dir) {
+        Ok(e) => e,
+        Err(err) => {
+            errors.push(RubricLoadError {
+                file: rubrics_dir.display().to_string(),
+                error: format!("read rubrics dir: {err}"),
+            });
+            return (out, errors);
+        }
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+
+    for path in files {
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let parsed = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| serde_json::from_str::<Rubric>(&raw).map_err(|e| e.to_string()))
+            .and_then(|r| {
+                r.validate().map_err(|e| format!("{e:#}"))?;
+                Ok(r)
+            });
+        match parsed {
+            Ok(r) => {
+                if out.contains_key(&r.exercise_id) {
+                    errors.push(RubricLoadError {
+                        file: file_name,
+                        error: format!("duplicate rubric for exercise_id '{}' (keeping first)", r.exercise_id),
+                    });
+                } else {
+                    out.insert(r.exercise_id.clone(), r);
+                }
+            }
+            Err(error) => errors.push(RubricLoadError { file: file_name, error }),
+        }
+    }
+    (out, errors)
+}
+
 /// Loads a single rubric by `exercise_id` from `rubrics_dir` (returns `None` if absent).
+///
+/// Resilient to unrelated broken files: reads `<exercise_id>.json` directly when present, and
+/// otherwise scans files for a matching inner `exercise_id` while ignoring invalid files.
 pub fn load_rubric(rubrics_dir: &Path, exercise_id: &str) -> Result<Option<Rubric>> {
-    let all = load_rubrics_from_dir(rubrics_dir)?;
+    if !is_safe_rubric_id(exercise_id) {
+        return Ok(None);
+    }
+    if !rubrics_dir.is_dir() {
+        return Ok(None);
+    }
+    let direct = rubrics_dir.join(format!("{exercise_id}.json"));
+    if direct.is_file() {
+        let raw = fs::read_to_string(&direct)
+            .with_context(|| format!("read rubric file {}", direct.display()))?;
+        let rubric: Rubric = serde_json::from_str(&raw)
+            .with_context(|| format!("parse rubric JSON {}", direct.display()))?;
+        rubric
+            .validate()
+            .with_context(|| format!("validate rubric {}", direct.display()))?;
+        if rubric.exercise_id != exercise_id {
+            bail!(
+                "rubric file {} declares exercise_id '{}' (expected '{}')",
+                direct.display(),
+                rubric.exercise_id,
+                exercise_id
+            );
+        }
+        return Ok(Some(rubric));
+    }
+    let (all, _) = load_rubrics_resilient(rubrics_dir);
     Ok(all.get(exercise_id).cloned())
 }
 
-// ---------------------------------------------------------------------------
-// HTTP handlers
-// ---------------------------------------------------------------------------
+fn humanize_exercise_id(exercise_id: &str) -> String {
+    exercise_id
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
+/// Lists valid rubrics for `GET /api/rubrics` (keeps the JSON array response shape).
 pub async fn list_rubrics(State(state): State<AppState>) -> Response {
     let dir = state.repo_root.join("rubrics");
-    let res = tokio::task::spawn_blocking(move || load_rubrics_from_dir(&dir)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        let (map, errors) = load_rubrics_resilient(&dir);
+        (map, errors)
+    })
+    .await;
     match res {
-        Ok(Ok(map)) => {
+        Ok((map, errors)) => {
+            for err in &errors {
+                eprintln!("warning: skipping invalid rubric {}: {}", err.file, err.error);
+            }
             let list: Vec<Rubric> = map.into_values().collect();
             Json(list).into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("failed to load rubrics: {e:#}") })),
-        )
-            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("rubric loader task failed: {e}") })),
         )
             .into_response(),
     }
+}
+
+/// `GET /api/exercises`: dynamic exercise catalog combining rubrics, imported training videos,
+/// and saved labels, with per-rubric load errors so clients never need hardcoded exercise lists.
+pub async fn list_exercises(State(state): State<AppState>) -> Response {
+    let dir = state.repo_root.join("rubrics");
+    let (rubrics, errors) = match tokio::task::spawn_blocking(move || load_rubrics_resilient(&dir)).await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("rubric loader task failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let idx = state.index.read().await;
+    let mut clip_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ids: BTreeSet<String> = rubrics.keys().cloned().collect();
+    for v in &idx.videos {
+        let ex = v.exercise_id.trim();
+        if !ex.is_empty() {
+            *clip_counts.entry(ex.to_string()).or_insert(0) += 1;
+            ids.insert(ex.to_string());
+        }
+    }
+    for l in &idx.labels {
+        let ex = l.exercise_id.trim();
+        if !ex.is_empty() {
+            ids.insert(ex.to_string());
+        }
+    }
+    let items: Vec<serde_json::Value> = ids
+        .into_iter()
+        .map(|id| {
+            let r = rubrics.get(&id);
+            let detection_supported = matches!(id.as_str(), "squat" | "glute_bridge" | "bird_dog");
+            let title = r
+                .map(|r| r.title.clone())
+                .unwrap_or_else(|| humanize_exercise_id(&id));
+            serde_json::json!({
+                "exercise_id": id,
+                "title": title,
+                "has_rubric": r.is_some(),
+                "rubric_version": r.map(|r| r.rubric_version.clone()),
+                "detection_supported": detection_supported,
+                "clip_count": clip_counts.get(&id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "exercises": items,
+        "rubric_errors": errors,
+    }))
+    .into_response()
 }
 
 pub async fn get_rubric(
@@ -744,6 +1247,12 @@ mod tests {
             assert!(code_count >= 2, "{id} needs >=2 code faults, got {code_count}");
             assert!(llm_count >= 2, "{id} needs >=2 llm faults, got {llm_count}");
             assert!(!rubric.active_llm_fault_ids().is_empty());
+            for f in &rubric.faults {
+                assert!(!f.target_joints.is_empty(), "starter fault {} has target_joints", f.id);
+                for j in &f.target_joints {
+                    assert!(TARGET_JOINT_NAMES.contains(&j.as_str()));
+                }
+            }
         }
 
         // Direct JSON round-trip keeps fault decider strings as "code" and "llm".
@@ -760,6 +1269,68 @@ mod tests {
         }))
         .expect("auto_label_enabled defaults to true");
         assert!(auto_default.auto_label_enabled);
+        assert!(auto_default.target_joints.is_empty());
+    }
+
+    #[test]
+    fn target_joints_rejects_unknown_and_duplicate_joints() {
+        let base = valid_squat_rubric();
+        let mut r = base.clone();
+        r.faults[0].target_joints = vec!["torso_magic".to_string()];
+        assert!(r.validate().is_err());
+
+        let mut r = base;
+        r.faults[0].target_joints = vec!["left_knee".to_string(), "left_knee".to_string()];
+        let err = r.validate().expect_err("duplicate target joint rejected");
+        assert!(err.to_string().contains("duplicate joint"), "{err}");
+    }
+
+    #[test]
+    fn resilient_rubric_loading_isolates_bad_files_and_safe_ids() {
+        let base_dir = std::env::temp_dir().join(format!("motions_rubrics_resilient_{}", std::process::id()));
+        let dir = base_dir.join("rubrics");
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(
+            repo_root().join("rubrics/squat.json"),
+            dir.join("squat.json"),
+        )
+        .unwrap();
+        fs::write(dir.join("broken.json"), "{ this is not json").unwrap();
+        fs::write(
+            dir.join("named_differently.json"),
+            serde_json::json!({
+                "exercise_id": "custom_pose",
+                "rubric_version": "1.0.0",
+                "title": "Custom Pose",
+                "summary": "Custom pose rubric.",
+                "faults": [{
+                    "id": "custom_fault",
+                    "title": "Custom fault",
+                    "description": "Custom fault description.",
+                    "decided_by": "llm",
+                    "target_joints": ["left_wrist"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Unrelated broken file does not break single-rubric loads or list.
+        assert!(load_rubric(&dir, "squat").unwrap().is_some());
+        let custom = load_rubric(&dir, "custom_pose").unwrap().expect("found by inner exercise_id");
+        assert_eq!(custom.faults[0].target_joints, vec!["left_wrist".to_string()]);
+
+        let (map, errors) = load_rubrics_resilient(&dir);
+        assert_eq!(map.len(), 2);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].file, "broken.json");
+
+        // Path traversal / unsafe IDs never read outside rubrics dir.
+        assert!(load_rubric(&dir, "../squat").unwrap().is_none());
+        assert!(load_rubric(&dir, "a/b").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
@@ -820,6 +1391,338 @@ mod tests {
             explanation_template: "Cross-check {value}".to_string(),
         });
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn reference_deviation_rule_validation_enforces_xor_and_llm_rejection() {
+        let base = valid_squat_rubric();
+        let reference_rule = ReferenceDeviationRule {
+            threshold_pct: 25.0,
+            top_n: 3,
+            reference_rep_id: None,
+        };
+
+        // Code fault with only reference_rule is valid.
+        let mut r = base.clone();
+        r.faults[0].code_rule = None;
+        r.faults[0].reference_rule = Some(reference_rule.clone());
+        r.validate().expect("code fault with reference_rule valid");
+
+        // Code fault with both rules is rejected.
+        let mut r = base.clone();
+        r.faults[0].reference_rule = Some(reference_rule.clone());
+        assert!(r.validate().is_err(), "both code_rule and reference_rule rejected");
+
+        // Code fault with neither rule is rejected.
+        let mut r = base.clone();
+        r.faults[0].code_rule = None;
+        assert!(r.validate().is_err(), "code fault with neither rule rejected");
+
+        // LLM fault carrying reference_rule is rejected even with code_rule.
+        let mut r = base.clone();
+        r.faults[3].reference_rule = Some(reference_rule.clone());
+        let err = r.validate().expect_err("llm + reference_rule rejected");
+        assert!(err.to_string().contains("reference_rule"), "{err}");
+
+        // Bad thresholds.
+        for bad in [0.0_f32, -1.0, 500.1, f32::NAN, f32::INFINITY] {
+            let mut r = base.clone();
+            r.faults[0].code_rule = None;
+            r.faults[0].reference_rule = Some(ReferenceDeviationRule {
+                threshold_pct: bad,
+                ..reference_rule.clone()
+            });
+            assert!(r.validate().is_err(), "threshold {bad} rejected");
+        }
+
+        // Bad top_n.
+        for bad in [0_usize, 11] {
+            let mut r = base.clone();
+            r.faults[0].code_rule = None;
+            r.faults[0].reference_rule = Some(ReferenceDeviationRule {
+                top_n: bad,
+                ..reference_rule.clone()
+            });
+            assert!(r.validate().is_err(), "top_n {bad} rejected");
+        }
+
+        // Defaults and optional reference_rep_id round-trip.
+        let defaulted: ReferenceDeviationRule =
+            serde_json::from_value(serde_json::json!({"threshold_pct": 10.0})).unwrap();
+        assert_eq!(defaulted.top_n, 3);
+        assert_eq!(defaulted.reference_rep_id, None);
+    }
+
+    #[test]
+    fn compare_pose_profiles_uses_floor_and_reports_top_deviations() {
+        let mut reference = BTreeMap::new();
+        let mut segment = BTreeMap::new();
+        for stem in ANGLE_STEMS {
+            reference.insert(stem.to_string(), 90.0);
+            segment.insert(stem.to_string(), 100.0);
+        }
+        // Near-zero side-view shoulder width ratio: without the 0.15 floor this would be enormous.
+        reference.insert("shoulder_width".to_string(), 0.01);
+        segment.insert("shoulder_width".to_string(), 0.01);
+
+        let summary = compare_pose_profiles(&segment, &reference, 3).unwrap();
+        assert_eq!(summary.comparable_features, 9);
+        assert_eq!(summary.top_deviations.len(), 3);
+        assert!(summary.deviation_pct.is_finite());
+        // Angle diff: 100*10/90 ≈ 11.11; width ratio diff is 0.
+        let expected_angle = 100.0 * 10.0 / 90.0;
+        let expected_mean = (8.0 * expected_angle + 0.0) / 9.0;
+        assert!((summary.deviation_pct - expected_mean).abs() < 1e-3, "{}", summary.deviation_pct);
+        assert!(summary.top_deviations.iter().all(|d| d.diff_pct <= expected_angle + 1e-4));
+
+        // Huge absolute ratio deviation with tiny reference is capped by the 0.15 floor.
+        let mut ref2 = reference.clone();
+        let mut seg2 = segment.clone();
+        ref2.insert("hip_width".to_string(), 0.0);
+        seg2.insert("hip_width".to_string(), 0.15);
+        let summary2 = compare_pose_profiles(&seg2, &ref2, 10).unwrap();
+        let hip = summary2
+            .top_deviations
+            .iter()
+            .find(|d| d.feature == "hip_width")
+            .unwrap();
+        assert!((hip.diff_pct - 100.0).abs() < 1e-4, "floored diff {}", hip.diff_pct);
+
+        // Too few comparable features -> error.
+        let tiny_seg = BTreeMap::from([
+            ("left_knee".to_string(), 90.0),
+            ("right_knee".to_string(), 90.0),
+            ("left_hip".to_string(), 90.0),
+        ]);
+        let err = compare_pose_profiles(&tiny_seg, &reference, 3).unwrap_err();
+        assert!(err.contains("too few comparable features (<4)"), "{err}");
+    }
+
+    #[test]
+    fn evaluate_code_faults_full_handles_reference_rules() {
+        let rubric = Rubric {
+            exercise_id: "custom_ref".to_string(),
+            rubric_version: "1.0.0".to_string(),
+            title: "Custom Ref".to_string(),
+            summary: String::new(),
+            faults: vec![RubricFault {
+                id: "reference_deviation".to_string(),
+                title: "Reference deviation".to_string(),
+                description: "Deviates from reference.".to_string(),
+                decided_by: FaultDecider::Code,
+                required_views: Vec::new(),
+                focus_phases: Vec::new(),
+                code_rule: None,
+                reference_rule: Some(ReferenceDeviationRule {
+                    threshold_pct: 20.0,
+                    top_n: 2,
+                    reference_rep_id: None,
+                }),
+                good_example: None,
+                bad_example: None,
+                auto_label_enabled: true,
+                target_joints: Vec::new(),
+            }],
+        };
+        rubric.validate().expect("reference rubric valid");
+
+        let segment = sample_segment();
+        let metrics = sample_metrics();
+        let signal_stats = BTreeMap::new();
+
+        // Missing profiles -> cant_tell.
+        let missing = evaluate_code_faults_full(
+            &rubric,
+            &segment,
+            &metrics,
+            &signal_stats,
+            None,
+            None,
+        );
+        assert_eq!(missing[0].verdict, Verdict::CantTell);
+
+        let mut reference = BTreeMap::new();
+        let mut measured = BTreeMap::new();
+        for stem in ANGLE_STEMS {
+            reference.insert(stem.to_string(), 90.0);
+            measured.insert(stem.to_string(), 90.0);
+        }
+        reference.insert("shoulder_width".to_string(), 0.25);
+        measured.insert("shoulder_width".to_string(), 0.25);
+        // All match -> no deviation -> "no".
+        let same = evaluate_code_faults_full(
+            &rubric,
+            &segment,
+            &metrics,
+            &signal_stats,
+            Some(&reference),
+            Some(&measured),
+        );
+        assert_eq!(same[0].verdict, Verdict::No);
+        assert_eq!(same[0].measured_value, Some(0.0));
+
+        // Large deviation across multiple features -> "yes" with top deviations recorded.
+        measured.insert("left_knee".to_string(), 160.0);
+        measured.insert("right_knee".to_string(), 160.0);
+        measured.insert("left_hip".to_string(), 160.0);
+        measured.insert("right_hip".to_string(), 160.0);
+        let deviated = evaluate_code_faults_full(
+            &rubric,
+            &segment,
+            &metrics,
+            &signal_stats,
+            Some(&reference),
+            Some(&measured),
+        );
+        assert_eq!(deviated[0].verdict, Verdict::Yes);
+        assert_eq!(deviated[0].deviations.len(), 2, "top_n = 2");
+        assert!(deviated[0].deviations.iter().any(|d| d.feature == "left_knee"));
+        assert!(deviated[0].reason.contains('%'));
+    }
+
+    #[test]
+    fn every_valid_static_metric_returns_finite_and_signal_stats_evaluate() {
+        let segment = sample_segment();
+        let mut per_angle = BTreeMap::new();
+        for stem in ANGLE_STEMS {
+            per_angle.insert(
+                format!("{stem}_deg"),
+                AngleRange {
+                    min: 10.0,
+                    max: 100.0,
+                    range: 90.0,
+                },
+            );
+        }
+        per_angle.insert(
+            "torso_tilt_deg".to_string(),
+            AngleRange {
+                min: 5.0,
+                max: 40.0,
+                range: 35.0,
+            },
+        );
+        let metrics = RepMetrics {
+            duration_ms: 1000,
+            descent_ms: 500,
+            ascent_ms: 500,
+            per_angle,
+            left_right_diff_deg: PeakLeftRightDiff {
+                knee_deg: Some(4.0),
+                hip_deg: Some(3.0),
+                shoulder_deg: Some(2.0),
+                elbow_deg: Some(1.0),
+            },
+            smoothness: RepSmoothness {
+                direction_reversals: 2,
+                normalized_mean_abs_jerk: 1.0,
+            },
+            low_confidence_fraction: 0.0,
+        };
+
+        for metric in SCALAR_METRICS {
+            assert!(is_valid_metric(metric), "scalar metric {metric} valid");
+            let value = metric_value(metric, &segment, &metrics);
+            assert!(
+                value.is_some_and(|v| v.is_finite()),
+                "metric {metric} must evaluate to finite value, got {value:?}"
+            );
+        }
+        for stem in ANGLE_STEMS {
+            for suffix in ["min", "max", "range"] {
+                let metric = format!("{stem}_{suffix}_deg");
+                assert!(is_valid_metric(&metric), "angle metric {metric} valid");
+                let value = metric_value(&metric, &segment, &metrics);
+                assert!(
+                    value.is_some_and(|v| v.is_finite()),
+                    "metric {metric} must evaluate to finite value, got {value:?}"
+                );
+            }
+        }
+
+        // Named-signal syntax accepted statically; unknown stat / bad name rejected.
+        assert!(is_valid_metric("trunk_sway.mean"));
+        assert!(is_valid_metric("primary.max"));
+        assert!(!is_valid_metric("trunk_sway.median"));
+        assert!(!is_valid_metric("Trunk_Sway.mean"));
+        assert!(!is_valid_metric("1trunk.mean"));
+
+        let mut signal_stats = BTreeMap::new();
+        signal_stats.insert(
+            "trunk_sway".to_string(),
+            SignalStats {
+                min: 2.0,
+                max: 12.0,
+                mean: 7.0,
+                std: 3.0,
+                range: 10.0,
+            },
+        );
+        let rubric = Rubric {
+            exercise_id: "custom_hold".to_string(),
+            rubric_version: "1.0.0".to_string(),
+            title: "Custom Hold".to_string(),
+            summary: String::new(),
+            faults: vec![
+                RubricFault {
+                    id: "sway_too_wide".to_string(),
+                    title: "Sway too wide".to_string(),
+                    description: "Trunk sway range too large.".to_string(),
+                    decided_by: FaultDecider::Code,
+                    required_views: Vec::new(),
+                    focus_phases: Vec::new(),
+                    code_rule: Some(CodeFaultRule {
+                        metric: "trunk_sway.range".to_string(),
+                        op: ComparisonOp::Gt,
+                        threshold: 8.0,
+                        explanation_template: "Range was {value}.".to_string(),
+                    }),
+                    reference_rule: None,
+                    good_example: None,
+                    bad_example: None,
+                    auto_label_enabled: true,
+                    target_joints: Vec::new(),
+                },
+                RubricFault {
+                    id: "primary_range_low".to_string(),
+                    title: "Primary range low".to_string(),
+                    description: "Primary signal range too small.".to_string(),
+                    decided_by: FaultDecider::Code,
+                    required_views: Vec::new(),
+                    focus_phases: Vec::new(),
+                    code_rule: Some(CodeFaultRule {
+                        metric: "primary.range".to_string(),
+                        op: ComparisonOp::Lt,
+                        threshold: 50.0,
+                        explanation_template: "Primary range was {value}.".to_string(),
+                    }),
+                    reference_rule: None,
+                    good_example: None,
+                    bad_example: None,
+                    auto_label_enabled: true,
+                    target_joints: Vec::new(),
+                },
+            ],
+        };
+        rubric.validate().expect("signal stat metric accepted statically");
+
+        let evals =
+            evaluate_code_faults_with_signals(&rubric, &segment, &metrics, &signal_stats);
+        let sway = evals
+            .iter()
+            .find(|e| e.fault_id == "sway_too_wide")
+            .unwrap();
+        assert_eq!(sway.verdict, Verdict::Yes);
+        assert_eq!(sway.measured_value, Some(10.0));
+
+        // 3-arg wrapper populates "primary" from the segment (172 - 95 = 77).
+        let primary_evals = evaluate_code_faults(&rubric, &segment, &metrics);
+        let primary = primary_evals
+            .iter()
+            .find(|e| e.fault_id == "primary_range_low")
+            .unwrap();
+        assert_eq!(primary.verdict, Verdict::No);
+        assert_eq!(primary.measured_value, Some(77.0));
     }
 
     #[test]

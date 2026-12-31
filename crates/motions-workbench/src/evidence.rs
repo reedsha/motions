@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -24,17 +24,24 @@ use imageproc::drawing::{
     draw_text_mut, text_size,
 };
 use imageproc::rect::Rect;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use motions_core::{
-    BoundingBox, CoordinateSpace, DisplayAngles, DotTable, DotTableFrame, ExerciseId, KeyframePhase,
-    RepFinderConfig, RepMetrics, RepSegment, SkeletonId, Split, compute_display_angles,
-    compute_rep_metrics, find_reps, pick_keyframes,
+    BoundingBox, BuiltinSignalName, CoordinateSpace, DisplayAngles, DotTable, DotTableFrame,
+    EvaluatedSignalSeries, ExerciseId, KeyframePhase, RepFinderConfig, RepMetrics, RepSegment,
+    SegmentKind, SignalSpec, SignalStats, SkeletonId, Split, compute_display_angles,
+    compute_rep_metrics_for_signal, compute_segment_pose_profile, compute_signal_stats_in_range,
+    evaluate_signal_series, find_reps, find_segments_for_spec, pick_keyframes,
 };
 use motions_inference::{probe_video, read_dot_table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::rubrics::{evaluate_code_faults, load_rubric};
-use crate::state::VideoEntry;
+use crate::profiles::{self, ExerciseProfile};
+use crate::rubrics::{
+    Rubric, RubricFault, evaluate_code_faults_full, load_rubric,
+};
+use crate::state::{FaultDecider, VideoEntry};
 
 /// File names a client may download from a task card directory.
 pub const ALLOWED_CARD_FILES: [&str; 6] = [
@@ -95,6 +102,167 @@ pub struct CardFiles {
 pub struct NotSureFlags {
     pub low_confidence_fraction: f32,
     pub reasons: Vec<String>,
+    /// True when a profile `required_joints` entry is missing or below
+    /// `min_keypoint_score` in more than 50% of in-segment frames.
+    #[serde(default)]
+    pub missing_required_joints: bool,
+}
+
+/// Returns the canonical camera view (`"side"` or `"front"`) when `camera_view` is a
+/// known view and `fault.required_views` is non-empty without containing that view.
+pub fn view_exclusion_for_fault(
+    fault: &RubricFault,
+    camera_view: Option<&str>,
+) -> Option<String> {
+    let view = camera_view?.trim().to_ascii_lowercase();
+    if !matches!(view.as_str(), "side" | "front") {
+        return None;
+    }
+    if fault.required_views.is_empty() {
+        return None;
+    }
+    if fault
+        .required_views
+        .iter()
+        .any(|v| v.trim().eq_ignore_ascii_case(&view))
+    {
+        return None;
+    }
+    Some(view)
+}
+
+/// Human-readable task-card reason for a view-excluded fault.
+pub fn camera_view_exclusion_reason(fault: &RubricFault, view: &str) -> String {
+    let required = fault
+        .required_views
+        .iter()
+        .map(|v| format!("'{v}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "camera view '{view}' not in required_views [{required}]"
+    )
+}
+
+/// Reason stored on a consensus `cant_tell` verdict so Phase A masks the fault out.
+pub fn not_applicable_verdict_reason(fault: &RubricFault, view: &str) -> String {
+    format!(
+        "not_applicable: required view {}, camera {}",
+        fault.required_views.join(", "),
+        view
+    )
+}
+
+/// Computes the mean reference pose profile for `(exercise_id, camera_view)`.
+///
+/// Finds all `is_reference: true` videos for the exercise whose dot table exists.
+/// When `camera_view` is a known view (`side`/`front`), prefers reference videos
+/// matching that view and falls back to all reference videos if none match.
+/// For each reference clip, segments are detected via the profile segmentation
+/// (or starter rep finder) and `motions_core::compute_segment_pose_profile` is
+/// averaged per feature across all reference segments.
+pub fn compute_reference_pose_profile(
+    videos: &[VideoEntry],
+    exercise_id: &str,
+    camera_view: Option<&str>,
+    profile: Option<&ExerciseProfile>,
+    min_keypoint_score: f32,
+    finder: &RepFinderConfig,
+) -> std::result::Result<Option<BTreeMap<String, f32>>, String> {
+    let mut refs: Vec<&VideoEntry> = videos
+        .iter()
+        .filter(|v| {
+            v.is_reference
+                && v.exercise_id == exercise_id
+                && v.dot_table_path
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file())
+        })
+        .collect();
+    refs.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+    if refs.is_empty() {
+        return Ok(None);
+    }
+
+    let known_view = camera_view
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "side" | "front"));
+    if let Some(view) = &known_view {
+        let matching: Vec<&VideoEntry> = refs
+            .iter()
+            .copied()
+            .filter(|v| {
+                v.camera_view
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    == Some(view.clone())
+            })
+            .collect();
+        if !matching.is_empty() {
+            refs = matching;
+        }
+    }
+
+    let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut processed_any = false;
+
+    for video in refs {
+        let Some(dot_path) = video.dot_table_path.as_deref() else {
+            continue;
+        };
+        let table = read_dot_table(Path::new(dot_path))
+            .map_err(|e| format!("read reference dot table for '{}': {e}", video.video_id))?;
+
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        if let Some(p) = profile
+            && let Ok((segments, _, _)) =
+                find_segments_for_spec(&table, &p.segmentation, None, min_keypoint_score)
+        {
+            ranges.extend(segments.into_iter().map(|s| (s.start_ms, s.end_ms)));
+        }
+        if ranges.is_empty()
+            && let Some(exercise) = parse_card_exercise(exercise_id)
+        {
+            let segments = find_reps(&table, exercise, finder);
+            ranges.extend(segments.into_iter().map(|s| (s.start_ms, s.end_ms)));
+        }
+        if ranges.is_empty() {
+            let start = table.frames.iter().map(|f| f.timestamp_ms).min();
+            let end = table.frames.iter().map(|f| f.timestamp_ms).max();
+            if let (Some(s), Some(e)) = (start, end) {
+                ranges.push((s, e));
+            }
+        }
+
+        for (start_ms, end_ms) in ranges {
+            let segment_profile =
+                compute_segment_pose_profile(&table, start_ms, end_ms, min_keypoint_score);
+            for (feature, value) in segment_profile {
+                if value.is_finite() {
+                    *counts.entry(feature.clone()).or_insert(0) += 1;
+                    *sums.entry(feature).or_insert(0.0) += value as f64;
+                }
+            }
+        }
+        processed_any = true;
+    }
+
+    if !processed_any {
+        return Ok(None);
+    }
+    let averaged: BTreeMap<String, f32> = sums
+        .into_iter()
+        .filter_map(|(feature, sum)| {
+            let n = *counts.get(&feature)?;
+            (n > 0).then(|| (feature, (sum / n as f64) as f32))
+        })
+        .collect();
+    if averaged.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(averaged))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +271,9 @@ pub struct RepTaskCard {
     pub rep_id: String,
     pub video_id: String,
     pub exercise_id: String,
+    /// Motion-segment kind (`"cycle"` when absent in legacy `task.json` files).
+    #[serde(default)]
+    pub segment_kind: SegmentKind,
     pub person_id: String,
     pub split: Split,
     pub camera_view: Option<String>,
@@ -140,6 +311,112 @@ pub struct VideoBuildSummary {
     pub cards_built: usize,
     pub cards_skipped: usize,
     pub warnings: Vec<String>,
+}
+
+/// Resolves the built-in primary signal for a starter exercise id, if any.
+pub fn starter_signal_spec_for(exercise_id: &str) -> Option<SignalSpec> {
+    match exercise_id.trim() {
+        "squat" => Some(SignalSpec::Builtin {
+            name: BuiltinSignalName::MeanKnee,
+        }),
+        "glute_bridge" => Some(SignalSpec::Builtin {
+            name: BuiltinSignalName::MeanHip,
+        }),
+        "bird_dog" => Some(SignalSpec::Builtin {
+            name: BuiltinSignalName::BirdDogExtension,
+        }),
+        _ => None,
+    }
+}
+
+/// Returns the starter exercise only when `exercise_id` + `signal_spec` +
+/// `segment_kind` are exactly the legacy starter-cycle combination.
+fn starter_cycle_exercise(
+    exercise_id: &str,
+    signal_spec: &SignalSpec,
+    segment_kind: SegmentKind,
+) -> Option<ExerciseId> {
+    if segment_kind != SegmentKind::Cycle {
+        return None;
+    }
+    let expected = starter_signal_spec_for(exercise_id)?;
+    (expected == *signal_spec).then(|| parse_card_exercise(exercise_id).expect("starter id"))
+}
+
+fn segment_noun(segment_kind: SegmentKind) -> &'static str {
+    match segment_kind {
+        SegmentKind::Cycle => "rep",
+        SegmentKind::Hold => "hold",
+        SegmentKind::Interval => "interval",
+    }
+}
+
+/// Display label for a keyframe tile under `segment_kind`.
+///
+/// Cycles keep the legacy lowercase phase text. Holds collapse to
+/// "Hold start" / "Hold mid" / "Hold end"; intervals to "Start" / "Mid" / "End".
+pub fn segment_phase_label(phase: KeyframePhase, segment_kind: SegmentKind) -> &'static str {
+    match segment_kind {
+        SegmentKind::Cycle => phase.as_str(),
+        SegmentKind::Hold => match phase {
+            KeyframePhase::Start | KeyframePhase::DescentMid | KeyframePhase::Descent => {
+                "Hold start"
+            }
+            KeyframePhase::Peak => "Hold mid",
+            KeyframePhase::AscentMid | KeyframePhase::Ascent | KeyframePhase::End => "Hold end",
+        },
+        SegmentKind::Interval => match phase {
+            KeyframePhase::Start | KeyframePhase::DescentMid | KeyframePhase::Descent => "Start",
+            KeyframePhase::Peak => "Mid",
+            KeyframePhase::AscentMid | KeyframePhase::Ascent | KeyframePhase::End => "End",
+        },
+    }
+}
+
+/// One-line prompt/evidence description of a segment for its kind.
+pub fn segment_prompt_text(segment_kind: SegmentKind, seg: &RepSegment) -> String {
+    let duration_ms = seg.end_ms.saturating_sub(seg.start_ms);
+    match segment_kind {
+        SegmentKind::Cycle => format!(
+            "Rep duration: {duration_ms} ms (rep peak at {} ms).",
+            seg.peak_ms
+        ),
+        SegmentKind::Hold => format!(
+            "Hold duration: {duration_ms} ms (hold mid at {} ms).",
+            seg.peak_ms
+        ),
+        SegmentKind::Interval => format!(
+            "Interval duration: {duration_ms} ms (mid at {} ms).",
+            seg.peak_ms
+        ),
+    }
+}
+
+/// Primary-signal legend label for a chart.
+pub fn primary_signal_label(
+    exercise_id: &str,
+    signal_spec: &SignalSpec,
+    segment_kind: SegmentKind,
+) -> String {
+    if let Some(starter) = starter_cycle_exercise(exercise_id, signal_spec, segment_kind) {
+        return primary_label(starter).to_string();
+    }
+    match segment_kind {
+        SegmentKind::Hold => format!("{} (hold)", signal_spec.name()),
+        _ => format!("{} (primary)", signal_spec.name()),
+    }
+}
+
+fn tile_keyframes(raw: &[motions_core::Keyframe]) -> Vec<TiledKeyframe> {
+    raw.iter()
+        .enumerate()
+        .map(|(i, kf)| TiledKeyframe {
+            tile: i + 1,
+            frame_index: kf.frame_index,
+            timestamp_ms: kf.timestamp_ms,
+            phase: kf.phase,
+        })
+        .collect()
 }
 
 /// Stateful builder holding a per-exercise reference-grid cache so a reference
@@ -185,6 +462,37 @@ impl EvidenceBuilder {
         self.data_dir.join("label_tasks")
     }
 
+    fn builder_repo_root(&self) -> PathBuf {
+        self.repo_root.clone().unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+        })
+    }
+
+    fn load_card_profile_and_rubric(
+        &self,
+        exercise_id: &str,
+    ) -> std::result::Result<(Option<ExerciseProfile>, Option<Rubric>), String> {
+        let repo_root = self.builder_repo_root();
+        match profiles::load_profile_layered(&self.data_dir, &repo_root, exercise_id) {
+            Ok(Some((profile, _source))) => {
+                let rubric = profile.to_rubric();
+                Ok((Some(profile), Some(rubric)))
+            }
+            Ok(None) => {
+                let rubric = load_rubric(&self.rubrics_dir(), exercise_id)
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok((None, rubric))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Legacy starter-cycle entry point: finds reps for `squat` /
+    /// `glute_bridge` / `bird_dog` and builds their cards. Custom exercises
+    /// go through [`Self::build_for_video_with_segments`], which accepts an
+    /// explicit `signal_spec` + pre-segmented ranges for any `exercise_id`.
     pub fn build_for_video(
         &mut self,
         video: &VideoEntry,
@@ -192,11 +500,64 @@ impl EvidenceBuilder {
     ) -> Result<VideoBuildSummary> {
         let exercise = parse_card_exercise(&video.exercise_id).ok_or_else(|| {
             anyhow::anyhow!(
-                "Video '{}' has unsupported exercise_id '{}'. Supported exercises: squat, glute_bridge, bird_dog.",
+                "Video '{}' has exercise_id '{}', which has no built-in starter segmentation. \
+                 Resolve a segmentation/profile for this exercise and call \
+                 build_for_video_with_segments with an explicit SignalSpec, SegmentKind and segments.",
                 video.video_id,
                 video.exercise_id
             )
         })?;
+        let signal_spec = starter_signal_spec_for(&video.exercise_id)
+            .expect("starter exercise has a starter signal");
+        let table = self.load_table_for_video(video)?;
+        let segments = find_reps(&table, exercise, &self.opts.finder);
+        let extra_signal_stats = BTreeMap::new();
+        self.build_cards_for_loaded_segments(
+            video,
+            all_videos,
+            &video.exercise_id,
+            &signal_spec,
+            SegmentKind::Cycle,
+            &table,
+            &segments,
+            &extra_signal_stats,
+        )
+    }
+
+    /// Builds cards for any `exercise_id` from caller-supplied segments.
+    ///
+    /// The caller owns segmentation (e.g. `find_segments_for_spec` from a
+    /// resolved profile); this builder owns rendering, metrics via
+    /// `compute_rep_metrics_for_signal`, and the primary chart series via
+    /// `evaluate_signal_series`. Skeleton comes from `dot_table.header`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_for_video_with_segments(
+        &mut self,
+        video: &VideoEntry,
+        all_videos: &[VideoEntry],
+        exercise_id: &str,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        segments: &[RepSegment],
+        extra_signal_stats: &BTreeMap<String, SignalStats>,
+    ) -> Result<VideoBuildSummary> {
+        if exercise_id.trim().is_empty() {
+            bail!("exercise_id must not be empty");
+        }
+        let table = self.load_table_for_video(video)?;
+        self.build_cards_for_loaded_segments(
+            video,
+            all_videos,
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            &table,
+            segments,
+            extra_signal_stats,
+        )
+    }
+
+    fn load_table_for_video(&self, video: &VideoEntry) -> Result<DotTable> {
         if !is_safe_component(&video.video_id) {
             bail!("video_id '{}' contains unsafe path characters", video.video_id);
         }
@@ -223,17 +584,29 @@ impl EvidenceBuilder {
                 video_path.display()
             );
         }
+        read_dot_table(&dot_path)
+            .with_context(|| format!("load dot table for video '{}'", video.video_id))
+    }
 
-        let table = read_dot_table(&dot_path)
-            .with_context(|| format!("load dot table for video '{}'", video.video_id))?;
-        let segments = find_reps(&table, exercise, &self.opts.finder);
+    #[allow(clippy::too_many_arguments)]
+    fn build_cards_for_loaded_segments(
+        &mut self,
+        video: &VideoEntry,
+        all_videos: &[VideoEntry],
+        exercise_id: &str,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        table: &DotTable,
+        segments: &[RepSegment],
+        extra_signal_stats: &BTreeMap<String, SignalStats>,
+    ) -> Result<VideoBuildSummary> {
         let mut summary = VideoBuildSummary {
             video_id: video.video_id.clone(),
             reps_found: segments.len(),
             ..VideoBuildSummary::default()
         };
 
-        for seg in &segments {
+        for seg in segments {
             let rep_id = format!("{}_r{}", video.video_id, seg.index);
             let dir = self.label_tasks_dir().join(&rep_id);
             let task_path = dir.join("task.json");
@@ -242,7 +615,17 @@ impl EvidenceBuilder {
                 continue;
             }
 
-            let built = self.build_one_card(video, exercise, &table, seg, &dir, all_videos)?;
+            let built = self.build_one_card_general(
+                video,
+                exercise_id,
+                signal_spec,
+                segment_kind,
+                table,
+                seg,
+                extra_signal_stats,
+                &dir,
+                all_videos,
+            )?;
             summary.warnings.extend(built.warnings.iter().map(|w| {
                 format!("{}: {}", rep_id, w)
             }));
@@ -279,12 +662,88 @@ impl EvidenceBuilder {
         Ok(())
     }
 
+    /// Legacy starter-cycle wrapper: resolves the starter `SignalSpec` and
+    /// `SegmentKind::Cycle`, then delegates to the generalized builder.
     fn build_one_card(
         &mut self,
         video: &VideoEntry,
         exercise: ExerciseId,
         table: &DotTable,
         seg: &RepSegment,
+        dir: &Path,
+        all_videos: &[VideoEntry],
+    ) -> Result<RepTaskCard> {
+        let exercise_id = exercise_str(exercise);
+        let signal_spec =
+            starter_signal_spec_for(exercise_id).expect("starter exercise has a signal");
+        let extra_signal_stats = BTreeMap::new();
+        self.build_one_card_general(
+            video,
+            exercise_id,
+            &signal_spec,
+            SegmentKind::Cycle,
+            table,
+            seg,
+            &extra_signal_stats,
+            dir,
+            all_videos,
+        )
+    }
+
+    /// Builds one starter-cycle rep task card (thin wrapper over
+    /// [`Self::build_segment_task_card`] with the starter signal).
+    pub fn build_rep_task_card(
+        &mut self,
+        video: &VideoEntry,
+        exercise: ExerciseId,
+        table: &DotTable,
+        seg: &RepSegment,
+        dir: &Path,
+        all_videos: &[VideoEntry],
+    ) -> Result<RepTaskCard> {
+        self.build_one_card(video, exercise, table, seg, dir, all_videos)
+    }
+
+    /// Builds one task card for any `exercise_id` / `signal_spec` /
+    /// `segment_kind`. `extra_signal_stats` (profile named-signal stats for
+    /// this segment) are embedded in `metrics.json` under `signal_stats`
+    /// when non-empty; empty maps keep legacy `metrics.json` byte-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_segment_task_card(
+        &mut self,
+        video: &VideoEntry,
+        exercise_id: &str,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        table: &DotTable,
+        seg: &RepSegment,
+        extra_signal_stats: &BTreeMap<String, SignalStats>,
+        dir: &Path,
+        all_videos: &[VideoEntry],
+    ) -> Result<RepTaskCard> {
+        self.build_one_card_general(
+            video,
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            table,
+            seg,
+            extra_signal_stats,
+            dir,
+            all_videos,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_one_card_general(
+        &mut self,
+        video: &VideoEntry,
+        exercise_id: &str,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        table: &DotTable,
+        seg: &RepSegment,
+        extra_signal_stats: &BTreeMap<String, SignalStats>,
         dir: &Path,
         all_videos: &[VideoEntry],
     ) -> Result<RepTaskCard> {
@@ -304,16 +763,7 @@ impl EvidenceBuilder {
             &self.opts.finder,
             self.opts.keyframes,
         );
-        let tiled_keyframes: Vec<TiledKeyframe> = raw_keyframes
-            .iter()
-            .enumerate()
-            .map(|(i, kf)| TiledKeyframe {
-                tile: i + 1,
-                frame_index: kf.frame_index,
-                timestamp_ms: kf.timestamp_ms,
-                phase: kf.phase,
-            })
-            .collect();
+        let tiled_keyframes: Vec<TiledKeyframe> = tile_keyframes(&raw_keyframes);
 
         // 1. grid.png
         let grid_png = render_rep_grid(
@@ -321,7 +771,9 @@ impl EvidenceBuilder {
             video.width,
             video.height,
             table,
-            exercise,
+            exercise_id,
+            signal_spec,
+            segment_kind,
             video.camera_view.as_deref(),
             seg,
             &tiled_keyframes,
@@ -329,29 +781,93 @@ impl EvidenceBuilder {
             &mut warnings,
         )?;
 
-        // 2. chart.png
-        let chart_png = render_rep_chart(table, exercise, seg, &tiled_keyframes, &self.opts.finder)?;
+        // 2. chart.png (primary series via `evaluate_signal_series` inside)
+        let chart_png = render_rep_chart(
+            table,
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            seg,
+            &tiled_keyframes,
+            &self.opts.finder,
+        )?;
 
         // 3. metrics.json (computed before task.json; task.json hashes these exact bytes)
-        let rep_metrics = compute_rep_metrics(seg, &table.frames, skeleton, &self.opts.finder);
-        let not_sure = compute_not_sure(table, seg, &rep_metrics, &self.opts.finder);
+        let rep_metrics = compute_rep_metrics_for_signal(
+            table,
+            seg,
+            signal_spec,
+            self.opts.finder.min_keypoint_score,
+        );
+        let (profile_opt, rubric_opt) = match self.load_card_profile_and_rubric(exercise_id) {
+            Ok(pair) => pair,
+            Err(err_msg) => {
+                warnings.push(format!("Rubric for '{}' omitted: {}", exercise_id, err_msg));
+                (None, None)
+            }
+        };
+        let required_joints: &[String] = profile_opt
+            .as_ref()
+            .map(|p| p.required_joints.as_slice())
+            .unwrap_or(&[]);
+        let not_sure = compute_not_sure(
+            table,
+            seg,
+            &rep_metrics,
+            &self.opts.finder,
+            required_joints,
+        );
 
         // Attach rubric checklist + pre-computed code faults when a rubric exists.
         // Rubric content is not part of card_sha256 (which hashes images + metrics.json),
         // so card_sha256 remains purely a function of the visual/numeric card evidence.
-        let rubric_json = match build_task_rubric_json(&self.rubrics_dir(), &video.exercise_id, seg, &rep_metrics) {
-            Ok(v) => v,
-            Err(err_msg) => {
-                warnings.push(format!("Rubric for '{}' omitted: {}", video.exercise_id, err_msg));
-                None
-            }
+        let segment_profile = compute_segment_pose_profile(
+            table,
+            seg.start_ms,
+            seg.end_ms,
+            self.opts.finder.min_keypoint_score,
+        );
+        let reference_profile = if rubric_opt
+            .as_ref()
+            .is_some_and(|r| r.faults.iter().any(|f| f.reference_rule.is_some()))
+        {
+            compute_reference_pose_profile(
+                all_videos,
+                exercise_id,
+                video.camera_view.as_deref(),
+                profile_opt.as_ref(),
+                self.opts.finder.min_keypoint_score,
+                &self.opts.finder,
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
         };
+        let rubric_json = rubric_opt.as_ref().map(|r| {
+            build_task_rubric_json_from_rubric(
+                r,
+                seg,
+                &rep_metrics,
+                video.camera_view.as_deref(),
+                extra_signal_stats,
+                reference_profile.as_ref(),
+                Some(&segment_profile),
+            )
+        });
         let card_metrics = RepCardMetrics {
             rep: seg.clone(),
             metrics: rep_metrics,
             keyframes: tiled_keyframes.clone(),
         };
-        let mut metrics_json = serde_json::to_vec_pretty(&card_metrics).context("serialize metrics.json")?;
+        let mut metrics_json = if extra_signal_stats.is_empty() {
+            serde_json::to_vec_pretty(&card_metrics).context("serialize metrics.json")?
+        } else {
+            let mut value = serde_json::to_value(&card_metrics).context("serialize metrics.json")?;
+            value["signal_stats"] =
+                serde_json::to_value(extra_signal_stats).context("serialize signal_stats")?;
+            serde_json::to_vec_pretty(&value).context("serialize metrics.json")?
+        };
         metrics_json.push(b'\n');
 
         // 4. clip.mp4 (best effort)
@@ -381,7 +897,12 @@ impl EvidenceBuilder {
         };
 
         // 5. reference.png (build reference grid first, cached per exercise)
-        let ref_result = self.reference_grid_for(&video.exercise_id, exercise, all_videos);
+        let ref_result = self.reference_grid_for(
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            all_videos,
+        );
         let reference_name_in_json = match ref_result {
             Ok(Some(ref_bytes)) => {
                 fs::write(dir.join("reference.png"), ref_bytes)
@@ -415,7 +936,8 @@ impl EvidenceBuilder {
             task_version: 1,
             rep_id,
             video_id: video.video_id.clone(),
-            exercise_id: video.exercise_id.clone(),
+            exercise_id: exercise_id.to_string(),
+            segment_kind,
             person_id: video.person_id.clone(),
             split: video.split,
             camera_view: video.camera_view.clone(),
@@ -448,24 +970,34 @@ impl EvidenceBuilder {
     fn reference_grid_for(
         &mut self,
         exercise_key: &str,
-        exercise: ExerciseId,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
         all_videos: &[VideoEntry],
     ) -> std::result::Result<Option<Vec<u8>>, String> {
-        if let Some(cached) = self.ref_cache.get(exercise_key) {
+        let cache_key = format!("{exercise_key}|{}|{segment_kind:?}", signal_spec.name());
+        if let Some(cached) = self.ref_cache.get(&cache_key) {
             return cached.clone();
         }
 
-        let result = self.compute_reference_grid(exercise_key, exercise, all_videos);
-        self.ref_cache.insert(exercise_key.to_string(), result.clone());
+        let result =
+            self.compute_reference_grid(exercise_key, signal_spec, segment_kind, all_videos);
+        self.ref_cache.insert(cache_key, result.clone());
         result
     }
 
     fn compute_reference_grid(
         &self,
         exercise_key: &str,
-        exercise: ExerciseId,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
         all_videos: &[VideoEntry],
     ) -> std::result::Result<Option<Vec<u8>>, String> {
+        // Reference segmentation is only defined for legacy starter cycles;
+        // custom cards simply omit `reference.png` (best-effort, no warning).
+        let Some(exercise) = starter_cycle_exercise(exercise_key, signal_spec, segment_kind)
+        else {
+            return Ok(None);
+        };
         let mut refs: Vec<&VideoEntry> = all_videos
             .iter()
             .filter(|v| {
@@ -497,23 +1029,16 @@ impl EvidenceBuilder {
             &self.opts.finder,
             self.opts.keyframes,
         );
-        let tiled: Vec<TiledKeyframe> = ref_kfs
-            .iter()
-            .enumerate()
-            .map(|(i, kf)| TiledKeyframe {
-                tile: i + 1,
-                frame_index: kf.frame_index,
-                timestamp_ms: kf.timestamp_ms,
-                phase: kf.phase,
-            })
-            .collect();
+        let tiled: Vec<TiledKeyframe> = tile_keyframes(&ref_kfs);
         let mut ref_warnings = Vec::new();
         let png = render_rep_grid(
             &ref_video.local_path,
             ref_video.width,
             ref_video.height,
             &ref_table,
-            exercise,
+            exercise_key,
+            signal_spec,
+            segment_kind,
             ref_video.camera_view.as_deref(),
             first_rep,
             &tiled,
@@ -536,8 +1061,341 @@ pub fn build_cards_for_video(
     builder.build_for_video(video, all_videos)
 }
 
-/// Builds the `rubric` payload embedded into `task.json`: compact header, full `faults`
-/// checklist, and pre-computed deterministic `code_faults` results.
+/// Builds one starter-cycle rep task card with an existing builder
+/// (thin wrapper over [`EvidenceBuilder::build_rep_task_card`]).
+pub fn build_rep_task_card(
+    builder: &mut EvidenceBuilder,
+    video: &VideoEntry,
+    exercise: ExerciseId,
+    table: &DotTable,
+    seg: &RepSegment,
+    dir: &Path,
+    all_videos: &[VideoEntry],
+) -> Result<RepTaskCard> {
+    builder.build_rep_task_card(video, exercise, table, seg, dir, all_videos)
+}
+
+/// Builds one task card for any exercise/signal/segment kind with an
+/// existing builder (thin wrapper over
+/// [`EvidenceBuilder::build_segment_task_card`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build_segment_task_card(
+    builder: &mut EvidenceBuilder,
+    video: &VideoEntry,
+    exercise_id: &str,
+    signal_spec: &SignalSpec,
+    segment_kind: SegmentKind,
+    table: &DotTable,
+    seg: &RepSegment,
+    extra_signal_stats: &BTreeMap<String, SignalStats>,
+    dir: &Path,
+    all_videos: &[VideoEntry],
+) -> Result<RepTaskCard> {
+    builder.build_segment_task_card(
+        video,
+        exercise_id,
+        signal_spec,
+        segment_kind,
+        table,
+        seg,
+        extra_signal_stats,
+        dir,
+        all_videos,
+    )
+}
+
+/// Stateless evidence for one arbitrary interval of one video.
+///
+/// Bytes are in-memory only: nothing is written to disk and no project
+/// index / rep-proposal state is touched, so intervals work even when
+/// `reps_proposed == false`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatelessIntervalEvidence {
+    pub video_id: String,
+    pub exercise_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub segment_kind: SegmentKind,
+    pub segment: RepSegment,
+    pub signal_name: String,
+    pub signal_unit: String,
+    pub metrics: RepMetrics,
+    pub signal_stats: Option<SignalStats>,
+    pub keyframes: Vec<TiledKeyframe>,
+    pub timestamps_ms: Vec<u64>,
+    pub grid_bytes: Vec<u8>,
+    pub chart_bytes: Vec<u8>,
+    pub grid_mime: String,
+    pub chart_mime: String,
+    pub warnings: Vec<String>,
+}
+
+impl StatelessIntervalEvidence {
+    pub fn grid_base64(&self) -> String {
+        BASE64_STANDARD.encode(&self.grid_bytes)
+    }
+
+    pub fn chart_base64(&self) -> String {
+        BASE64_STANDARD.encode(&self.chart_bytes)
+    }
+}
+
+fn encode_evidence_image(png_bytes: &[u8], image_format: &str) -> Result<(Vec<u8>, String)> {
+    match image_format.trim().to_ascii_lowercase().as_str() {
+        "png" => Ok((png_bytes.to_vec(), "image/png".to_string())),
+        "jpeg" | "jpg" => {
+            // Fast path when the `image` crate is built with its jpeg codec.
+            let via_image = (|| -> Result<Vec<u8>> {
+                let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+                    .context("decode rendered PNG for JPEG transcode")?;
+                let mut cursor = Cursor::new(Vec::new());
+                img.write_to(&mut cursor, ImageFormat::Jpeg)
+                    .context("encode JPEG bytes")?;
+                Ok(cursor.into_inner())
+            })();
+            match via_image {
+                Ok(bytes) => Ok((bytes, "image/jpeg".to_string())),
+                Err(image_err) => {
+                    // Workspace `image` currently enables only the png codec,
+                    // so fall back to ffmpeg transcoding (already required
+                    // for clip/frame extraction in this module).
+                    match transcode_png_to_jpeg_via_ffmpeg(png_bytes) {
+                        Ok(bytes) => Ok((bytes, "image/jpeg".to_string())),
+                        Err(ffmpeg_err) => Err(anyhow::anyhow!(
+                            "encode JPEG failed (image crate: {image_err:#}; ffmpeg: {ffmpeg_err:#})"
+                        )),
+                    }
+                }
+            }
+        }
+        other => bail!(
+            "unsupported image_format '{other}': expected \"jpeg\" or \"png\""
+        ),
+    }
+}
+
+fn transcode_png_to_jpeg_via_ffmpeg(png_bytes: &[u8]) -> Result<Vec<u8>> {
+    let ffmpeg_bin =
+        motions_inference::find_ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut cmd = Command::new(&ffmpeg_bin);
+    motions_inference::configure_hidden_command(&mut cmd);
+    cmd.args(["-v", "error", "-i", "pipe:0"])
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .context("spawn ffmpeg for JPEG transcode")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(png_bytes)
+            .context("write PNG to ffmpeg stdin")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("wait for ffmpeg JPEG transcode")?;
+    if out.status.success() && !out.stdout.is_empty() {
+        return Ok(out.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    bail!(
+        "ffmpeg JPEG transcode exited with {}: {}",
+        out.status,
+        stderr.trim().chars().take(160).collect::<String>()
+    )
+}
+
+/// Renders grid + chart + metrics for `[start_ms, end_ms]` without any
+/// index mutation or prior rep proposal. `keyframes == 0` means the
+/// default of 6 (otherwise clamped by `pick_keyframes` to 5..=12);
+/// `signal_spec == None` defaults to `SignalSpec::TorsoTilt`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_stateless_interval_evidence(
+    video_path: &Path,
+    dot_table: &DotTable,
+    video_id: &str,
+    exercise_id: &str,
+    start_ms: u64,
+    end_ms: u64,
+    keyframes: usize,
+    signal_spec: Option<&SignalSpec>,
+    image_format: &str,
+    min_keypoint_score: f32,
+) -> Result<StatelessIntervalEvidence> {
+    if video_id.trim().is_empty() {
+        bail!("video_id must not be empty");
+    }
+    if exercise_id.trim().is_empty() {
+        bail!("exercise_id must not be empty");
+    }
+    if end_ms <= start_ms {
+        bail!("end_ms ({end_ms}) must be greater than start_ms ({start_ms})");
+    }
+    if dot_table.frames.is_empty() {
+        bail!("dot table for video '{video_id}' has no frames");
+    }
+    match image_format.trim().to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" | "png" => {}
+        other => bail!(
+            "unsupported image_format '{other}': expected \"jpeg\" or \"png\""
+        ),
+    }
+
+    let owned_spec = signal_spec.cloned().unwrap_or(SignalSpec::TorsoTilt);
+    let spec = &owned_spec;
+    let n_keyframes = if keyframes == 0 { 6 } else { keyframes };
+    let cfg = RepFinderConfig {
+        min_keypoint_score,
+        ..RepFinderConfig::default()
+    };
+    let nearest_frame = |ts_ms: u64| -> u64 {
+        dot_table
+            .frames
+            .iter()
+            .min_by_key(|f| (f.timestamp_ms.abs_diff(ts_ms), f.frame_index))
+            .map(|f| f.frame_index)
+            .unwrap_or(0)
+    };
+    let peak_ms = start_ms + (end_ms - start_ms) / 2;
+    let signal_stats = compute_signal_stats_in_range(
+        dot_table,
+        spec,
+        start_ms,
+        end_ms,
+        cfg.smoothing_window,
+        min_keypoint_score,
+    );
+    let segment = RepSegment {
+        index: 0,
+        start_ms,
+        peak_ms,
+        end_ms,
+        start_frame: nearest_frame(start_ms),
+        peak_frame: nearest_frame(peak_ms),
+        end_frame: nearest_frame(end_ms),
+        primary_signal: spec.name(),
+        primary_min_deg: signal_stats.map(|s| s.min).unwrap_or(0.0),
+        primary_max_deg: signal_stats.map(|s| s.max).unwrap_or(0.0),
+    };
+    let raw_keyframes = pick_keyframes(
+        &segment,
+        &dot_table.frames,
+        dot_table.header.skeleton_id,
+        &cfg,
+        n_keyframes,
+    );
+    let tiled = tile_keyframes(&raw_keyframes);
+    let timestamps_ms: Vec<u64> = tiled.iter().map(|kf| kf.timestamp_ms).collect();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let video_path_str = video_path.to_string_lossy().into_owned();
+    let grid_png = render_rep_grid(
+        &video_path_str,
+        dot_table.header.width,
+        dot_table.header.height,
+        dot_table,
+        exercise_id,
+        spec,
+        SegmentKind::Interval,
+        None,
+        &segment,
+        &tiled,
+        min_keypoint_score,
+        &mut warnings,
+    )?;
+    let chart_png = render_rep_chart(
+        dot_table,
+        exercise_id,
+        spec,
+        SegmentKind::Interval,
+        &segment,
+        &tiled,
+        &cfg,
+    )?;
+    let metrics =
+        compute_rep_metrics_for_signal(dot_table, &segment, spec, min_keypoint_score);
+    let (grid_bytes, grid_mime) = encode_evidence_image(&grid_png, image_format)?;
+    let (chart_bytes, chart_mime) = encode_evidence_image(&chart_png, image_format)?;
+
+    Ok(StatelessIntervalEvidence {
+        video_id: video_id.to_string(),
+        exercise_id: exercise_id.to_string(),
+        start_ms,
+        end_ms,
+        segment_kind: SegmentKind::Interval,
+        segment,
+        signal_name: spec.name(),
+        signal_unit: spec.unit().to_string(),
+        metrics,
+        signal_stats,
+        keyframes: tiled,
+        timestamps_ms,
+        grid_bytes,
+        chart_bytes,
+        grid_mime,
+        chart_mime,
+        warnings,
+    })
+}
+
+/// Builds the `rubric` payload embedded into `task.json` from an already-loaded
+/// rubric: full `faults` checklist, pre-computed deterministic `code_faults`
+/// (including `reference_rule` deviations), view-aware `llm_faults_to_answer`,
+/// and `not_applicable_faults` for faults excluded by the card's camera view.
+pub fn build_task_rubric_json_from_rubric(
+    r: &Rubric,
+    seg: &RepSegment,
+    metrics: &RepMetrics,
+    camera_view: Option<&str>,
+    signal_stats: &BTreeMap<String, SignalStats>,
+    reference_profile: Option<&BTreeMap<String, f32>>,
+    segment_profile: Option<&BTreeMap<String, f32>>,
+) -> serde_json::Value {
+    let mut stats = signal_stats.clone();
+    stats.entry("primary".to_string()).or_insert_with(|| SignalStats {
+        min: seg.primary_min_deg,
+        max: seg.primary_max_deg,
+        mean: (seg.primary_min_deg + seg.primary_max_deg) / 2.0,
+        std: 0.0,
+        range: seg.primary_max_deg - seg.primary_min_deg,
+    });
+    let code_faults = evaluate_code_faults_full(
+        r,
+        seg,
+        metrics,
+        &stats,
+        reference_profile,
+        segment_profile,
+    );
+    let mut llm_faults_to_answer = Vec::new();
+    let mut not_applicable_faults = Vec::new();
+    for fault in &r.faults {
+        if let Some(view) = view_exclusion_for_fault(fault, camera_view) {
+            not_applicable_faults.push(serde_json::json!({
+                "fault_id": fault.id,
+                "reason": camera_view_exclusion_reason(fault, &view),
+            }));
+            continue;
+        }
+        if fault.decided_by == FaultDecider::Llm && fault.auto_label_enabled {
+            llm_faults_to_answer.push(fault.id.clone());
+        }
+    }
+    serde_json::json!({
+        "exercise_id": r.exercise_id,
+        "rubric_version": r.rubric_version,
+        "title": r.title,
+        "summary": r.summary,
+        "faults": r.faults,
+        "code_faults": code_faults,
+        "llm_faults_to_answer": llm_faults_to_answer,
+        "not_applicable_faults": not_applicable_faults,
+    })
+}
+
+/// Loads a rubric from `rubrics_dir` and builds the task-card `rubric` payload
+/// without card camera-view or reference-profile context.
 pub fn build_task_rubric_json(
     rubrics_dir: &Path,
     exercise_id: &str,
@@ -548,17 +1406,44 @@ pub fn build_task_rubric_json(
     let Some(r) = rubric else {
         return Ok(None);
     };
-    let code_faults = evaluate_code_faults(&r, seg, metrics);
-    let llm_faults_to_answer = r.active_llm_fault_ids();
-    Ok(Some(serde_json::json!({
-        "exercise_id": r.exercise_id,
-        "rubric_version": r.rubric_version,
-        "title": r.title,
-        "summary": r.summary,
-        "faults": r.faults,
-        "code_faults": code_faults,
-        "llm_faults_to_answer": llm_faults_to_answer,
-    })))
+    let empty_stats = BTreeMap::new();
+    Ok(Some(build_task_rubric_json_from_rubric(
+        &r,
+        seg,
+        metrics,
+        None,
+        &empty_stats,
+        None,
+        None,
+    )))
+}
+
+/// Loads a rubric from `rubrics_dir` and builds the task-card `rubric` payload
+/// with phone-view and reference pose-profile context.
+#[allow(clippy::too_many_arguments)]
+pub fn build_task_rubric_json_with_context(
+    rubrics_dir: &Path,
+    exercise_id: &str,
+    seg: &RepSegment,
+    metrics: &RepMetrics,
+    camera_view: Option<&str>,
+    signal_stats: &BTreeMap<String, SignalStats>,
+    reference_profile: Option<&BTreeMap<String, f32>>,
+    segment_profile: Option<&BTreeMap<String, f32>>,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    let rubric = load_rubric(rubrics_dir, exercise_id).map_err(|e| format!("{e:#}"))?;
+    let Some(r) = rubric else {
+        return Ok(None);
+    };
+    Ok(Some(build_task_rubric_json_from_rubric(
+        &r,
+        seg,
+        metrics,
+        camera_view,
+        signal_stats,
+        reference_profile,
+        segment_profile,
+    )))
 }
 
 pub fn parse_card_exercise(exercise_id: &str) -> Option<ExerciseId> {
@@ -1128,7 +2013,9 @@ fn render_rep_grid(
     entry_w: u32,
     entry_h: u32,
     table: &DotTable,
-    exercise: ExerciseId,
+    exercise_id: &str,
+    signal_spec: &SignalSpec,
+    segment_kind: SegmentKind,
     camera_view: Option<&str>,
     seg: &RepSegment,
     keyframes: &[TiledKeyframe],
@@ -1163,13 +2050,30 @@ fn render_rep_grid(
         Rect::at(0, layout.header_h as i32 - 2).of_size(layout.total_w, 2),
         Rgb([214, 132, 24]),
     );
+    let starter = starter_cycle_exercise(exercise_id, signal_spec, segment_kind);
+    // Primary signal series is only needed for generic caption lines.
+    let signal_series = if starter.is_none() {
+        Some(evaluate_signal_series(table, signal_spec, min_score, 0))
+    } else {
+        None
+    };
     let view_str = camera_view.unwrap_or("unknown");
-    let header_text = format!(
-        "video: {}  |  rep #{index}  |  exercise: {ex}  |  view: {view_str}",
-        table.header.video_id,
-        index = seg.index,
-        ex = exercise_str(exercise),
-    );
+    let header_text = if let Some(starter_exercise) = starter {
+        format!(
+            "video: {}  |  rep #{index}  |  exercise: {ex}  |  view: {view_str}",
+            table.header.video_id,
+            index = seg.index,
+            ex = exercise_str(starter_exercise),
+        )
+    } else {
+        format!(
+            "video: {}  |  {} #{index}  |  exercise: {exercise_id}  |  view: {view_str}  |  {}",
+            table.header.video_id,
+            segment_noun(segment_kind),
+            segment_prompt_text(segment_kind, seg),
+            index = seg.index,
+        )
+    };
     draw_text_fitted(
         &mut canvas,
         bold_font(),
@@ -1274,7 +2178,7 @@ fn render_rep_grid(
         );
 
         // Phase name + timestamp on line 1.
-        let phase_label = kf.phase.as_str();
+        let phase_label = segment_phase_label(kf.phase, segment_kind);
         draw_text_fitted(
             &mut canvas,
             bold_font(),
@@ -1306,7 +2210,14 @@ fn render_rep_grid(
                 )
             })
             .unwrap_or_default();
-        let (line2, line3) = caption_angle_lines(exercise, &angles);
+        let (line2, line3) = if let Some(starter_exercise) = starter {
+            caption_angle_lines(starter_exercise, &angles)
+        } else {
+            let signal_value = signal_series
+                .as_ref()
+                .and_then(|series| signal_value_at(series, kf.timestamp_ms));
+            generic_caption_lines(signal_spec, &angles, signal_value)
+        };
         draw_text_fitted(
             &mut canvas,
             regular_font(),
@@ -1494,6 +2405,46 @@ fn caption_angle_lines(exercise: ExerciseId, a: &DisplayAngles) -> (String, Stri
     }
 }
 
+fn format_signal_value(spec: &SignalSpec, value: Option<f32>) -> String {
+    match value.filter(|v| v.is_finite()) {
+        None => "--".to_string(),
+        Some(x) => match spec.unit() {
+            "deg" => format!("{x:.0}°"),
+            "px" => format!("{x:.0}px"),
+            _ => format!("{x:.2}"),
+        },
+    }
+}
+
+fn signal_value_at(series: &EvaluatedSignalSeries, timestamp_ms: u64) -> Option<f32> {
+    series
+        .timestamps_ms
+        .iter()
+        .zip(series.values.iter())
+        .min_by_key(|(ts, _)| ts.abs_diff(timestamp_ms))
+        .and_then(|(_, v)| *v)
+}
+
+fn generic_caption_lines(
+    spec: &SignalSpec,
+    a: &DisplayAngles,
+    signal_value: Option<f32>,
+) -> (String, String) {
+    (
+        format!(
+            "Signal {}: {}",
+            spec.name(),
+            format_signal_value(spec, signal_value)
+        ),
+        format!(
+            "Knee {}  Hip {}  Tilt {}",
+            fmt_deg_pair(a.left_knee_deg, a.right_knee_deg),
+            fmt_deg_pair(a.left_hip_deg, a.right_hip_deg),
+            fmt_deg(a.torso_tilt_deg)
+        ),
+    )
+}
+
 fn exercise_str(e: ExerciseId) -> &'static str {
     match e {
         ExerciseId::Squat => "squat",
@@ -1551,39 +2502,55 @@ fn moving_avg_option(vals: &[Option<f32>], window: usize) -> Vec<Option<f32>> {
 
 fn render_rep_chart(
     table: &DotTable,
-    exercise: ExerciseId,
+    exercise_id: &str,
+    signal_spec: &SignalSpec,
+    segment_kind: SegmentKind,
     seg: &RepSegment,
     keyframes: &[TiledKeyframe],
     cfg: &RepFinderConfig,
 ) -> Result<Vec<u8>> {
     let mut canvas = RgbImage::from_pixel(CHART_W, CHART_H, Rgb([252, 252, 254]));
+    let starter = starter_cycle_exercise(exercise_id, signal_spec, segment_kind);
 
     // Header band.
     draw_filled_rect_mut(&mut canvas, Rect::at(0, 0).of_size(CHART_W, 32), Rgb([236, 238, 243]));
-    let title = format!(
-        "{} - rep #{} (primary + secondary angles)",
-        exercise_str(exercise),
-        seg.index
-    );
+    let title = if let Some(starter_exercise) = starter {
+        format!(
+            "{} - rep #{} (primary + secondary angles)",
+            exercise_str(starter_exercise),
+            seg.index
+        )
+    } else {
+        format!(
+            "{} - {} #{} ({})",
+            exercise_id,
+            segment_noun(segment_kind),
+            seg.index,
+            segment_prompt_text(segment_kind, seg)
+        )
+    };
     draw_text_fitted(&mut canvas, bold_font(), 14.5, Rgb([28, 30, 36]), 12, 8, 430, &title);
 
     let c_primary = Rgb([205, 35, 45]);
     let c_sec1 = Rgb([35, 95, 215]);
     let c_sec2 = Rgb([20, 150, 110]);
 
-    let sec1_name = match exercise {
-        ExerciseId::Squat => "Mean hip",
-        ExerciseId::GluteBridge => "Mean knee",
-        ExerciseId::BirdDog => "Max shoulder",
-    };
-    let sec2_name = "Torso tilt";
-
     // Legend at top-right.
-    let legend_items = [
-        (c_primary, primary_label(exercise)),
-        (c_sec1, sec1_name),
-        (c_sec2, sec2_name),
-    ];
+    let mut legend_items: Vec<(Rgb<u8>, String)> = vec![(
+        c_primary,
+        primary_signal_label(exercise_id, signal_spec, segment_kind),
+    )];
+    if let Some(starter_exercise) = starter {
+        let sec1_name = match starter_exercise {
+            ExerciseId::Squat => "Mean hip",
+            ExerciseId::GluteBridge => "Mean knee",
+            ExerciseId::BirdDog => "Max shoulder",
+        };
+        legend_items.push((c_sec1, sec1_name.to_string()));
+        legend_items.push((c_sec2, "Torso tilt".to_string()));
+    } else if !matches!(signal_spec, SignalSpec::TorsoTilt) {
+        legend_items.push((c_sec2, "Torso tilt".to_string()));
+    }
     let lscale = PxScale::from(11.5);
     let mut legend_total_w = 0u32;
     for (_, label) in &legend_items {
@@ -1615,6 +2582,16 @@ fn render_rep_chart(
         .collect();
     indices.sort_by_key(|&i| table.frames[i].timestamp_ms);
 
+    // Primary series via the canonical signal evaluator (identical to the
+    // legacy display-angle formulas for the starter builtin signals).
+    let primary_series = evaluate_signal_series(table, signal_spec, cfg.min_keypoint_score, 0);
+    let prim_by_ts: BTreeMap<u64, Option<f32>> = primary_series
+        .timestamps_ms
+        .iter()
+        .copied()
+        .zip(primary_series.values.iter().copied())
+        .collect();
+
     let mut prim_raw = Vec::with_capacity(indices.len());
     let mut sec1_raw = Vec::with_capacity(indices.len());
     let mut sec2_raw = Vec::with_capacity(indices.len());
@@ -1624,18 +2601,15 @@ fn render_rep_chart(
             table.header.skeleton_id,
             cfg.min_keypoint_score,
         );
-        let p = match seg.primary_signal.as_str() {
-            motions_core::reps::SIGNAL_MEAN_KNEE => mean_avail(a.left_knee_deg, a.right_knee_deg),
-            motions_core::reps::SIGNAL_MEAN_HIP => mean_avail(a.left_hip_deg, a.right_hip_deg),
-            motions_core::reps::SIGNAL_BIRD_DOG_EXTENSION => {
-                mean_avail(max_avail(a.left_shoulder_deg, a.right_shoulder_deg), max_avail(a.left_hip_deg, a.right_hip_deg))
-            }
-            _ => mean_avail(a.left_knee_deg, a.right_knee_deg),
-        };
-        let s1 = match exercise {
-            ExerciseId::Squat => mean_avail(a.left_hip_deg, a.right_hip_deg),
-            ExerciseId::GluteBridge => mean_avail(a.left_knee_deg, a.right_knee_deg),
-            ExerciseId::BirdDog => max_avail(a.left_shoulder_deg, a.right_shoulder_deg),
+        let p = prim_by_ts
+            .get(&table.frames[i].timestamp_ms)
+            .copied()
+            .flatten();
+        let s1 = match starter {
+            Some(ExerciseId::Squat) => mean_avail(a.left_hip_deg, a.right_hip_deg),
+            Some(ExerciseId::GluteBridge) => mean_avail(a.left_knee_deg, a.right_knee_deg),
+            Some(ExerciseId::BirdDog) => max_avail(a.left_shoulder_deg, a.right_shoulder_deg),
+            None => None,
         };
         prim_raw.push(p);
         sec1_raw.push(s1);
@@ -1660,10 +2634,27 @@ fn render_rep_chart(
         vmin = 0.0;
         vmax = 180.0;
     }
-    let vpad = ((vmax - vmin).max(10.0) * 0.18).max(4.0);
-    // Angles in degrees are non-negative; keep y-axis >= 0 for readability.
-    let y_lo = (vmin - vpad).max(0.0).floor();
-    let y_hi = (vmax + vpad).ceil().min(190.0).max(y_lo + 10.0);
+    let unit = signal_spec.unit();
+    let allow_negative = matches!(signal_spec, SignalSpec::TorsoTilt) || vmin < 0.0;
+    let vpad = if unit == "deg" {
+        ((vmax - vmin).max(10.0) * 0.18).max(4.0)
+    } else {
+        ((vmax - vmin).max(1.0) * 0.18).max(0.1)
+    };
+    // Starter angle degrees are non-negative; keep y-axis >= 0 for those.
+    // Signed torso tilt and non-degree units keep their natural range.
+    let y_lo = if unit == "deg" && !allow_negative {
+        (vmin - vpad).max(0.0).floor()
+    } else {
+        (vmin - vpad).floor()
+    };
+    let y_hi = if unit == "deg" && !allow_negative {
+        (vmax + vpad).ceil().min(190.0).max(y_lo + 10.0)
+    } else {
+        (vmax + vpad)
+            .ceil()
+            .max(y_lo + if unit == "deg" { 10.0 } else { 0.1 })
+    };
 
     let t0 = t_min_ms as f64 / 1000.0;
     let t1 = t_max_ms as f64 / 1000.0;
@@ -1677,19 +2668,39 @@ fn render_rep_chart(
         plot_y2 as f32 - frac * (plot_y2 - plot_y1) as f32
     };
 
-    // Nice degree ticks on Y.
+    // Nice ticks on Y (degree steps preserved for starter charts).
     let span_y = y_hi - y_lo;
-    let y_step = [5.0f32, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0]
-        .into_iter()
-        .find(|&s| span_y / s <= 7.0)
-        .unwrap_or(90.0);
+    let y_step = match unit {
+        "px" => [1.0f32, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0]
+            .into_iter()
+            .find(|&s| span_y / s <= 7.0)
+            .unwrap_or(1000.0),
+        "deg" => [5.0f32, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0]
+            .into_iter()
+            .find(|&s| span_y / s <= 7.0)
+            .unwrap_or(90.0),
+        _ => [0.05f32, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0]
+            .into_iter()
+            .find(|&s| span_y / s <= 7.0)
+            .unwrap_or(20.0),
+    };
     let mut tick = (y_lo / y_step).ceil() * y_step;
     while tick <= y_hi + 1e-4 {
         let y = map_y(tick);
         if y >= plot_y1 as f32 - 0.5 && y <= plot_y2 as f32 + 0.5 {
             draw_line_segment_mut(&mut canvas, (plot_x1 as f32, y), (plot_x2 as f32, y), Rgb([226, 229, 235]));
             let clean_tick = if tick.abs() < 1e-3 { 0.0 } else { tick };
-            let lbl = format!("{clean_tick:.0}°");
+            let lbl = match unit {
+                "deg" => format!("{clean_tick:.0}°"),
+                "px" => format!("{clean_tick:.0}px"),
+                _ => {
+                    if clean_tick.abs() >= 1.0 && clean_tick == clean_tick.trunc() {
+                        format!("{clean_tick:.0}")
+                    } else {
+                        format!("{clean_tick:.2}")
+                    }
+                }
+            };
             draw_text_right_aligned(&mut canvas, regular_font(), 12.0, Rgb([45, 48, 56]), plot_x1 - 8, (y - 7.0) as u32, &lbl);
         }
         tick += y_step;
@@ -1774,8 +2785,10 @@ fn compute_not_sure(
     seg: &RepSegment,
     metrics: &RepMetrics,
     cfg: &RepFinderConfig,
+    required_joints: &[String],
 ) -> NotSureFlags {
     let mut reasons = Vec::new();
+    let mut missing_required_joints = false;
     let lcf = metrics.low_confidence_fraction.clamp(0.0, 1.0);
     if lcf >= 0.25 {
         reasons.push(format!(
@@ -1847,11 +2860,39 @@ fn compute_not_sure(
                 "Person appears small relative to the frame in many frames of this rep.".to_string(),
             );
         }
+        let n = rep_frames.len();
+        let joint_names = table.header.skeleton_id.joint_names();
+        for required in required_joints {
+            let Some(joint_idx) = joint_names.iter().position(|name| *name == required.as_str())
+            else {
+                continue;
+            };
+            let low_frames = rep_frames
+                .iter()
+                .filter(|frame| {
+                    frame
+                        .keypoints
+                        .get(joint_idx)
+                        .map(|kp| !kp.is_finite() || kp.score < cfg.min_keypoint_score)
+                        .unwrap_or(true)
+                })
+                .count();
+            if low_frames * 2 > n {
+                missing_required_joints = true;
+                reasons.push(format!(
+                    "Required joint '{}' is missing or below {:.2} confidence in {:.0}% of frames of this segment.",
+                    required,
+                    cfg.min_keypoint_score,
+                    low_frames as f32 / n as f32 * 100.0
+                ));
+            }
+        }
     }
 
     NotSureFlags {
         low_confidence_fraction: lcf,
         reasons,
+        missing_required_joints,
     }
 }
 
@@ -1960,5 +3001,134 @@ mod tests {
                 .expect_err("must fail");
             assert!(matches!(err, CardFileError::BadRequest(_)), "{bad_rep} -> {err:?}");
         }
+    }
+
+    fn sample_task_card(segment_kind: SegmentKind) -> RepTaskCard {
+        RepTaskCard {
+            task_version: 1,
+            rep_id: "vid_1_r0".to_string(),
+            video_id: "vid_1".to_string(),
+            exercise_id: "side_plank".to_string(),
+            segment_kind,
+            person_id: "p1".to_string(),
+            split: Split::Train,
+            camera_view: Some("side".to_string()),
+            dataset: None,
+            licence: None,
+            rep: RepSegment {
+                index: 0,
+                start_ms: 1000,
+                peak_ms: 2000,
+                end_ms: 3000,
+                start_frame: 30,
+                peak_frame: 60,
+                end_frame: 90,
+                primary_signal: "torso_tilt".to_string(),
+                primary_min_deg: 10.0,
+                primary_max_deg: 20.0,
+            },
+            files: CardFiles {
+                grid: "grid.png".to_string(),
+                chart: "chart.png".to_string(),
+                metrics: "metrics.json".to_string(),
+                clip: None,
+                reference: None,
+            },
+            not_sure: NotSureFlags {
+                low_confidence_fraction: 0.0,
+                reasons: Vec::new(),
+                missing_required_joints: false,
+            },
+            rubric: None,
+            warnings: Vec::new(),
+            card_sha256: "abc123".to_string(),
+        }
+    }
+
+    #[test]
+    fn segment_kind_defaults_to_cycle_for_legacy_task_json_and_serializes_hold() {
+        // Legacy JSON (no `segment_kind` key) deserializes as Cycle.
+        let mut legacy = serde_json::to_value(sample_task_card(SegmentKind::Cycle)).unwrap();
+        legacy
+            .as_object_mut()
+            .expect("task card object")
+            .remove("segment_kind");
+        let parsed: RepTaskCard = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.segment_kind, SegmentKind::Cycle);
+        assert_eq!(parsed.exercise_id, "side_plank");
+
+        // Hold serializes cleanly as the snake_case string "hold".
+        let hold_value =
+            serde_json::to_value(sample_task_card(SegmentKind::Hold)).unwrap();
+        assert_eq!(hold_value["segment_kind"], serde_json::json!("hold"));
+        let round_tripped: RepTaskCard = serde_json::from_value(hold_value).unwrap();
+        assert_eq!(round_tripped.segment_kind, SegmentKind::Hold);
+    }
+
+    #[test]
+    fn hold_and_interval_labels_and_prompt_text_are_clean() {
+        assert_eq!(
+            segment_phase_label(KeyframePhase::Start, SegmentKind::Hold),
+            "Hold start"
+        );
+        assert_eq!(
+            segment_phase_label(KeyframePhase::Peak, SegmentKind::Hold),
+            "Hold mid"
+        );
+        assert_eq!(
+            segment_phase_label(KeyframePhase::End, SegmentKind::Hold),
+            "Hold end"
+        );
+        assert_eq!(
+            segment_phase_label(KeyframePhase::Peak, SegmentKind::Interval),
+            "Mid"
+        );
+        assert_eq!(
+            segment_phase_label(KeyframePhase::End, SegmentKind::Interval),
+            "End"
+        );
+        // Cycles keep the legacy lowercase phase text.
+        assert_eq!(
+            segment_phase_label(KeyframePhase::DescentMid, SegmentKind::Cycle),
+            "descent_mid"
+        );
+
+        let seg = sample_task_card(SegmentKind::Hold).rep;
+        let hold_text = segment_prompt_text(SegmentKind::Hold, &seg);
+        assert!(
+            hold_text.contains("Hold duration: 2000 ms"),
+            "hold prompt text: {hold_text}"
+        );
+        assert!(!hold_text.contains("rep peak"), "hold text: {hold_text}");
+        assert!(
+            segment_prompt_text(SegmentKind::Cycle, &seg).contains("rep peak at 2000 ms")
+        );
+        assert!(
+            segment_prompt_text(SegmentKind::Interval, &seg)
+                .contains("Interval duration: 2000 ms")
+        );
+    }
+
+    #[test]
+    fn starter_signal_specs_resolve_only_for_starter_three() {
+        assert_eq!(
+            starter_signal_spec_for("squat"),
+            Some(SignalSpec::Builtin {
+                name: BuiltinSignalName::MeanKnee
+            })
+        );
+        assert_eq!(
+            starter_signal_spec_for(" glute_bridge "),
+            Some(SignalSpec::Builtin {
+                name: BuiltinSignalName::MeanHip
+            })
+        );
+        assert_eq!(
+            starter_signal_spec_for("bird_dog"),
+            Some(SignalSpec::Builtin {
+                name: BuiltinSignalName::BirdDogExtension
+            })
+        );
+        assert_eq!(starter_signal_spec_for("side_plank"), None);
     }
 }

@@ -95,6 +95,8 @@ fn dot_table_validation_catches_errors() {
         pose_model_sha256: valid_sha(),
         detector_model_id: None,
         detector_model_sha256: None,
+        source_joint_map: None,
+        source_landmarks_sha256: None,
     };
     let dt = DotTable {
         header: header.clone(),
@@ -153,8 +155,13 @@ fn manifest_validation_roundtrip() {
             expected_camera_view: "side_or_45".into(),
             reference_path: None,
             fault_head_path: None,
+            phase_labels: None,
         }],
         label_summary: None,
+        output_spec: None,
+        training_method: None,
+        method_sha256: None,
+        test_adaptive_reuse: None,
     };
     assert!(manifest.validate().is_ok());
 
@@ -188,6 +195,116 @@ fn manifest_validation_roundtrip() {
     let parsed: Manifest = serde_json::from_value(json_val).unwrap();
     assert_eq!(parsed, with_summary);
     assert!(parsed.validate().is_ok());
+}
+
+#[test]
+fn manifest_output_spec_validation() {
+    let base = || Manifest {
+        bundle_version: "0.1.0".into(),
+        bridge_version: BRIDGE_VERSION.into(),
+        skeleton_id: SkeletonId::Coco17,
+        joint_names: SkeletonId::Coco17
+            .joint_names()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        window_config: WindowConfig::default(),
+        models: ManifestModels {
+            detector: None,
+            pose: ModelArtifact {
+                path: "pose.onnx".into(),
+                version: "1.0".into(),
+                sha256: valid_sha(),
+                input_size: vec![1, 3, 640, 640],
+                output_dim: None,
+                licence_note: "Apache-2.0".into(),
+            },
+            judging: ModelArtifact {
+                path: "movement_encoder.onnx".into(),
+                version: "0.1".into(),
+                sha256: valid_sha(),
+                input_size: vec![1, 60, 52],
+                output_dim: Some(128),
+                licence_note: "internal".into(),
+            },
+        },
+        exercises: vec![],
+        label_summary: None,
+        output_spec: None,
+        training_method: None,
+        method_sha256: None,
+        test_adaptive_reuse: None,
+    };
+
+    // Default OutputSpec round-trips and validates.
+    let mut m = base();
+    let spec = motions_core::OutputSpec::default();
+    assert_eq!(spec.phase_output, "phase_logits");
+    assert_eq!(spec.quality_output, "quality_logit");
+    assert_eq!(spec.embedding_output, "embedding");
+    assert_eq!(spec.fault_output_name, "joint_fault_logits");
+    assert_eq!(spec.phase_labels, vec!["rest", "initiating", "peak", "returning"]);
+    assert_eq!(spec.fault_labels.len(), 12);
+    m.output_spec = Some(spec);
+    assert!(m.validate().is_ok());
+
+    // Optional fields are skipped when None / serialization stays legacy-shaped.
+    let json_val = serde_json::to_value(base()).unwrap();
+    for key in ["output_spec", "training_method", "method_sha256", "test_adaptive_reuse"] {
+        assert!(json_val.get(key).is_none(), "{key} should be skipped when None");
+    }
+
+    // Reject unsupported output_spec_version.
+    let mut m_bad_ver = base();
+    m_bad_ver.output_spec = Some(motions_core::OutputSpec {
+        output_spec_version: 2,
+        ..Default::default()
+    });
+    assert!(m_bad_ver.validate().is_err());
+
+    // Reject empty tensor name.
+    let mut m_empty_name = base();
+    m_empty_name.output_spec = Some(motions_core::OutputSpec {
+        phase_output: "  ".into(),
+        ..Default::default()
+    });
+    assert!(m_empty_name.validate().is_err());
+
+    // Reject wrong phase label count.
+    let mut m_phase = base();
+    m_phase.output_spec = Some(motions_core::OutputSpec {
+        phase_labels: vec!["rest".into(), "peak".into()],
+        ..Default::default()
+    });
+    assert!(m_phase.validate().is_err());
+
+    // Reject empty phase label string.
+    let mut m_empty_phase = base();
+    m_empty_phase.output_spec = Some(motions_core::OutputSpec {
+        phase_labels: vec![
+            "rest".into(),
+            "".into(),
+            "peak".into(),
+            "returning".into(),
+        ],
+        ..Default::default()
+    });
+    assert!(m_empty_phase.validate().is_err());
+
+    // Reject empty fault labels and duplicates.
+    let mut m_fault_empty = base();
+    m_fault_empty.output_spec = Some(motions_core::OutputSpec {
+        fault_labels: Vec::new(),
+        ..Default::default()
+    });
+    assert!(m_fault_empty.validate().is_err());
+
+    let mut m_fault_dup = base();
+    m_fault_dup.output_spec = Some(motions_core::OutputSpec {
+        fault_labels: vec!["a".into(), "b".into(), "a".into()],
+        ..Default::default()
+    });
+    assert!(m_fault_dup.validate().is_err());
 }
 
 #[test]

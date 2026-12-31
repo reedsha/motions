@@ -105,6 +105,7 @@ fn write_card(repo_root: &Path, data_dir: &Path, video_id: &str, rep_id: &str, p
         rep_id: rep_id.to_string(),
         video_id: video_id.to_string(),
         exercise_id: "squat".to_string(),
+        segment_kind: motions_core::SegmentKind::Cycle,
         person_id: person_id.to_string(),
         split: Split::Train,
         camera_view: Some("side".to_string()),
@@ -118,7 +119,7 @@ fn write_card(repo_root: &Path, data_dir: &Path, video_id: &str, rep_id: &str, p
             clip: None,
             reference: None,
         },
-        not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![] },
+        not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![], missing_required_joints: false },
         rubric: rubric_json,
         warnings: vec![],
         card_sha256: sha.to_string(),
@@ -175,6 +176,7 @@ async fn new_driver_and_calibration_cli_commands_work_end_to_end() {
                 commercial_ok: None,
                 camera_view: Some("side".to_string()),
                 reps_proposed: false,
+                tags: Vec::new(),
             });
         }
         idx.save_atomic(&state.index_path).unwrap();
@@ -187,7 +189,6 @@ async fn new_driver_and_calibration_cli_commands_work_end_to_end() {
         let answer = json!({
             "overall": "good",
             "faults": [
-                {"fault_id": "knee_valgus", "verdict": "no", "confidence": 0.9, "reason": "Knees aligned with toes"},
                 {"fault_id": "heel_lift", "verdict": "no", "confidence": 0.9, "reason": "Heels planted firmly"},
                 {"fault_id": "rounded_back", "verdict": "no", "confidence": 0.9, "reason": "Back stays neutral"}
             ]
@@ -272,7 +273,6 @@ async fn new_driver_and_calibration_cli_commands_work_end_to_end() {
                     "end_ms": 1600,
                     "overall": "good",
                     "faults": [
-                        {"fault_id": "knee_valgus", "verdict": "no"},
                         {"fault_id": "heel_lift", "verdict": "no"},
                         {"fault_id": "rounded_back", "verdict": "no"}
                     ]
@@ -284,7 +284,6 @@ async fn new_driver_and_calibration_cli_commands_work_end_to_end() {
                     "end_ms": 1600,
                     "overall": "good",
                     "faults": [
-                        {"fault_id": "knee_valgus", "verdict": "no"},
                         {"fault_id": "heel_lift", "verdict": "no"},
                         {"fault_id": "rounded_back", "verdict": "no"}
                     ]
@@ -311,7 +310,7 @@ async fn new_driver_and_calibration_cli_commands_work_end_to_end() {
     )
     .await;
     assert_eq!(code, 0, "{cal_val}");
-    assert!(cal_val["metrics"].as_array().unwrap().iter().any(|m| m["fault_id"] == json!("knee_valgus") && m["recommended_enabled"] == json!(true)));
+    assert!(cal_val["metrics"].as_array().unwrap().iter().any(|m| m["fault_id"] == json!("heel_lift") && m["recommended_enabled"] == json!(true)));
 
     let (code, latest) = run_motions(&server_url, "agent:cli", &["label", "calibration"]).await;
     assert_eq!(code, 0, "{latest}");

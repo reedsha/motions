@@ -189,6 +189,7 @@
               </select>
             </div>
             <input type="file" id="quickUploadInput" accept="video/*" class="hidden" />
+            <input type="file" id="step3DotsImportInput" accept="application/json,.json" class="hidden" />
             <button type="button" id="btnQuickUploadVideo" class="btn btn-secondary btn-sm" title="Pick a local video file to test (Testing only — never added to Training)">
               <svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M8 10.5V3.5m0 0L5.2 6.3M8 3.5l2.8 2.8M3 11.5v1a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -340,11 +341,25 @@
                 </div>
               </div>
 
-              <div class="subhead-row">
+              <div class="subhead-row" id="jointFeedbackHead">
                 <h3>Joint Feedback</h3>
               </div>
               <div id="feedbackList" class="feedback-list">
                 <p class="empty-inline">No joint deviations detected.</p>
+              </div>
+
+              <div class="subhead-row hidden" id="namedFaultsHead">
+                <h3>Named Rubric Faults</h3>
+                <span class="count-tag" id="namedFaultsCount">0</span>
+              </div>
+              <div id="namedFaultsList" class="named-faults-list hidden"></div>
+
+              <div class="subhead-row">
+                <h3>Rubric code checks</h3>
+                <span class="count-tag" id="rubricCodeCheckCount">0</span>
+              </div>
+              <div id="rubricCodeChecks" class="rubric-code-checks">
+                <p class="empty-inline">No code-checked rubric faults reported.</p>
               </div>
 
               <p class="disclaimer">
@@ -464,9 +479,10 @@
               <div class="tr-ps-header">
                 <div class="tr-ps-header-left">
                   <span class="tr-ps-kicker">Training Pipeline · 4 Stages · 8 Steps</span>
-                  <span class="badge accent mono" id="trOverallPill">0 / 8 steps · Stage 1 active</span>
+                  <span class="badge accent mono" id="trRunPill">Run 1</span>
+                  <span class="badge neutral mono" id="trOverallPill">0 / 8 steps · Stage 1 active</span>
                 </div>
-                <span class="tr-ps-hint">Click any stage or numbered step below, or jump from the left sidebar</span>
+                <span class="tr-ps-hint" id="trPipelineHint">Click any stage or numbered step below, or jump from the left sidebar</span>
               </div>
               <div class="tr-pipeline-flow" id="trPipelineFlow"></div>
             </section>
@@ -578,6 +594,7 @@
                       </div>
                     </div>
                   </div>
+                  <div id="step6QualityHints" class="step6-quality-hints hidden" aria-label="Label quality provenance hints"></div>
 
                   <div id="step6AutolabelBar" class="step6-autolabel-bar hidden"></div>
 
@@ -621,10 +638,11 @@
                   </div>
                 </div>
 
-                <!-- Full-width Manual Clip Scoring sub-view inside Step 6 (toggled via Manual Mode) -->
-                <div id="labelManualOverridePanel" class="labeling-manual-panel hidden" aria-label="Manual clip scoring">
+                <!-- Full-width Manual Clip Labeling sub-view inside Step 6 (toggled via Manual Mode) -->
+                <div id="labelManualOverridePanel" class="labeling-manual-panel hidden" aria-label="Manual clip labeling">
                   <div class="manual-panel-bar">
-                    <div class="manual-panel-fields">
+                    <div class="manual-header-left">
+                      <button type="button" id="btnCloseManualLabeler" class="btn btn-secondary btn-sm manual-back-btn">‹ Back to Rep Cards</button>
                       <div class="toolbar-field">
                         <label for="labelSourceSelect">Clip</label>
                         <select id="labelSourceSelect">
@@ -633,23 +651,14 @@
                       </div>
                       <div class="toolbar-field">
                         <label for="labelExercise">Exercise</label>
-                        <select id="labelExercise">
-                          <option value="squat">Squat</option>
-                          <option value="glute_bridge">Glute Bridge</option>
-                          <option value="bird_dog">Bird-Dog</option>
-                        </select>
+                        <input type="text" id="labelExercise" list="labelExerciseOptions" value="squat" placeholder="exercise_id" autocomplete="off" />
+                        <datalist id="labelExerciseOptions"></datalist>
                       </div>
-                      <button type="button" id="btnLabelTogglePlay" class="btn btn-primary btn-sm">
-                        <svg class="icon" id="labelPlayIcon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <path d="M4.5 3.5v9l7-4.5-7-4.5Z" fill="currentColor" />
-                        </svg>
-                        <span id="labelPlayLabel">Play Clip</span>
-                      </button>
                     </div>
-                    <button type="button" id="btnCloseManualLabeler" class="btn btn-secondary btn-sm">Back to Rep Cards</button>
+                    <span class="manual-kbd-hint" aria-hidden="true"><kbd>Space</kbd> play · <kbd>[</kbd> start · <kbd>]</kbd> end</span>
                   </div>
                   <div class="manual-panel-body">
-                    <div class="stage-pane">
+                    <div class="manual-main-col">
                       <div class="stage" id="labelStageViewport">
                         <video id="labelVideo" playsinline muted></video>
                         <canvas id="labelOverlayCanvas" width="640" height="480" aria-label="Labeling skeleton overlay"></canvas>
@@ -674,45 +683,73 @@
 
                       <div id="labelStageError" class="inline-banner error hidden" role="alert"></div>
 
-                      <div class="label-transport-dock" aria-label="Clip timeline">
-                        <input type="range" id="labelScrubber" class="label-scrubber" min="0" max="1000" value="0" aria-label="Clip timeline scrubber" disabled />
+                      <div class="label-transport-dock" aria-label="Clip playback and marking">
+                        <button type="button" id="btnLabelTogglePlay" class="btn btn-secondary btn-sm transport-play-btn" aria-label="Play or pause clip" aria-pressed="false">
+                          <svg class="icon" id="labelPlayIcon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                            <path d="M4.5 3.5v9l7-4.5-7-4.5Z" fill="currentColor" />
+                          </svg>
+                          <span id="labelPlayLabel">Play</span>
+                        </button>
+                        <div class="manual-timeline-wrap">
+                          <div id="labelTimelineTrack" class="manual-timeline-track" title="Click to seek — green = saved good reps, amber = saved needs-work reps, orange = marked range">
+                            <div id="labelTimelineSaved" class="manual-timeline-saved"></div>
+                            <div id="labelTimelineMarked" class="manual-timeline-marked"></div>
+                            <div id="labelTimelinePlayhead" class="manual-timeline-playhead"></div>
+                          </div>
+                          <input type="range" id="labelScrubber" class="label-scrubber manual-scrubber" min="0" max="1000" value="0" aria-label="Clip timeline scrubber" disabled />
+                        </div>
                         <span id="labelTimeReadout" class="mono label-time-readout">0.0s / 0.0s</span>
+                        <div class="transport-toggles">
+                          <button type="button" id="btnLabelSpeed" class="btn btn-secondary btn-sm mono" title="Cycle playback speed (1× / 0.5× / 0.25×)" disabled>1×</button>
+                          <button type="button" id="btnLabelLoop" class="btn btn-secondary btn-sm" aria-pressed="false" title="Loop marked rep range (or whole clip)" disabled>Loop</button>
+                          <button type="button" id="btnLabelSkeleton" class="btn btn-secondary btn-sm is-following" aria-pressed="true" title="Show or hide skeleton overlay" disabled>Skeleton</button>
+                        </div>
+                      </div>
+
+                      <div class="manual-saved-reps">
+                        <div class="subhead-row manual-saved-head">
+                          <h3>Saved reps on this clip</h3>
+                          <span class="count-tag" id="clipLabelsCount">0</span>
+                        </div>
+                        <div id="clipSavedLabels" class="saved-labels-list manual-saved-list">
+                          <p class="empty-inline">No rep labels saved on this clip yet.</p>
+                        </div>
                       </div>
                     </div>
 
-                    <aside class="inspector-pane" aria-label="Clinician rep scoring">
+                    <aside class="inspector-pane manual-inspector" aria-label="Clinician rep scoring">
                       <section class="inspector-section">
                         <div class="panel-head">
-                          <h2>Clinician Rep Scoring</h2>
+                          <h2>Rep Boundaries</h2>
                           <span class="mono clip-range" id="clipRange">0.0s – 0.0s</span>
                         </div>
 
-                        <div class="action-row">
-                          <button type="button" id="btnMarkStart" class="btn btn-secondary btn-sm">Mark Start</button>
-                          <button type="button" id="btnMarkEnd" class="btn btn-secondary btn-sm">Mark End</button>
-                          <label class="inline-check" for="chkLoopClip">
-                            <input type="checkbox" id="chkLoopClip" />
-                            <span>Loop clip</span>
-                          </label>
+                        <div class="manual-mark-row">
+                          <button type="button" id="btnMarkStart" class="btn btn-primary manual-mark-btn" title="Mark rep start at the playhead (keyboard: [)" disabled>
+                            <span>Mark Start</span><kbd>[</kbd>
+                          </button>
+                          <button type="button" id="btnMarkEnd" class="btn btn-primary manual-mark-btn" title="Mark rep end at the playhead (keyboard: ])" disabled>
+                            <span>Mark End</span><kbd>]</kbd>
+                          </button>
                         </div>
+                        <p id="markRangeState" class="manual-mark-status">No rep marked yet — scrub to the start, then Mark Start ([), scrub to the end, then Mark End (]).</p>
 
+                        <div class="panel-head manual-subhead">
+                          <h3>Form quality</h3>
+                        </div>
                         <div class="segmented" role="group" aria-label="Rep form quality">
                           <button type="button" id="btnGood" class="seg-btn quality-btn active" data-q="good" aria-pressed="true">Good</button>
                           <button type="button" id="btnNeedsWork" class="seg-btn quality-btn" data-q="needs_work" aria-pressed="false">Needs Work</button>
                         </div>
 
-                        <fieldset class="chip-fieldset">
-                          <legend>Off body parts (optional)</legend>
-                          <div class="chip-group" id="faultChips">
-                            <label class="chip"><input type="checkbox" value="left_knee" /><span>Left Knee</span></label>
-                            <label class="chip"><input type="checkbox" value="right_knee" /><span>Right Knee</span></label>
-                            <label class="chip"><input type="checkbox" value="left_hip" /><span>Left Hip</span></label>
-                            <label class="chip"><input type="checkbox" value="right_hip" /><span>Right Hip</span></label>
-                            <label class="chip"><input type="checkbox" value="left_shoulder" /><span>Left Shoulder</span></label>
-                            <label class="chip"><input type="checkbox" value="right_shoulder" /><span>Right Shoulder</span></label>
-                            <label class="chip"><input type="checkbox" value="torso" /><span>Torso</span></label>
-                          </div>
-                        </fieldset>
+                        <div class="panel-head manual-subhead">
+                          <h3>Rubric faults <span class="mono manual-rubric-ver" id="labelRubricVersion"></span></h3>
+                          <span class="count-tag" id="labelFaultCount">0</span>
+                        </div>
+                        <div id="labelRubricFaults" class="manual-rubric-faults">
+                          <p class="empty-inline">Loading rubric faults…</p>
+                        </div>
+                        <p class="field-help manual-rubric-hint" id="labelRubricHint">Choose Yes, No, or leave — (unanswered). Only answered faults are saved.</p>
 
                         <div class="field">
                           <label for="labelNotes">Clinician note</label>
@@ -722,14 +759,6 @@
                         <div id="labelError" class="inline-banner error hidden" role="alert"></div>
 
                         <button type="button" id="btnSaveLabel" class="btn btn-primary full-width">Save Rep Label</button>
-
-                        <div class="subhead-row saved-subhead">
-                          <h3>Saved Rep Labels</h3>
-                          <span class="count-tag" id="labelsCount">0</span>
-                        </div>
-                        <div id="savedLabels" class="saved-labels-list">
-                          <p class="empty-inline">No rep labels saved yet.</p>
-                        </div>
                       </section>
                     </aside>
                   </div>
@@ -894,6 +923,55 @@
             <div class="studio-drawer-scroll" id="clipInspectorBody"></div>
             <div class="clip-inspector-footer hidden" id="clipInspectorFooter"></div>
           </aside>
+
+          <!-- Step 6 Exercise Profile JSON viewer / editor modal -->
+          <div class="ws-modal-backdrop hidden" id="exerciseProfileModal" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+            <div class="ws-modal">
+              <div class="ws-modal-head">
+                <div>
+                  <h2 id="profileModalTitle">Exercise Profile</h2>
+                  <p class="field-help" id="profileModalSub">Inspect or edit the layered profile stored on this device.</p>
+                </div>
+                <button type="button" class="icon-btn" id="btnCloseProfileModal" title="Close profile editor (Esc)" aria-label="Close profile editor">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+                </button>
+              </div>
+              <div class="ws-modal-body">
+                <div id="profileModalFeedback" class="inline-banner hidden" role="status" aria-live="polite"></div>
+                <div class="field">
+                  <label for="profileModalJson">Profile JSON</label>
+                  <textarea id="profileModalJson" class="mono ws-modal-json" spellcheck="false" rows="16"></textarea>
+                </div>
+              </div>
+              <div class="ws-modal-foot">
+                <span class="field-help" id="profileModalHint">Step 6 takeover is required to save profile edits.</span>
+                <div class="inline-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnProfileModalCancel">Close</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnSaveProfileModal">Save Profile</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 7 read-only custom training method script preview modal -->
+          <div class="ws-modal-backdrop hidden" id="methodPreviewModal" role="dialog" aria-modal="true" aria-labelledby="methodPreviewTitle">
+            <div class="ws-modal">
+              <div class="ws-modal-head">
+                <div>
+                  <h2 id="methodPreviewTitle">Training Method</h2>
+                  <p class="field-help" id="methodPreviewSub">Read-only snapshot of the saved method scripts.</p>
+                </div>
+                <button type="button" class="icon-btn" id="btnCloseMethodPreview" title="Close method preview (Esc)" aria-label="Close method preview">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+                </button>
+              </div>
+              <div class="ws-modal-body" id="methodPreviewBody"></div>
+              <div class="ws-modal-foot">
+                <span class="field-help" id="methodPreviewHint">Read-only · saved under data_dir/methods/</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnMethodPreviewClose">Close</button>
+              </div>
+            </div>
+          </div>
         </div>
         <!-- Hidden legacy anchors kept clean for zero JS errors -->
         <div class="hidden" aria-hidden="true">
@@ -989,7 +1067,7 @@
                       <button type="button" id="btnMcpConnectSelected" class="btn btn-primary btn-sm">Connect Selected</button>
                     </div>
                   </div>
-                  <p class="panel-note">Detected AI agents are pre-checked below. Connecting adds <code>motions</code> safely to each agent's config (with a <code>.motions.bak</code> backup first) so asking any agent to use motions MCP gives it all 61 tools and guided onboarding prompts.</p>
+                  <p class="panel-note">Detected AI agents are pre-checked below. Connecting adds <code>motions</code> safely to each agent's config (with a <code>.motions.bak</code> backup first) so asking any agent to use motions MCP gives it all 70 tools and guided onboarding prompts.</p>
                   <div id="mcpInstallResult" class="inline-banner info hidden" role="status" aria-live="polite"></div>
                   <div id="mcpClientsList" class="mcp-clients-list" aria-live="polite">
                     <p class="panel-note">Checking installed AI agents…</p>
@@ -1083,7 +1161,7 @@
                         <button type="button" id="btnSetupPythonEnv" class="btn btn-secondary btn-sm">Set Up Python Env</button>
                       </dd>
                     </div>
-                    <div class="env-row" id="envGpuRow" hidden><dt>GPU accelerator</dt><dd id="envGpuState">--</dd></div>
+                    <div class="env-row" id="envGpuRow"><dt>GPU accelerator</dt><dd class="env-accelerator-dd"><span id="envGpuState">--</span><div id="envGpuDetail" class="field-help hidden"></div><div class="env-accelerator-actions"><button type="button" id="btnAcceleratorRecheck" class="btn btn-secondary btn-sm">Try again</button><button type="button" id="btnAcceleratorFix" class="btn btn-secondary btn-sm hidden">Set up GPU PyTorch</button></div></dd></div>
                     <div class="env-row"><dt>Standalone CLI (optional)</dt><dd id="envCliPathState">--</dd></div>
                     <div class="env-row"><dt>ONNX bundle</dt><dd id="envBundleState">--</dd></div>
                     <div class="env-row"><dt>HTTP MCP endpoint</dt><dd class="mono" id="envMcpHttpUrl">--</dd></div>
@@ -1092,6 +1170,33 @@
                     <div class="env-row"><dt>Local data dir</dt><dd class="mono" id="envDataDir">--</dd></div>
                     <div class="env-row"><dt>Video uploads</dt><dd>Disabled (stays on device)</dd></div>
                   </dl>
+                  <div class="python-setup-options" aria-label="Python environment setup options">
+                    <label for="envSetupCuda">PyTorch build</label>
+                    <select id="envSetupCuda">
+                      <option value="auto" selected>Auto (GPU if usable)</option>
+                      <option value="cpu">CPU only</option>
+                      <option value="cuda">CUDA (NVIDIA GPU)</option>
+                    </select>
+                    <label for="envSetupCudaChannel">CUDA channel</label>
+                    <select id="envSetupCudaChannel">
+                      <option value="auto" selected>Auto (driver-supported)</option>
+                      <option value="cu124">cu124 (CUDA 12.4)</option>
+                      <option value="cu126">cu126 (CUDA 12.6)</option>
+                      <option value="cu128">cu128 (CUDA 12.8)</option>
+                      <option value="cu129">cu129 (CUDA 12.9)</option>
+                      <option value="cu130">cu130 (CUDA 13.0)</option>
+                      <option value="cu132">cu132 (CUDA 13.2)</option>
+                    </select>
+                    <label class="ws-check-label" for="envSetupRecreate"><input type="checkbox" id="envSetupRecreate" /> <span>Recreate venv from scratch</span></label>
+                    <label class="ws-check-label" for="envSetupAllowDowngrade"><input type="checkbox" id="envSetupAllowDowngrade" /> <span>Allow older GPU PyTorch downgrade if asked</span></label>
+                  </div>
+                  <div id="pythonDowngradeConfirmWrap" class="ws7-caution-box hidden" role="alert">
+                    <p id="pythonDowngradeConfirmText"></p>
+                    <div class="env-accelerator-actions">
+                      <button type="button" id="btnDowngradeInstallAnyway" class="btn btn-secondary btn-sm">Install older GPU build anyway</button>
+                      <button type="button" id="btnDowngradeKeepCpu" class="btn btn-secondary btn-sm">Keep CPU</button>
+                    </div>
+                  </div>
                   <div id="pythonSetupProgressWrap" class="download-progress-wrap hidden" aria-live="polite">
                     <div class="download-progress-head">
                       <span id="pythonSetupProgressLabel">Preparing Python training environment…</span>
@@ -1154,6 +1259,26 @@
                     <input type="text" id="regModelPath" class="input-mono" placeholder="/path/to/pose.onnx" aria-describedby="help-regModelPath" required />
                     <p class="field-help" id="help-regModelPath">Full path on this machine to your .onnx file.</p>
                   </div>
+                  <details class="pref-advanced" id="regModelAdvanced">
+                    <summary class="pref-advanced-summary">
+                      <span>Advanced keypoint remapping</span>
+                      <svg class="icon details-chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                        <path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </summary>
+                    <div class="pref-advanced-body">
+                      <div class="field">
+                        <label for="regJointMap">joint_map JSON (optional)</label>
+                        <textarea id="regJointMap" class="input-mono reg-json-input" rows="4" spellcheck="false" placeholder='{"left_hip": 11, "right_hip": 12}'></textarea>
+                        <p class="field-help">Maps canonical joint names to keypoint indexes in the source ONNX output.</p>
+                      </div>
+                      <div class="field">
+                        <label for="regSourceKpCount">source_keypoint_count (optional)</label>
+                        <input type="number" id="regSourceKpCount" min="1" step="1" placeholder="33" />
+                        <p class="field-help">Number of keypoints the source model outputs, used to validate joint_map indexes.</p>
+                      </div>
+                    </div>
+                  </details>
                   <div class="field field-action">
                     <button type="submit" id="btnRegisterModel" class="btn btn-secondary">Register</button>
                   </div>

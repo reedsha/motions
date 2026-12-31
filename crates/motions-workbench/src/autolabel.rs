@@ -102,6 +102,9 @@ pub struct AutolabelRequest {
     /// Reviewer actor name recorded on leases and submissions (defaults to `agent:autolabel`).
     #[serde(default)]
     pub actor: Option<String>,
+    /// AND-match tag filter: only lease cards whose video has every listed tag.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Validated configuration for one auto-label run. Never derive `Debug` (holds API key).
@@ -115,6 +118,7 @@ pub struct ValidatedAutolabel {
     pub max_retries: usize,
     pub delay_ms: u64,
     pub actor: String,
+    pub tags: Vec<String>,
 }
 
 impl ValidatedAutolabel {
@@ -168,6 +172,7 @@ impl ValidatedAutolabel {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_AUTOLABEL_ACTOR)
             .to_string();
+        let tags = crate::profiles::normalize_and_validate_tags(&req.tags)?;
 
         Ok(Self {
             provider,
@@ -179,6 +184,7 @@ impl ValidatedAutolabel {
             max_retries: req.max_retries,
             delay_ms: req.delay_ms,
             actor,
+            tags,
         })
     }
 }
@@ -265,26 +271,40 @@ pub fn build_label_prompt(
         .unwrap_or_default();
 
     // Collect LLM faults to answer (id, title, description, views, focus phases, cross-check).
+    let camera_view_opt = task_json.get("camera_view").and_then(Value::as_str);
     let mut llm_fault_entries: Vec<Value> = Vec::new();
     let mut llm_ids: Vec<String> = Vec::new();
     if let Some(r) = rubric {
-        for f in r.faults.iter().filter(|f| f.decided_by == FaultDecider::Llm && f.auto_label_enabled) {
+        for f in r.faults.iter().filter(|f| {
+            f.decided_by == FaultDecider::Llm
+                && f.auto_label_enabled
+                && evidence::view_exclusion_for_fault(f, camera_view_opt).is_none()
+        }) {
             llm_ids.push(f.id.clone());
             llm_fault_entries.push(rubric_fault_prompt_json(f));
         }
     } else if let Some(re) = rubric_embed {
-        if let Some(ids) = re.get("llm_faults_to_answer").and_then(Value::as_array) {
-            for idv in ids {
-                if let Some(id) = idv.as_str() {
-                    llm_ids.push(id.to_string());
-                }
-            }
+        let allowed_ids: BTreeSet<String> = re
+            .get("llm_faults_to_answer")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in &allowed_ids {
+            llm_ids.push(id.clone());
         }
         if let Some(faults) = re.get("faults").and_then(Value::as_array) {
             for fv in faults {
                 let is_llm_active = fv.get("decided_by").and_then(Value::as_str) == Some("llm")
                     && fv.get("auto_label_enabled").and_then(Value::as_bool).unwrap_or(true);
-                if is_llm_active {
+                let fid = fv.get("id").or_else(|| fv.get("fault_id")).and_then(Value::as_str);
+                if is_llm_active
+                    && fid.is_some_and(|id| allowed_ids.contains(id))
+                {
                     llm_fault_entries.push(fv.clone());
                 }
             }
@@ -368,6 +388,14 @@ pub fn build_label_prompt(
         }
     }
 
+    if let Some(re) = rubric_embed
+        && let Some(na) = re.get("not_applicable_faults").and_then(Value::as_array)
+        && !na.is_empty()
+    {
+        user.push_str("\nFAULTS EXCLUDED FOR THIS CAMERA VIEW (do NOT include these fault_ids in `faults`):\n");
+        user.push_str(&serde_json::to_string_pretty(na).unwrap_or_default());
+        user.push('\n');
+    }
     user.push_str("\nLLM FAULTS YOU MUST JUDGE (`llm_faults_to_answer` — one `faults` entry per ID below):\n");
     user.push_str(
         &serde_json::to_string_pretty(&llm_ids).unwrap_or_else(|_| "[]".to_string()),
@@ -797,6 +825,7 @@ fn call_provider_once(
 // Remaining-queue estimate
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn count_remaining_for_reviewer(
     cards: &[Value],
     labels: &[RepLabel],
@@ -804,6 +833,8 @@ fn count_remaining_for_reviewer(
     actor: &str,
     model: &str,
     exercise_id: Option<&str>,
+    tags: &[String],
+    video_tags: &BTreeMap<String, Vec<String>>,
     exclude: &BTreeSet<String>,
 ) -> usize {
     let now = now_ms();
@@ -824,6 +855,21 @@ fn count_remaining_for_reviewer(
             continue;
         }
         let label = labels.iter().find(|l| l.rep_id.as_deref() == Some(rep_id));
+        if !tags.is_empty() {
+            let vid = card.get("video_id").and_then(Value::as_str).unwrap_or("");
+            let mut present: BTreeSet<&str> = video_tags
+                .get(vid)
+                .map(|v| v.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            if let Some(label) = label {
+                for tag in &label.tags {
+                    present.insert(tag.as_str());
+                }
+            }
+            if !tags.iter().all(|tag| present.contains(tag.as_str())) {
+                continue;
+            }
+        }
         if matches!(
             label.map(|l| l.status),
             Some(LabelStatus::Accepted | LabelStatus::Disputed | LabelStatus::Gold)
@@ -960,6 +1006,7 @@ async fn run_autolabel_job(
             &cfg.actor,
             &cfg.model,
             cfg.exercise_id.clone(),
+            &cfg.tags,
             &seen_rep_ids,
         )
         .await
@@ -1100,8 +1147,15 @@ async fn remaining_for_job(
     cfg: &ValidatedAutolabel,
     seen: &BTreeSet<String>,
 ) -> usize {
-    let (labels, cards, leases) = {
-        let labels = state.index.read().await.labels.clone();
+    let (labels, video_tags, cards, leases) = {
+        let idx = state.index.read().await;
+        let labels = idx.labels.clone();
+        let video_tags: BTreeMap<String, Vec<String>> = idx
+            .videos
+            .iter()
+            .map(|v| (v.video_id.clone(), v.tags.clone()))
+            .collect();
+        drop(idx);
         let leases = state.label_leases.read().await.clone();
         let data_dir = state.data_dir.clone();
         let cards = tokio::task::spawn_blocking(move || {
@@ -1109,7 +1163,7 @@ async fn remaining_for_job(
         })
         .await
         .unwrap_or_default();
-        (labels, cards, leases)
+        (labels, video_tags, cards, leases)
     };
     count_remaining_for_reviewer(
         &cards,
@@ -1118,6 +1172,8 @@ async fn remaining_for_job(
         &cfg.actor,
         &cfg.model,
         cfg.exercise_id.as_deref(),
+        &cfg.tags,
+        &video_tags,
         seen,
     )
 }
@@ -1324,9 +1380,10 @@ mod tests {
             rep_id: "vid_t_r0".to_string(),
             video_id: "vid_t".to_string(),
             exercise_id: "squat".to_string(),
+            segment_kind: motions_core::SegmentKind::Cycle,
             person_id: "p1".to_string(),
             split: Split::Train,
-            camera_view: Some("side".to_string()),
+            camera_view: None,
             dataset: None,
             licence: None,
             rep,
@@ -1337,7 +1394,11 @@ mod tests {
                 clip: None,
                 reference: Some("reference.png".to_string()),
             },
-            not_sure: NotSureFlags { low_confidence_fraction: 0.0, reasons: vec![] },
+            not_sure: NotSureFlags {
+                low_confidence_fraction: 0.0,
+                reasons: vec![],
+                missing_required_joints: false,
+            },
             rubric: rubric_json,
             warnings: vec![],
             card_sha256: "sha_task_123".to_string(),
@@ -1469,6 +1530,7 @@ mod tests {
             max_retries: 0,
             delay_ms: 0,
             actor: None,
+            tags: Vec::new(),
         };
         assert!(ValidatedAutolabel::from_request(&base).is_err());
         let mut bad_env = base.clone();
@@ -1495,7 +1557,17 @@ mod tests {
         let mut exclude = BTreeSet::new();
         exclude.insert("v_r0".to_string());
         let leases = BTreeMap::new();
-        let n = count_remaining_for_reviewer(&cards, &[], &leases, "agent:autolabel", "m1", None, &exclude);
+        let n = count_remaining_for_reviewer(
+            &cards,
+            &[],
+            &leases,
+            "agent:autolabel",
+            "m1",
+            None,
+            &[],
+            &BTreeMap::new(),
+            &exclude,
+        );
         assert_eq!(n, 2);
     }
 }

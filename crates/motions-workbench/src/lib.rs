@@ -11,7 +11,9 @@ pub mod guide;
 pub mod labeling;
 pub mod mcp;
 pub mod mcp_install;
+pub mod methods;
 pub mod path_install;
+pub mod profiles;
 pub mod python_env;
 pub mod routes;
 pub mod rubrics;
@@ -36,15 +38,26 @@ pub use labeling::{
     SubmitLabelRequest, apply_submission_to_labels, compute_contradictions, lease_next_task,
     resolve_consensus, validate_submission,
 };
-pub use routes::{PipelineStatus, build_router, compute_pipeline_status, settings_schema};
+pub use profiles::{
+    BodyRegion, ExerciseProfile, ProfileSource, SaveProfileOutcome, TagFieldSpec,
+    bump_minor_version, list_profiles_layered, load_profile_layered, normalize_and_validate_tags,
+    save_profile_atomic, starter_profile, starter_segmentation, validate_tags_against_profile,
+};
+pub use routes::{
+    PipelineStatus, build_router, compute_pipeline_status, compute_test_lock_fingerprint,
+    settings_schema,
+};
 pub use rubrics::{
-    CodeFaultEvaluation, CodeFaultRule, ComparisonOp, Rubric, RubricFault, evaluate_code_faults,
-    load_rubric, load_rubrics_from_dir,
+    CodeFaultEvaluation, CodeFaultRule, ComparisonOp, FeatureDeviation, ReferenceComparisonSummary,
+    ReferenceDeviationRule, Rubric, RubricFault, compare_pose_profiles, evaluate_code_faults,
+    evaluate_code_faults_full, evaluate_code_faults_with_signals, load_rubric,
+    load_rubrics_from_dir,
 };
 pub use state::{
     AppState, FaultDecider, FaultVerdict, GoldFaultVerdict, GoldReference, LabelSource, LabelStatus,
-    LabelSubmission, ProjectIndex, PromotionDecision, RepLabel, RunPromotionStatus, TaskLease,
-    TrainingRunEntry, TrainingRunMetrics, Verdict, VideoEntry, WorkbenchSettings,
+    LabelSubmission, ProjectIndex, PromotionDecision, RepLabel, RunAcceleratorInfo,
+    RunPromotionStatus, TaskLease, TrainingRunEntry, TrainingRunMetrics, Verdict, VideoEntry,
+    WorkbenchSettings,
     decide_run_promotion,
 };
 
@@ -144,7 +157,7 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
         "embedded UI"
     };
     let record_data_dir = data_dir.clone();
-    let state = AppState::new(repo_root, data_dir, ui_dir, bundle_dir)?;
+    let mut state = AppState::new(repo_root, data_dir, ui_dir, bundle_dir)?;
     let shutdown_notify = state.shutdown_notify.clone();
 
     let addr = SocketAddr::new(opts.host, opts.port);
@@ -163,6 +176,7 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
         Err(err) => return Err(err.into()),
     };
     let bound = listener.local_addr().unwrap_or(addr);
+    state.is_loopback_bind = bound.ip().is_loopback();
     state.set_listen_addr(bound);
     let app = build_router(state);
 

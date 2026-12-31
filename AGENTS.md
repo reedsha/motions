@@ -8,16 +8,17 @@ Internal training app: **`motions-lab`** (`org.motions.lab`, `ADR-021`). The pla
 
 ## Non-Negotiable Rules (Invariants)
 
-1. **Rust-first, Python-minimal.** Rust owns the bridge math, ONNX (a standard cross-platform format for running trained AI models) inference, video/frame decoding, dot-table generation, and the workbench backend server. Python lives **only** inside `training/` for PyTorch model training, experiment analysis, and exporting `.onnx` files.
-2. **One bridge everywhere.** Training and the app must run the **exact same** bridge math (the small layer that cleans, scales, and windows body dots). Expose compiled Rust to Python via thin PyO3 (a tool that lets Python call Rust code directly) bindings, and test against shared golden JSON example files in `fixtures/`.
-3. **Strict person-level splits.** People in the test set must **never** appear in the training set. Enforce this rule in code, not just by convention, so the model cannot cheat by memorizing a person's body shape.
-4. **Same seeing model in training and app.** Every dot table saved to disk must record the exact seeing-model name, version, skeleton definition (number and names of dots), and SHA-256 checksum (a unique digital fingerprint of the model file).
-5. **Benchmark before adopting complexity.** Always compare a self-supervised model like JEPA (Joint-Embedding Predictive Architecture — an AI model that learns movement by filling in missing pieces in abstract space) against two simpler baselines on the exact same data splits: a plain angle-rule baseline and a small supervised sequence model.
-6. **Licence hygiene.** Check the licence of the **training datasets**, not just the code licence, before shipping any pretrained pose-model weights or training on public datasets. Some whole-body models are trained on non-commercial research datasets.
-7. **Deterministic "not sure" checks.** Before the judging model ever outputs a score, simple code checks in the bridge must trigger a `"not sure"` state if too many dots are low-confidence, limbs are cut off by the screen edge, the person is too small, or the camera is tilted.
-8. **Update docs immediately after any change, before reporting.** Whenever code, structure, decisions, or project state changes, update the affected `.md` files right after completing the work and **before** reporting that work back to the user.
-9. **Keep `AGENTS.md` lean (< 10 KB) as a rules + router file.** Detailed technical specs, schemas, data/label plans, risks, and ADRs belong in the routed `docs/*.md` files. **Ask the user before creating any new `.md` file.**
-10. **Keep app, MCP, and all functions in harmony.** Whenever you add, change, or remove any feature, endpoint, setting, or behavior in one part of the system (backend, UI app, CLI, or MCP server), update the matching parts in the same change so everything stays in sync.
+1. **Rust-first, Python-minimal.** Rust owns bridge math, ONNX inference, video decoding, dot tables, and the workbench server. Python runs **strictly offline** for PyTorch training, validation/analysis, and `.onnx` export — built-in scripts in `training/`, plus optional opt-in custom methods in `<data_dir>/methods/` (`ADR-035`, loopback-only; never on the live app/Testing path).
+2. **One bridge everywhere.** Training and the app run the **exact same** compiled Rust bridge math (via thin PyO3 bindings `motions-py`), tested against `fixtures/` golden JSON files. All training methods (built-in and custom) must consume canonical Rust bridge windows and pass ONNX `parity_probe.json` verification (`ADR-035`).
+3. **Strict person-level splits.** Test people must **never** appear in train/val (enforced in code). Model selection must use `val` or an internal person-level holdout from `train` — never locked `test` — and locked-test evaluations are budgeted (`ADR-035`).
+4. **Same seeing model in training and app.** Every dot table records seeing-model name, version, skeleton, and SHA-256. `joint_map` preserves source ONNX SHA-256, mixing `pose_model_sha256` across training clips is blocked by default, and external `dots_import` landmarks are research/offline-only unless a matching ONNX model is registered for shipping (`ADR-035`).
+5. **Benchmark before adopting complexity.** Compare every new method or complex model (e.g., JEPA) on identical locked person-level splits against simpler baselines (plain angle rules where defined + small supervised model, or the active champion run) before promoting.
+6. **Licence hygiene.** Verify dataset **and** pretrained-weight licences before training or shipping (reject non-commercial/AGPL-3.0 weights such as Ultralytics YOLO). External `dots_import` sources require an explicit `licence` and default `commercial_ok: false`.
+7. **Deterministic "not sure" checks.** Bridge code checks must suppress scores when dots are low-confidence, limbs are clipped, the person is too small, or the camera is tilted.
+8. **Update docs immediately after any change, before reporting.** Update affected `.md` files right after completing work and **before** reporting back.
+9. **Keep `AGENTS.md` lean (< 10 KB) as a rules + router file.** Detailed specs, schemas, data/label plans, risks, and ADRs belong in `docs/*.md`. **Ask the user before creating any new `.md` file.**
+10. **Keep app, MCP, and all functions in harmony.** Sync backend features, endpoints, settings, and guardrails across HTTP, UI, CLI, TUI, and MCP in the same change. Keep Desktop/TUI supervisor-focused (avoid bloated GUI builders for agent-authored scripts or raw JSON).
+11. **Agent-authored recipes, Rust-enforced guardrails (`ADR-035`).** Agents author versioned declarative specs (profiles, tags, methods) via tools; Rust executes deterministically and enforces split, parity, licence, and promotion gates with structured self-healing errors (`{error, reason_code, details, suggested_tools}`). Humans supervise/audit optionally (manual labeling stays fallback). Custom Python methods require loopback + explicit `allow_custom_training_methods` opt-in (trusted local execution, not an OS sandbox).
 
 ---
 
@@ -30,7 +31,7 @@ Each document owns one job so facts are not duplicated. Follow the relative link
 | [`AGENTS.md`](AGENTS.md) | Operating rules, invariants, repo layout, workflow checklists | A project rule, folder boundary, or toolchain requirement changes |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System diagram, crates, data contracts, data/label/camera strategy, rollout stages, risks & device performance | A crate/folder, API, file schema, pipeline stage, data plan, or risk changes |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture Decision Records (`ACCEPTED`, `PROPOSED`, `OPEN`) | A design choice is proposed, accepted, superseded, or resolved |
-| [`docs/MASTER_PLAN.md`](docs/MASTER_PLAN.md) | End-to-end build plan (Phase 0–6), proof gates, data track & risk guardrails | A phase starts/finishes, milestones shift, or proof gates change |
+| [`docs/MASTER_PLAN.md`](docs/MASTER_PLAN.md) | End-to-end build plan (Phase 0–9), proof gates, data track & risk guardrails | A phase starts/finishes, milestones shift, or proof gates change |
 | [`docs/STATUS.md`](docs/STATUS.md) | Current state, blockers, host notes, next immediate step | Right after any change, before reporting |
 
 ---
@@ -60,7 +61,7 @@ motions/
 ├── docs/
 │   ├── ARCHITECTURE.md        # System diagram, crates, data contracts
 │   ├── DECISIONS.md           # ADRs (accepted / proposed / open)
-│   ├── MASTER_PLAN.md         # End-to-end build plan (Phase 0–6)
+│   ├── MASTER_PLAN.md         # End-to-end build plan (Phase 0–9)
 │   └── STATUS.md              # Rolling session handoff
 ├── crates/
 │   ├── motions-core/          # Pure Rust bridge math, skeletons, rules, reps, split checks
@@ -77,7 +78,7 @@ motions/
 └── fixtures/                  # Shared golden JSON test examples for bridge math & rep finding
 ```
 
-*Note: All 5 crates (`motions-core`, `motions-inference`, `motions-workbench`, `motions-cli`, `motions-py`), `rubrics/`, `ui/`, `training/`, and `fixtures/` are implemented (Phases 0–7). All mockup/synthetic/demo data, `bundle/`, and `training/artifacts/` remain clean — ready for real public-dataset videos and Apache-2.0 ONNX pose weights.*
+*Note: Phases 0–9 (`ADR-035` Slices 1A–3) are implemented across all 5 crates, `rubrics/`, `ui/`, `training/`, and `fixtures/`. `bundle/` and `training/artifacts/` stay clean for real videos and Apache-2.0 ONNX weights. Runtime custom profiles live in `<data_dir>/exercises/` and custom methods in `<data_dir>/methods/` without mutating repo `rubrics/`.*
 
 ---
 
@@ -95,11 +96,11 @@ motions/
 
 ## Subagent & Execution Delegation
 
-In addition to built-in coding-harness subagents/sub-models (such as Gemini Helium in Antigravity or any main session harness sub-model), delegating scoped tasks to the local **OpenCode CLI** (`/home/dog/.opencode/bin/opencode`, `v2.6.1`) is **optional — use it whenever the main model sees fit** and it could potentially improve **any aspect of the work** (such as quality, accuracy, speed, performance, organization, second-opinion review, or anything else helpful). Otherwise do the work directly or with built-in subagents. When using OpenCode, use **OpenCode Go (`opencode-go/*`) only** (never other providers), with these two models:
+Delegating scoped tasks to the local **OpenCode CLI** (`/home/dog/.opencode/bin/opencode`, `v2.6.1`) is optional — use it whenever helpful (quality, accuracy, speed, organization, second-opinion review); otherwise work directly or with built-in subagents. Use **OpenCode Go (`opencode-go/*`) only**, with these two models:
 - `opencode-go/kimi-k3.2-flash` *(UI label: Kimi K3.2 Flash)*
 - `opencode-go/deepseek-v4.1-flash` *(UI label: DeepSeek V4.1 Flash 1214)*
 
-Example command: `opencode run --archived -m opencode-go/kimi-k3.2-flash "<scoped prompt>"` (see `opencode run --help` for flags).
+Example: `opencode run --archived -m opencode-go/kimi-k3.2-flash "<scoped prompt>"`.
 
 ---
 
