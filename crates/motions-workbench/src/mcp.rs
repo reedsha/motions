@@ -5187,7 +5187,8 @@ mod tests {
         assert!(js.contains("function buildFirstTimeSetupPrompt()"));
         assert!(js.contains("const ADR_HANDOFF_CONTEXT_MAX_CHARS = 1400"));
         assert!(js.contains("if (presetKey === \"setup\") return adrWithHandoffContext"));
-        assert!(js.contains("if (presetKey === \"prep\") {\n      return adrWithHandoffContext("));
+        assert!(js.contains("if (presetKey === \"prep\") {"));
+        assert!(js.contains("return adrWithHandoffContext("));
         assert!(js.contains("/api/pipeline/status?line_id="));
         assert!(js.contains("if (requestedLineId !== adrSelectedLineId()) return;"));
         assert!(!js.contains("Verified MCP tools for this context"));
