@@ -255,7 +255,7 @@ pub fn compute_reference_pose_profile(
         .into_iter()
         .filter_map(|(feature, sum)| {
             let n = *counts.get(&feature)?;
-            (n > 0).then(|| (feature, (sum / n as f64) as f32))
+            (n > 0).then_some((feature, (sum / n as f64) as f32))
         })
         .collect();
     if averaged.is_empty() {

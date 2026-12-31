@@ -1171,7 +1171,7 @@ pub fn compute_segment_pose_profile(
     sums.into_iter()
         .filter_map(|(feature, sum)| {
             let n = *counts.get(&feature)?;
-            (n > 0).then(|| (feature, (sum / n as f64) as f32))
+            (n > 0).then_some((feature, (sum / n as f64) as f32))
         })
         .collect()
 }
