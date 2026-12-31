@@ -1004,6 +1004,7 @@ async fn cli_slice_2_3_methods_evaluate_dots_import_and_joint_map() {
             selected_per_tag: None,
             device: Some("cpu".to_string()),
             accelerator: None,
+            ..Default::default()
         });
         idx.save_atomic(&state.index_path).unwrap();
     }

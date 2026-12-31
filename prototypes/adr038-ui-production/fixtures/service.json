@@ -1,0 +1,1 @@
+{"os":"linux","mechanism":"systemd-user","service_file":"/home/dog/.config/systemd/user/motions-lab.service","installed":false,"server_url":"http://127.0.0.1:8765","running":true,"workbench_bin":null,"data_dir":null,"note":"Login auto-start is off. Keep motions-lab open while AI agents use HTTP /mcp, or enable this to keep it running in the background."}

@@ -462,6 +462,89 @@ pub struct TrainingRunEntry {
     /// Accelerator kind/name reported by server pre-flight for this run.
     #[serde(default)]
     pub accelerator: Option<RunAcceleratorInfo>,
+    /// ADR-038 v2: session that owns this run. Additive/backward compatible:
+    /// pre-ADR-038 `project_index.json` files omit this and load with the
+    /// connected session backfilled in `AppState::new` (not forced to disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// ADR-038 v2: experiment line this run belongs to; defaults to the Main line.
+    #[serde(default = "default_main_line_id")]
+    pub line_id: String,
+    /// ADR-038 v2: parent (base) run IDs this run was derived from.
+    #[serde(default)]
+    pub parent_run_ids: Vec<String>,
+    /// ADR-038 v2: run strategy (`"from_scratch"` | `"fine_tune"` | `"continued_training"`).
+    #[serde(default = "default_run_strategy")]
+    pub strategy: String,
+    /// ADR-038 v2: strategy configuration snapshot used for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_config: Option<serde_json::Value>,
+    /// ADR-038 v2: epochs inherited from parents when fine-tuning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_epochs: Option<u32>,
+    /// ADR-038 v2: ancestry summary across parent runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestry_summary: Option<serde_json::Value>,
+    /// ADR-038 v2: estimated inference (deployment) cost for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_cost: Option<serde_json::Value>,
+}
+
+impl Default for TrainingRunEntry {
+    fn default() -> Self {
+        Self {
+            run_id: String::new(),
+            created_at_ms: 0,
+            epochs: 0,
+            selected_model: String::new(),
+            metrics: TrainingRunMetrics {
+                phase_accuracy: 0.0,
+                rep_count_mae: 0.0,
+                quality_f1: 0.0,
+                fault_f1: 0.0,
+                combined_score: 0.0,
+                val_combined_score: None,
+            },
+            videos_total: 0,
+            train_videos: 0,
+            test_videos: 0,
+            unique_people: 0,
+            labels_used: 0,
+            pose_model_id: String::new(),
+            git_commit: None,
+            run_dir: String::new(),
+            bundle_dir: String::new(),
+            status: RunPromotionStatus::KeptAsArchive,
+            promotion_note: String::new(),
+            method: default_builtin_method(),
+            method_sha256: None,
+            method_config: None,
+            test_adaptive_reuse: false,
+            external_dots_only: false,
+            last_val_metrics: None,
+            selected_per_tag: None,
+            device: None,
+            accelerator: None,
+            session_id: None,
+            line_id: default_main_line_id(),
+            parent_run_ids: Vec::new(),
+            strategy: default_run_strategy(),
+            strategy_config: None,
+            inherited_epochs: None,
+            ancestry_summary: None,
+            inference_cost: None,
+        }
+    }
+}
+
+/// Default experiment line for legacy run entries (ADR-038 v2).
+pub fn default_main_line_id() -> String {
+    "line_0001".to_string()
+}
+
+/// Default run strategy for legacy run entries (ADR-038 v2).
+pub fn default_run_strategy() -> String {
+    "from_scratch".to_string()
 }
 
 /// Default training method name for legacy run entries.
@@ -1034,6 +1117,12 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub ui_dir: PathBuf,
     pub bundle_dir: PathBuf,
+    /// ADR-038 v2: catalog root owning the connected data dir (equals `data_dir` for root-connected dirs).
+    pub catalog_root: PathBuf,
+    /// ADR-038 v2: connected session id (auto-registered by `AppState::new`).
+    pub session_id: String,
+    /// ADR-038 v2: shared across-sessions models directory (`catalog_root/shared_models`).
+    pub shared_models_dir: PathBuf,
     pub index_path: PathBuf,
     pub index: Arc<RwLock<ProjectIndex>>,
     pub jobs: Arc<RwLock<BTreeMap<String, JobRecord>>>,
@@ -1067,7 +1156,30 @@ impl AppState {
             .join("artifacts")
             .join("benchmark_report.json");
 
-        let index = ProjectIndex::load_or_create(&index_path, &bundle_dir, &benchmark_path)?;
+        let mut index = ProjectIndex::load_or_create(&index_path, &bundle_dir, &benchmark_path)?;
+
+        // ADR-038 v2: auto-register this connected dir in the session catalog
+        // (fresh roots become `session_0001`) and derive the shared models dir.
+        let (catalog_root, _catalog, session_id) =
+            crate::sessions::ensure_catalog_for_connected_dir(&data_dir, None)
+                .context("ensure session catalog for connected data dir")?;
+        let shared_models_dir = crate::sessions::shared_models_dir(&catalog_root);
+
+        // ADR-038 v2: ensure the Main experiment line exists, migrating the
+        // pre-line run history (latest run becomes the Main line's pointer).
+        let latest_run_id = index.runs.last().map(|r| r.run_id.clone());
+        crate::lines::ensure_main_line(&data_dir, &session_id, latest_run_id.as_deref())
+            .context("ensure Main experiment line")?;
+
+        // ADR-038 v2: backfill legacy runs in memory with the connected session.
+        // No forced disk rewrite: serde defaults handle `line_id`/`strategy`,
+        // and the backfilled `session_id` is persisted on the next index save.
+        for run in &mut index.runs {
+            if run.session_id.is_none() {
+                run.session_id = Some(session_id.clone());
+            }
+        }
+
         let (job_tx, _) = broadcast::channel(512);
         let (live_tx, _) = broadcast::channel(512);
 
@@ -1076,6 +1188,9 @@ impl AppState {
             data_dir,
             ui_dir,
             bundle_dir,
+            catalog_root,
+            session_id,
+            shared_models_dir,
             index_path,
             index: Arc::new(RwLock::new(index)),
             jobs: Arc::new(RwLock::new(BTreeMap::new())),
@@ -1663,6 +1778,14 @@ mod tests {
             selected_per_tag: None,
             device: None,
             accelerator: None,
+            session_id: None,
+            line_id: default_main_line_id(),
+            parent_run_ids: Vec::new(),
+            strategy: default_run_strategy(),
+            strategy_config: None,
+            inherited_epochs: None,
+            ancestry_summary: None,
+            inference_cost: None,
         };
 
         // First run always promotes.

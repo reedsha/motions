@@ -94,6 +94,44 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/guide", get(get_guide_index))
         .route("/api/guide/{topic}", get(get_guide_topic))
         .route("/api/pipeline/status", get(get_pipeline_status))
+        .route(
+            "/api/training-sessions",
+            get(list_training_sessions).post(create_training_session),
+        )
+        .route(
+            "/api/training-sessions/{id}",
+            get(get_training_session).patch(patch_training_session),
+        )
+        .route(
+            "/api/training-sessions/{id}/context",
+            get(get_training_session_context),
+        )
+        .route(
+            "/api/training-sessions/{id}/open-info",
+            post(training_session_open_info),
+        )
+        .route(
+            "/api/training-sessions/{id}/open",
+            post(open_training_session),
+        )
+        .route(
+            "/api/experiment-lines",
+            get(list_experiment_lines).post(create_experiment_line),
+        )
+        .route(
+            "/api/experiment-lines/{id}",
+            get(get_experiment_line)
+                .patch(patch_experiment_line)
+                .delete(delete_experiment_line),
+        )
+        .route(
+            "/api/experiment-lines/{id}/context",
+            get(get_experiment_line_context),
+        )
+        .route(
+            "/api/experiment-lines/{id}/decisions",
+            post(post_experiment_line_decision),
+        )
         .route("/api/index", get(get_index))
         .route("/api/videos", get(list_videos))
         .route("/api/videos/import", post(import_video))
@@ -160,6 +198,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs/{id}/cancel", post(cancel_job))
         .route("/api/jobs/extract", post(start_extract_job))
         .route("/api/jobs/train", post(start_train_job))
+        .route("/api/jobs/combine-runs", post(start_combine_runs_job))
         .route("/api/jobs/evaluate-run", post(start_evaluate_run_job))
         .route("/api/jobs/import-dots", post(start_import_dots_job))
         .route("/api/jobs/autolabel", post(autolabel::start_autolabel_job))
@@ -213,6 +252,362 @@ async fn serve_embedded_ui(method: Method, uri: axum::http::Uri) -> Response {
 
 fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+}
+
+// --------------------------------------------------------------------------- //
+// ADR-038 v2 Wave 3A: training-session + experiment-line HTTP helpers.
+// --------------------------------------------------------------------------- //
+
+/// Loads the experiment-line store for the connected session, ensuring the
+/// Main line exists when `ensure_main` is set (idempotent migration).
+fn load_lines_store(
+    state: &AppState,
+    ensure_main: bool,
+) -> Result<crate::lines::ExperimentLinesStore, (StatusCode, Json<serde_json::Value>)> {
+    if ensure_main {
+        let latest = state
+            .index
+            .try_read()
+            .ok()
+            .and_then(|idx| idx.runs.last().map(|r| r.run_id.clone()));
+        crate::lines::ensure_main_line(
+            &state.data_dir,
+            &state.session_id,
+            latest.as_deref(),
+        )
+        .map_err(|e| {
+            guardrail_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "line_store_unavailable",
+                format!("failed to load experiment lines: {e:#}"),
+                Some(serde_json::json!({ "session_id": state.session_id })),
+                vec![GuardrailSuggestedTool {
+                    tool: "experiment_lines_list".to_string(),
+                    args: None,
+                }],
+            )
+        })
+    } else {
+        match crate::lines::load_store(&state.data_dir) {
+            Ok(Some(store)) => Ok(store),
+            Ok(None) => Ok(crate::lines::ExperimentLinesStore {
+                version: 1,
+                lines: Vec::new(),
+            }),
+            Err(e) => Err(guardrail_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "line_store_unavailable",
+                format!("failed to load experiment lines: {e:#}"),
+                Some(serde_json::json!({ "session_id": state.session_id })),
+                vec![GuardrailSuggestedTool {
+                    tool: "experiment_lines_list".to_string(),
+                    args: None,
+                }],
+            )),
+        }
+    }
+}
+
+/// Actor identity for line mutations: `X-Motions-Actor` header, default `"human"`.
+fn line_actor(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("X-Motions-Actor")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human")
+        .to_string()
+}
+
+/// All runs of the connected session as lightweight line refs (legacy runs
+/// without a line count as Main via `count_runs_in_line`).
+fn run_line_refs(runs: &[TrainingRunEntry]) -> Vec<crate::lines::RunLineRef> {
+    runs.iter()
+        .map(|r| {
+            let mut reference = crate::lines::RunLineRef::new(
+                r.run_id.clone(),
+                r.session_id.clone().unwrap_or_default(),
+            );
+            reference.line_id = Some(r.line_id.clone());
+            reference
+        })
+        .collect()
+}
+
+/// Current session video/label IDs plus seeing-model SHA for drift/pinned math.
+fn current_line_drift_inputs(
+    idx: &ProjectIndex,
+) -> (Vec<String>, Vec<String>, Option<String>, Option<String>) {
+    let video_ids: Vec<String> = idx.videos.iter().map(|v| v.video_id.clone()).collect();
+    let label_ids: Vec<String> = idx.labels.iter().map(|l| l.label_id.clone()).collect();
+    let pose_sha = idx.active_pose_model_id.as_ref().and_then(|aid| {
+        idx.models
+            .iter()
+            .find(|m| m.model_id == *aid)
+            .and_then(|m| m.sha256.clone())
+    });
+    (
+        video_ids,
+        label_ids,
+        Some(compute_test_lock_fingerprint(idx)),
+        pose_sha,
+    )
+}
+
+/// Ensures a line id exists in the store; returns the standard refusal body.
+fn require_line_exists(
+    store: &crate::lines::ExperimentLinesStore,
+    line_id: &str,
+    session_id: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if store.lines.iter().any(|l| l.line_id == line_id) {
+        return Ok(());
+    }
+    Err(guardrail_error(
+        StatusCode::BAD_REQUEST,
+        "line_not_found",
+        format!(
+            "Experiment line '{line_id}' does not exist in training session '{session_id}'."
+        ),
+        Some(serde_json::json!({ "line_id": line_id, "session_id": session_id })),
+        vec![
+            GuardrailSuggestedTool {
+                tool: "experiment_lines_list".to_string(),
+                args: None,
+            },
+            GuardrailSuggestedTool {
+                tool: "experiment_lines_create".to_string(),
+                args: Some(serde_json::json!({ "title": "<new line title>" })),
+            },
+        ],
+    ))
+}
+
+/// Builds decoupled [`crate::lineage::ParentRunInfo`] snapshots for every run in
+/// `index`, probing bundle manifests and artifact presence (ADR-038).
+fn build_parent_run_infos(index: &ProjectIndex) -> Vec<crate::lineage::ParentRunInfo> {
+    index
+        .runs
+        .iter()
+        .map(|run| {
+            let run_dir = FsPath::new(&run.run_dir).to_path_buf();
+            let bundle_dir = FsPath::new(&run.bundle_dir).to_path_buf();
+            let (pose_sha, skeleton, bridge, output_spec, encoder_bytes) =
+                crate::lineage::read_bundle_compat_meta(&bundle_dir);
+            let train_people = crate::lineage::extract_run_train_person_ids(&run_dir);
+            crate::lineage::ParentRunInfo {
+                run_id: run.run_id.clone(),
+                session_id: run
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| crate::sessions::DEFAULT_SESSION_ID.to_string()),
+                line_id: run.line_id.clone(),
+                run_dir: run.run_dir.clone(),
+                bundle_dir: run.bundle_dir.clone(),
+                pose_model_id: run.pose_model_id.clone(),
+                pose_model_sha256: pose_sha,
+                skeleton_id: skeleton,
+                bridge_version: bridge,
+                output_spec,
+                selected_model: run.selected_model.clone(),
+                epochs: run.epochs,
+                inherited_epochs: run.inherited_epochs.unwrap_or(0),
+                parent_run_ids: run.parent_run_ids.clone(),
+                train_person_ids: train_people,
+                val_combined_score: run.metrics.val_combined_score,
+                test_combined_score: Some(run.metrics.combined_score as f32),
+                model_bytes: encoder_bytes,
+                has_best_encoder_pt: run_dir
+                    .join("artifacts")
+                    .join("best_encoder.pt")
+                    .is_file(),
+                has_onnx: bundle_dir.join("movement_encoder.onnx").is_file(),
+                external_dots_only: run.external_dots_only,
+            }
+        })
+        .collect()
+}
+
+/// Current connected contract expectations: `(active pose SHA, skeleton, bridge)`.
+fn current_compat_expectations(
+    index: &ProjectIndex,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let pose_sha = index.active_pose_model_id.as_ref().and_then(|aid| {
+        index
+            .models
+            .iter()
+            .find(|m| m.model_id == *aid)
+            .and_then(|m| m.sha256.clone())
+            .or_else(|| {
+                index
+                    .models
+                    .iter()
+                    .find(|m| m.model_id == *aid)
+                    .and_then(|m| m.local_path.clone())
+                    .and_then(|p| sha256_file(FsPath::new(&p)).ok())
+            })
+    });
+    // Exported bundles always record the coco17 skeleton; when a pose model is
+    // registered, trust its declared skeleton instead of hard-coding.
+    let skeleton = index
+        .active_pose_model_id
+        .as_ref()
+        .and_then(|aid| index.models.iter().find(|m| m.model_id == *aid))
+        .map(|m| match m.skeleton_id {
+            SkeletonId::Coco17 => "coco17".to_string(),
+            SkeletonId::Halpe26 => "halpe_26".to_string(),
+        });
+    (pose_sha, skeleton, Some(motions_core::BRIDGE_VERSION.to_string()))
+}
+
+/// People with usable (accepted/gold) labeled val evidence + usable label count.
+fn val_evidence(index: &ProjectIndex) -> (BTreeSet<String>, usize) {
+    let split_by_video: HashMap<&str, Split> = index
+        .videos
+        .iter()
+        .map(|v| (v.video_id.as_str(), v.split))
+        .collect();
+    let person_by_video: HashMap<&str, &str> = index
+        .videos
+        .iter()
+        .map(|v| (v.video_id.as_str(), v.person_id.as_str()))
+        .collect();
+    let mut people: BTreeSet<String> = BTreeSet::new();
+    let mut count = 0usize;
+    for label in &index.labels {
+        if !matches!(label.status, LabelStatus::Accepted | LabelStatus::Gold) {
+            continue;
+        }
+        if split_by_video.get(label.video_id.as_str()).copied() != Some(Split::Val) {
+            continue;
+        }
+        count += 1;
+        if let Some(person) = person_by_video.get(label.video_id.as_str()) {
+            if !person.trim().is_empty() {
+                people.insert(person.to_string());
+            }
+        } else if !label.person_id.trim().is_empty() {
+            people.insert(label.person_id.clone());
+        }
+    }
+    (people, count)
+}
+
+/// Runs the shared ADR-038 lineage guards (parents → compatibility →
+/// untouched-val) before any test lock or job spawn. Zero test-budget use on
+/// refusal; the returned report carries inherited epochs/people + cost.
+#[allow(clippy::too_many_arguments)]
+fn validate_lineage_guards(
+    state: &AppState,
+    index: &ProjectIndex,
+    strategy: crate::lineage::RunStrategy,
+    requested_parent_ids: &[String],
+) -> Result<
+    (
+        crate::lineage::CompatibilityReport,
+        Vec<crate::lineage::ParentRunInfo>,
+    ),
+    Response,
+> {
+    let all_infos = build_parent_run_infos(index);
+    let parents = match crate::lineage::parse_and_validate_parents(
+        &state.session_id,
+        strategy,
+        requested_parent_ids,
+        &all_infos,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err((StatusCode::BAD_REQUEST, Json(e.to_json())).into_response());
+        }
+    };
+    let by_id: BTreeMap<String, &crate::lineage::ParentRunInfo> = all_infos
+        .iter()
+        .map(|info| (info.run_id.clone(), info))
+        .collect();
+    let (expected_pose, expected_skeleton, expected_bridge) =
+        current_compat_expectations(index);
+    let report = crate::lineage::check_compatibility(
+        strategy,
+        &parents,
+        &by_id,
+        expected_pose.as_deref(),
+        expected_skeleton.as_deref(),
+        expected_bridge.as_deref(),
+    );
+    if let Err(e) = crate::lineage::validate_compatibility_guard(&report) {
+        return Err((StatusCode::BAD_REQUEST, Json(e.to_json())).into_response());
+    }
+    let (val_people, val_count) = val_evidence(index);
+    let inherited: BTreeSet<String> = report
+        .inherited_train_person_ids
+        .iter()
+        .cloned()
+        .collect();
+    if let Err(e) = crate::lineage::validate_untouched_val_guard(
+        strategy,
+        &val_people,
+        val_count,
+        &inherited,
+    ) {
+        return Err((StatusCode::BAD_REQUEST, Json(e.to_json())).into_response());
+    }
+    Ok((report, all_infos))
+}
+
+/// Parses a lineage strategy name; on failure returns the standard refusal body.
+fn parse_run_strategy(raw: &str) -> Result<crate::lineage::RunStrategy, Response> {
+    crate::lineage::RunStrategy::parse(raw).ok_or_else(|| {
+        guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_strategy",
+            format!(
+                "Unknown run strategy '{raw}' (expected from_scratch, continue, ensemble, weight_average, or distill)."
+            ),
+            Some(serde_json::json!({ "strategy": raw })),
+            vec![GuardrailSuggestedTool {
+                tool: "train_start".to_string(),
+                args: Some(serde_json::json!({ "strategy": "from_scratch" })),
+            }],
+        )
+        .into_response()
+    })
+}
+
+/// Record for one catalog session by id (404 guardrail when absent).
+fn find_session_record(
+    catalog: &crate::sessions::SessionCatalog,
+    session_id: &str,
+) -> Result<crate::sessions::TrainingSessionRecord, Response> {
+    catalog
+        .sessions
+        .iter()
+        .find(|r| r.session_id == session_id)
+        .cloned()
+        .ok_or_else(|| {
+            guardrail_error(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                format!("Training session '{session_id}' was not found in the catalog."),
+                Some(serde_json::json!({ "session_id": session_id })),
+                vec![GuardrailSuggestedTool {
+                    tool: "training_sessions_list".to_string(),
+                    args: None,
+                }],
+            )
+            .into_response()
+        })
+}
+
+/// Live current pipeline step id for the connected session (best effort).
+fn live_current_step(idx: &ProjectIndex) -> Option<String> {
+    let status = compute_pipeline_status(idx, false, false, 0);
+    status
+        .steps
+        .iter()
+        .find(|s| s.run_state == StepRunState::Working)
+        .map(|s| s.id.clone())
+        .or_else(|| status.steps.iter().find(|s| !s.done).map(|s| s.id.clone()))
 }
 
 /// One concrete tool call an agent can execute immediately after a guardrail refusal.
@@ -1856,6 +2251,23 @@ async fn health(
         "configured_api_key_envs": configured_api_key_envs(),
         "accelerator": accelerator,
         "environment": env_json,
+        "session_id": state.session_id,
+        "session_title": crate::sessions::load_catalog(&state.catalog_root)
+            .ok()
+            .flatten()
+            .and_then(|c| {
+                c.sessions
+                    .iter()
+                    .find(|r| r.session_id == state.session_id)
+                    .map(|r| r.title.clone())
+            }),
+        "shared_models_dir": state.shared_models_dir.display().to_string(),
+        "catalog_root": state.catalog_root.display().to_string(),
+        "experiment_lines_count": crate::lines::load_store(&state.data_dir)
+            .ok()
+            .flatten()
+            .map(|s| s.lines.len())
+            .unwrap_or(0),
     }))
 }
 
@@ -3604,7 +4016,24 @@ pub fn compute_pipeline_status_with_activity(
     }
 }
 
-async fn get_pipeline_status(State(state): State<AppState>) -> Response {
+#[derive(Debug, Deserialize, Default)]
+struct PipelineStatusQuery {
+    #[serde(default)]
+    line_id: Option<String>,
+}
+
+async fn get_pipeline_status(
+    State(state): State<AppState>,
+    query: Result<Query<PipelineStatusQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let line_id = match query {
+        Ok(Query(q)) => q
+            .line_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::lines::MAIN_LINE_ID.to_string()),
+        Err(_) => crate::lines::MAIN_LINE_ID.to_string(),
+    };
     let acc_repo = state.repo_root.clone();
     let acc_data = state.data_dir.clone();
     let accelerator = tokio::task::spawn_blocking(move || {
@@ -3745,11 +4174,36 @@ async fn get_pipeline_status(State(state): State<AppState>) -> Response {
     );
     status.by_exercise = build_by_exercise_matrix(&idx, &reps_by_video);
     let mut value = serde_json::to_value(&status).unwrap_or_else(|_| serde_json::json!({}));
+    let experiment_line = crate::lines::load_store(&state.data_dir)
+        .ok()
+        .flatten()
+        .and_then(|store| {
+            store
+                .lines
+                .iter()
+                .find(|l| l.line_id == line_id)
+                .map(|l| {
+                    serde_json::json!({
+                        "line_id": l.line_id,
+                        "title": l.title,
+                        "status": l.status,
+                        "outcome": l.outcome,
+                        "latest_run_id": l.latest_run_id,
+                    })
+                })
+        })
+        .unwrap_or(serde_json::json!({ "line_id": line_id }));
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
             "accelerator".to_string(),
             serde_json::to_value(&accelerator).unwrap_or_default(),
         );
+        obj.insert(
+            "session_id".to_string(),
+            serde_json::json!(state.session_id),
+        );
+        obj.insert("line_id".to_string(), serde_json::json!(line_id));
+        obj.insert("experiment_line".to_string(), experiment_line);
     }
     Json(value).into_response()
 }
@@ -7881,6 +8335,16 @@ struct TrainJobRequest {
     acknowledge_test_reuse: bool,
     #[serde(default = "default_train_device_mode")]
     device: String,
+    /// ADR-038 v2: experiment line to train in (default Main `line_0001`).
+    #[serde(default)]
+    line_id: Option<String>,
+    /// ADR-038 v2: lineage strategy (default `from_scratch`).
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    parent_run_ids: Vec<String>,
+    #[serde(default)]
+    rationale: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -8065,10 +8529,13 @@ struct TrainCommandSpec<'a> {
     config_path: &'a FsPath,
     epochs: u32,
     device: &'a str,
+    /// ADR-038 v2 lineage flags appended after the uniform core argv
+    /// (`--strategy`, `--line-id`, `--session-id`, `--parent-run-dir`).
+    extra_args: Vec<String>,
 }
 
 fn build_train_command_args(spec: &TrainCommandSpec<'_>) -> Vec<std::ffi::OsString> {
-    vec![
+    let mut args = vec![
         spec.train_script.as_os_str().to_os_string(),
         std::ffi::OsString::from("--index-path"),
         spec.index_path.as_os_str().to_os_string(),
@@ -8084,7 +8551,13 @@ fn build_train_command_args(spec: &TrainCommandSpec<'_>) -> Vec<std::ffi::OsStri
         std::ffi::OsString::from(spec.epochs.to_string()),
         std::ffi::OsString::from("--device"),
         std::ffi::OsString::from(spec.device),
-    ]
+    ];
+    args.extend(
+        spec.extra_args
+            .iter()
+            .map(|s| std::ffi::OsString::from(s.as_str())),
+    );
+    args
 }
 
 /// Extra environment for every training child process (Apple Metal fallback for missing ops).
@@ -8615,6 +9088,77 @@ async fn start_train_job(
             .into_response();
         }
     }
+    // ADR-038 v2 lineage pre-flight: strategy/line/parents/compatibility/
+    // untouched-val are all validated BEFORE the exclusive job is created or
+    // the test split is locked, so every refusal consumes zero test budget.
+    let strategy = match parse_run_strategy(
+        req.strategy.as_deref().unwrap_or("from_scratch"),
+    ) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if strategy.is_combine_strategy() {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "combine_strategy_on_train",
+            format!(
+                "Strategy '{}' combines existing parent runs and cannot run via plain training; use runs_combine (POST /api/jobs/combine-runs).",
+                strategy.as_str()
+            ),
+            Some(serde_json::json!({
+                "strategy": strategy.as_str(),
+                "parent_run_ids": req.parent_run_ids,
+            })),
+            vec![GuardrailSuggestedTool {
+                tool: "runs_combine".to_string(),
+                args: Some(serde_json::json!({
+                    "strategy": strategy.as_str(),
+                    "parent_run_ids": req.parent_run_ids,
+                })),
+            }],
+        )
+        .into_response();
+    }
+    let line_id = req
+        .line_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::lines::MAIN_LINE_ID.to_string());
+    let lines_store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    if let Err((status, body)) = require_line_exists(&lines_store, &line_id, &state.session_id) {
+        return (status, body).into_response();
+    }
+    let compatibility_report = {
+        let idx = state.index.read().await;
+        match validate_lineage_guards(&state, &idx, strategy, &req.parent_run_ids) {
+            Ok((report, _infos)) => report,
+            Err(resp) => return resp,
+        }
+    };
+    let parent_run_dir_for_continue: Option<String> = if strategy
+        == crate::lineage::RunStrategy::Continue
+    {
+        let parent_id = req.parent_run_ids.first().cloned().unwrap_or_default();
+        let idx = state.index.read().await;
+        idx.runs
+            .iter()
+            .find(|r| r.run_id == parent_id)
+            .map(|r| r.run_dir.clone())
+    } else {
+        None
+    };
+    let rationale_text = req
+        .rationale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let resolved_bundle_dir = state.resolve_bundle_dir(&bundle_dir);
     let force_promote = req.force_promote;
 
@@ -8683,6 +9227,36 @@ async fn start_train_job(
     let gpu_warning_bg = gpu_warning.clone();
     let acc_kind_bg = acc_kind.clone();
     let acc_name_bg = acc_name.clone();
+    // ADR-038 v2 lineage provenance carried into the background completion path.
+    let line_id_bg = line_id.clone();
+    let strategy_bg = strategy.as_str().to_string();
+    let parent_run_ids_bg = req.parent_run_ids.clone();
+    let inherited_epochs_bg = compatibility_report.inherited_epochs_total;
+    let inference_cost_bg = serde_json::to_value(&compatibility_report.inference_cost)
+        .unwrap_or(serde_json::Value::Null);
+    let ancestry_summary_bg = serde_json::json!({
+        "strategy": strategy.as_str(),
+        "parent_run_ids": compatibility_report.parent_run_ids,
+        "common_ancestors": compatibility_report.common_ancestors,
+        "inherited_epochs_total": compatibility_report.inherited_epochs_total,
+        "inherited_train_person_ids": compatibility_report.inherited_train_person_ids,
+        "warnings": compatibility_report.warnings,
+    });
+    let mut train_extra_args_bg: Vec<String> = vec![
+        "--strategy".to_string(),
+        strategy.as_str().to_string(),
+        "--line-id".to_string(),
+        line_id.clone(),
+        "--session-id".to_string(),
+        state.session_id.clone(),
+    ];
+    if strategy == crate::lineage::RunStrategy::Continue
+        && let Some(parent_dir) = parent_run_dir_for_continue.clone()
+    {
+        train_extra_args_bg.push("--parent-run-dir".to_string());
+        train_extra_args_bg.push(parent_dir);
+    }
+    let rationale_bg = rationale_text.clone();
 
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
@@ -8890,6 +9464,7 @@ async fn start_train_job(
                 config_path: &method_config_path,
                 epochs,
                 device: &resolved_device_bg,
+                extra_args: train_extra_args_bg.clone(),
             }))
             .envs(build_train_command_env())
             .current_dir(&state_bg.repo_root)
@@ -9239,6 +9814,19 @@ async fn start_train_job(
                 kind: acc_kind_bg.clone(),
                 name: acc_name_bg.clone(),
             }),
+            session_id: Some(state_bg.session_id.clone()),
+            line_id: line_id_bg.clone(),
+            parent_run_ids: parent_run_ids_bg.clone(),
+            strategy: strategy_bg.clone(),
+            strategy_config: Some(serde_json::json!({
+                "strategy": strategy_bg,
+                "parent_run_ids": parent_run_ids_bg,
+                "line_id": line_id_bg,
+                "session_id": state_bg.session_id,
+            })),
+            inherited_epochs: Some(inherited_epochs_bg),
+            ancestry_summary: Some(ancestry_summary_bg.clone()),
+            inference_cost: Some(inference_cost_bg.clone()),
         };
 
         let run_device_payload = serde_json::json!({
@@ -9306,6 +9894,54 @@ async fn start_train_job(
             }
             next_count
         };
+
+        // ADR-038 v2: advance the owning line's latest-run pointer and record
+        // the optional training rationale as an append-only line decision.
+        {
+            let mut store = crate::lines::load_store(&state_bg.data_dir)
+                .ok()
+                .flatten()
+                .unwrap_or(crate::lines::ExperimentLinesStore {
+                    version: 1,
+                    lines: Vec::new(),
+                });
+            if let Err(e) = crate::lines::set_latest_run_id(
+                &mut store,
+                &line_id_bg,
+                &run_id_bg,
+            ) {
+                state_bg
+                    .push_job_log(
+                        &job_id_bg,
+                        JobStatus::Running,
+                        0.97,
+                        format!(
+                            "Warning: failed to update latest_run_id on experiment line '{line_id_bg}': {}",
+                            e.error
+                        ),
+                    )
+                    .await;
+            } else if let Some(rationale) = rationale_bg.as_deref() {
+                let _ = crate::lines::append_decision(
+                    &mut store,
+                    &line_id_bg,
+                    "human",
+                    rationale,
+                    parent_run_ids_bg.clone(),
+                    Some(strategy_bg.clone()),
+                );
+            }
+            if let Err(e) = crate::lines::save_store_atomic(&state_bg.data_dir, &store) {
+                state_bg
+                    .push_job_log(
+                        &job_id_bg,
+                        JobStatus::Running,
+                        0.97,
+                        format!("Warning: failed to persist experiment lines: {e:#}"),
+                    )
+                    .await;
+            }
+        }
 
         let mut final_stats = serde_json::json!({
             "run_id": run_id_bg,
@@ -9729,6 +10365,1849 @@ async fn start_evaluate_run_job(
         Json(serde_json::json!({ "job_id": job_id, "run_id": run_id, "split": split })),
     )
         .into_response()
+}
+
+// --------------------------------------------------------------------------- //
+// ADR-038 v2 Wave 3A: training-session routes.
+// --------------------------------------------------------------------------- //
+
+/// Loads (or ensures) the session catalog for the connected session.
+fn ensure_catalog(state: &AppState) -> Result<crate::sessions::SessionCatalog, Response> {
+    match crate::sessions::load_catalog(&state.catalog_root) {
+        Ok(Some(catalog)) => Ok(catalog),
+        Ok(None) => {
+            let (_root, catalog, _id) =
+                crate::sessions::ensure_catalog_for_connected_dir(&state.data_dir, None)
+                    .map_err(|e| {
+                        json_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to ensure session catalog: {e:#}"),
+                        )
+                    })?;
+            Ok(catalog)
+        }
+        Err(e) => Err(json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read session catalog: {e:#}"),
+        )),
+    }
+}
+
+async fn list_training_sessions(State(state): State<AppState>) -> Response {
+    let catalog = match ensure_catalog(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let (live_jobs, live_step) = {
+        let active = state.active_job_count();
+        let step = {
+            let idx = state.index.read().await;
+            live_current_step(&idx)
+        };
+        (active, step)
+    };
+    let sessions: Vec<serde_json::Value> = catalog
+        .sessions
+        .iter()
+        .map(|record| {
+            let is_connected = record.session_id == state.session_id;
+            let summary = crate::sessions::summarize_session(
+                record,
+                &state.session_id,
+                if is_connected { live_jobs } else { 0 },
+                if is_connected {
+                    live_step.as_deref()
+                } else {
+                    None
+                },
+                if is_connected { Some(true) } else { None },
+            );
+            serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null)
+        })
+        .collect();
+    Json(serde_json::json!({
+        "connected_session_id": state.session_id,
+        "catalog_root": state.catalog_root.display().to_string(),
+        "default_session_id": catalog.default_session_id,
+        "last_opened_session_id": catalog.last_opened_session_id,
+        "sessions": sessions,
+    }))
+    .into_response()
+}
+
+async fn create_training_session(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<crate::sessions::CreateSessionRequest>,
+) -> Response {
+    let _ = line_actor(&headers); // actor accepted for audit symmetry; creation never switches the engine.
+    match crate::sessions::create_empty_session(&state.catalog_root, req) {
+        Ok((record, _catalog)) => {
+            let summary = crate::sessions::summarize_session(
+                &record,
+                &state.session_id,
+                0,
+                None,
+                None,
+            );
+            let open_instructions =
+                crate::sessions::session_open_instructions(&record, &summary);
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "session": serde_json::to_value(&record).unwrap_or(serde_json::Value::Null),
+                    "open_instructions": open_instructions,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(err.to_json())).into_response(),
+    }
+}
+
+async fn get_training_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let catalog = match ensure_catalog(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let record = match find_session_record(&catalog, &id) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let is_connected = record.session_id == state.session_id;
+    let (live_jobs, live_step) = if is_connected {
+        let step = {
+            let idx = state.index.read().await;
+            live_current_step(&idx)
+        };
+        (state.active_job_count(), step)
+    } else {
+        (0, None)
+    };
+    let summary = crate::sessions::summarize_session(
+        &record,
+        &state.session_id,
+        live_jobs,
+        live_step.as_deref(),
+        if is_connected { Some(true) } else { None },
+    );
+    let open_instructions = crate::sessions::session_open_instructions(&record, &summary);
+    Json(serde_json::json!({
+        "session": serde_json::to_value(&record).unwrap_or(serde_json::Value::Null),
+        "open_instructions": open_instructions,
+    }))
+    .into_response()
+}
+
+async fn patch_training_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::sessions::UpdateSessionRequest>,
+) -> Response {
+    match crate::sessions::update_session(&state.catalog_root, &id, req) {
+        Ok((record, _catalog)) => Json(serde_json::json!({
+            "session": serde_json::to_value(&record).unwrap_or(serde_json::Value::Null),
+        }))
+        .into_response(),
+        Err(err) => {
+            let status = if err.reason_code == "session_not_found" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(err.to_json())).into_response()
+        }
+    }
+}
+
+async fn get_training_session_context(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let catalog = match ensure_catalog(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let record = match find_session_record(&catalog, &id) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let is_connected = record.session_id == state.session_id;
+    if is_connected {
+        let idx = state.index.read().await;
+        let summary = crate::sessions::summarize_session(
+            &record,
+            &state.session_id,
+            state.active_job_count(),
+            live_current_step(&idx).as_deref(),
+            Some(true),
+        );
+        let status = compute_pipeline_status(&idx, false, false, 0);
+        let steps = serde_json::json!({
+            "steps": status.steps,
+            "next_action": status.next_action,
+            "current_step": summary.current_step,
+        });
+        let data_counts = serde_json::json!({
+            "videos": idx.videos.len(),
+            "testing_videos": idx.testing_videos.len(),
+            "labels": idx.labels.len(),
+            "models": idx.models.len(),
+            "runs": idx.runs.len(),
+        });
+        let split_lock = serde_json::json!({
+            "test_split_locked": idx.test_split_locked,
+            "fingerprint": compute_test_lock_fingerprint(&idx),
+        });
+        let test_budget = serde_json::json!(compute_test_budget(&idx));
+        drop(idx);
+        let store = match load_lines_store(&state, true) {
+            Ok(s) => s,
+            Err((status, body)) => return (status, body).into_response(),
+        };
+        let experiment_lines: Vec<serde_json::Value> = store
+            .lines
+            .iter()
+            .map(|l| serde_json::to_value(l).unwrap_or(serde_json::Value::Null))
+            .collect();
+        let (runs_json, jobs_json, champion_json) = {
+            let idx = state.index.read().await;
+            let runs: Vec<serde_json::Value> = idx
+                .runs
+                .iter()
+                .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
+                .collect();
+            let champion = idx.active_run_id.as_deref().and_then(|aid| {
+                idx.runs
+                    .iter()
+                    .find(|r| r.run_id == aid)
+                    .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
+            });
+            drop(idx);
+            let jobs = state.jobs.read().await;
+            let jobs_json: Vec<serde_json::Value> = jobs
+                .values()
+                .map(|j| serde_json::to_value(j).unwrap_or(serde_json::Value::Null))
+                .collect();
+            (runs, jobs_json, champion.unwrap_or(serde_json::Value::Null))
+        };
+        let suggested_tools = serde_json::json!([
+            { "tool": "experiment_lines_list" },
+            { "tool": "runs_list" },
+            { "tool": "pipeline_status" },
+        ]);
+        let ctx = crate::sessions::build_session_context(
+            &record,
+            &summary,
+            steps,
+            data_counts,
+            split_lock,
+            test_budget,
+            serde_json::Value::Array(experiment_lines),
+            serde_json::Value::Array(runs_json),
+            serde_json::Value::Array(jobs_json),
+            champion_json,
+            suggested_tools,
+        );
+        Json(ctx).into_response()
+    } else {
+        // Safe disk-summary for non-connected sessions: never network-probed,
+        // no live index/job state is invented.
+        let summary = crate::sessions::summarize_session(&record, &state.session_id, 0, None, None);
+        let idx_path = PathBuf::from(&record.data_dir).join("project_index.json");
+        let disk_index: Option<ProjectIndex> = fs::read_to_string(&idx_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let (runs_json, champion_json, data_counts, split_lock, test_budget) = match &disk_index
+        {
+            Some(disk) => {
+                let runs: Vec<serde_json::Value> = disk
+                    .runs
+                    .iter()
+                    .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
+                    .collect();
+                let champion = disk.active_run_id.as_deref().and_then(|aid| {
+                    disk.runs
+                        .iter()
+                        .find(|r| r.run_id == aid)
+                        .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
+                });
+                (
+                    runs,
+                    champion.unwrap_or(serde_json::Value::Null),
+                    serde_json::json!({
+                        "videos": disk.videos.len(),
+                        "testing_videos": disk.testing_videos.len(),
+                        "labels": disk.labels.len(),
+                        "models": disk.models.len(),
+                        "runs": disk.runs.len(),
+                    }),
+                    serde_json::json!({
+                        "test_split_locked": disk.test_split_locked,
+                        "fingerprint": compute_test_lock_fingerprint(disk),
+                    }),
+                    serde_json::json!(compute_test_budget(disk)),
+                )
+            }
+            None => (
+                Vec::new(),
+                serde_json::Value::Null,
+                serde_json::json!({ "videos": 0, "labels": 0, "runs": 0 }),
+                serde_json::json!({ "test_split_locked": false }),
+                serde_json::json!({ "used": 0, "limit": 0, "fingerprint": "" }),
+            ),
+        };
+        let steps = serde_json::json!({ "current_step": summary.current_step });
+        let ctx = crate::sessions::build_session_context(
+            &record,
+            &summary,
+            steps,
+            data_counts,
+            split_lock,
+            test_budget,
+            serde_json::json!([]),
+            serde_json::Value::Array(runs_json),
+            serde_json::json!([]),
+            champion_json,
+            serde_json::json!([
+                { "tool": "training_sessions_list" },
+                { "tool": "training_sessions_get" },
+            ]),
+        );
+        Json(ctx).into_response()
+    }
+}
+
+async fn training_session_open_info(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let catalog = match ensure_catalog(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let record = match find_session_record(&catalog, &id) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let is_connected = record.session_id == state.session_id;
+    let summary = if is_connected {
+        let step = {
+            let idx = state.index.read().await;
+            live_current_step(&idx)
+        };
+        crate::sessions::summarize_session(
+            &record,
+            &state.session_id,
+            state.active_job_count(),
+            step.as_deref(),
+            Some(true),
+        )
+    } else {
+        crate::sessions::summarize_session(&record, &state.session_id, 0, None, None)
+    };
+    let mut instructions = crate::sessions::session_open_instructions(&record, &summary);
+    let connected_jobs = state.active_job_count();
+    let safe = connected_jobs == 0;
+    if let Some(obj) = instructions.as_object_mut() {
+        obj.insert("safe_to_switch_away".to_string(), serde_json::json!(safe));
+        obj.insert(
+            "switch_warning".to_string(),
+            if safe {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(format!(
+                    "Connected session '{}' has {} active job(s); switching away must never kill or restart its running engine — wait for jobs to finish or leave the engine running.",
+                    state.session_id, connected_jobs
+                ))
+            },
+        );
+        obj.insert(
+            "connected_session_id".to_string(),
+            serde_json::json!(state.session_id),
+        );
+        obj.insert(
+            "connected_active_jobs".to_string(),
+            serde_json::json!(connected_jobs),
+        );
+    }
+    Json(serde_json::json!({
+        "session": serde_json::to_value(&record).unwrap_or(serde_json::Value::Null),
+        "open_instructions": instructions,
+        "safe_to_switch_away": safe,
+    }))
+    .into_response()
+}
+
+static OPEN_SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn session_host_is_loopback(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+fn session_log_tail(path: &FsPath, max_bytes: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&bytes[start..]).trim().to_string()
+}
+
+#[cfg(unix)]
+fn session_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let status = std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    status.map(|s| s.success()).unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn session_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let h = unsafe { OpenProcess(0x1000, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(h) };
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
+fn session_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+}
+
+/// Starts a sibling workbench server for another session on an ephemeral port,
+/// using the same binary, repository/UI roots and bind host as the current engine.
+/// Never kills or restarts any existing engine.
+fn ensure_session_server_running(
+    exe: &FsPath,
+    bind_host: &str,
+    repo_root: &FsPath,
+    ui_dir: &FsPath,
+    data_dir: &FsPath,
+    bundle_dir: &FsPath,
+) -> Result<(crate::autostart::ServerRecord, bool), String> {
+    let _guard = OPEN_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = crate::autostart::read_server_record(data_dir) {
+        if crate::autostart::is_workbench_healthy(&rec.url) {
+            let compatible = rec.host == bind_host
+                || (session_host_is_loopback(&rec.host) && session_host_is_loopback(bind_host))
+                || rec
+                    .host
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_unspecified())
+                    .unwrap_or(false);
+            if !compatible {
+                return Err(format!(
+                    "The target session engine is already running on {} ({}) which is not reachable from this {} bind. Stop that engine or open it locally.",
+                    rec.host, rec.url, bind_host
+                ));
+            }
+            return Ok((rec, false));
+        }
+        if session_pid_alive(rec.pid) {
+            return Err(format!(
+                "The target session engine (pid {}) is recorded at {} but is not answering /api/health yet. Wait a moment and retry.",
+                rec.pid, rec.url
+            ));
+        }
+        let _ = fs::remove_file(crate::autostart::server_record_path(data_dir));
+    }
+    let _ = fs::create_dir_all(data_dir);
+    let log_path = data_dir.join("workbench.log");
+    let stdout = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let stderr = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut cmd = std::process::Command::new(exe);
+    if crate::autostart::is_motions_cli_executable(exe) {
+        cmd.arg("serve");
+    }
+    cmd.arg("--host")
+        .arg(bind_host)
+        .arg("--port")
+        .arg("0")
+        .arg("--repo-root")
+        .arg(repo_root)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--ui-dir")
+        .arg(ui_dir)
+        .arg("--bundle-dir")
+        .arg(bundle_dir)
+        .arg("--no-auto-path")
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", exe.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(rec) = crate::autostart::read_server_record(data_dir)
+            && crate::autostart::is_workbench_healthy(&rec.url)
+        {
+            return Ok((rec, true));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = session_log_tail(&log_path, 2048);
+            return Err(format!(
+                "Target session server exited early ({status}). Log ({}): {tail}",
+                log_path.display()
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let tail = session_log_tail(&log_path, 2048);
+            return Err(format!(
+                "Timed out waiting for target session server on {}. Log ({}): {tail}",
+                bind_host,
+                log_path.display()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Opens (or reuses) the engine for another session so the browser can switch to it.
+async fn open_training_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let catalog = match ensure_catalog(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let record = match find_session_record(&catalog, &id) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let bind_host = state
+        .listen_addr
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    if record.session_id == state.session_id {
+        let port = state
+            .listen_addr
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|a| a.port()))
+            .unwrap_or(0);
+        return Json(serde_json::json!({
+            "session": record,
+            "url": format!("http://127.0.0.1:{port}"),
+            "host": bind_host,
+            "port": port,
+            "started": false,
+            "already_running": true,
+            "current": true,
+        }))
+        .into_response();
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not resolve the current workbench binary.".to_string(),
+        );
+    };
+    let repo_root = state.repo_root.clone();
+    let ui_dir = state.ui_dir.clone();
+    let data_dir = PathBuf::from(record.data_dir.clone());
+    let bundle_dir = data_dir.join("bundle");
+    let bind_host_bg = bind_host.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        ensure_session_server_running(
+            &exe,
+            &bind_host_bg,
+            &repo_root,
+            &ui_dir,
+            &data_dir,
+            &bundle_dir,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok((srv, started))) => Json(serde_json::json!({
+            "session": record,
+            "url": srv.url,
+            "host": srv.host,
+            "port": srv.port,
+            "started": started,
+            "already_running": !started,
+            "current": false,
+        }))
+        .into_response(),
+        Ok(Err(message)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(join_err) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("session open task failed: {join_err}"),
+        ),
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// ADR-038 v2 Wave 3A: experiment-line routes.
+// --------------------------------------------------------------------------- //
+
+#[derive(Debug, Deserialize, Default)]
+struct ListLinesQuery {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+fn line_list_entry(
+    line: &crate::lines::ExperimentLineRecord,
+    drift: &crate::lines::LineDriftSummary,
+    run_count: usize,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(line).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("run_count".to_string(), serde_json::json!(run_count));
+        obj.insert(
+            "drift".to_string(),
+            serde_json::to_value(drift).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    value
+}
+
+async fn list_experiment_lines(
+    State(state): State<AppState>,
+    query: Result<Query<ListLinesQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let q = match query {
+        Ok(Query(q)) => q,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid query: {e}")),
+    };
+    let store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let (refs, drift_inputs) = {
+        let idx = state.index.read().await;
+        (run_line_refs(&idx.runs), current_line_drift_inputs(&idx))
+    };
+    let (video_ids, label_ids, test_fp, pose_sha) = drift_inputs;
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let lines: Vec<serde_json::Value> = store
+        .lines
+        .iter()
+        .filter(|l| {
+            status_filter
+                .as_deref()
+                .is_none_or(|s| format!("{:?}", l.status).to_ascii_lowercase() == *s)
+        })
+        .map(|l| {
+            let drift = crate::lines::compute_drift(
+                l,
+                &video_ids,
+                &label_ids,
+                test_fp.as_deref(),
+                pose_sha.as_deref(),
+            );
+            let rc = crate::lines::count_runs_in_line(&refs, &l.line_id);
+            line_list_entry(l, &drift, rc)
+        })
+        .collect();
+    Json(serde_json::json!({
+        "session_id": state.session_id,
+        "lines": lines,
+    }))
+    .into_response()
+}
+
+async fn create_experiment_line(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<crate::lines::CreateLineRequest>,
+) -> Response {
+    let actor = line_actor(&headers);
+    let mut store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let (known_ids, pinned_snapshot) = {
+        let idx = state.index.read().await;
+        let known: Vec<String> = idx.runs.iter().map(|r| r.run_id.clone()).collect();
+        let snapshot = if req.data_mode == Some(crate::lines::LineDataMode::Pinned) {
+            let (video_ids, label_ids, test_fp, pose_sha) =
+                current_line_drift_inputs(&idx);
+            let rubric_versions: BTreeMap<String, String> = BTreeMap::new();
+            Some(crate::lines::build_pinned_snapshot(
+                &video_ids,
+                &label_ids,
+                test_fp.as_deref(),
+                pose_sha.as_deref(),
+                rubric_versions,
+            ))
+        } else {
+            None
+        };
+        (known, snapshot)
+    };
+    match crate::lines::create_line(
+        &mut store,
+        &state.session_id,
+        &actor,
+        req,
+        &known_ids,
+        pinned_snapshot,
+    ) {
+        Ok(line) => {
+            if let Err(e) = crate::lines::save_store_atomic(&state.data_dir, &store) {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist experiment lines: {e:#}"),
+                );
+            }
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "line": line })),
+            )
+                .into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(err.to_json())).into_response(),
+    }
+}
+
+async fn get_experiment_line(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let Some(line) = store.lines.iter().find(|l| l.line_id == id).cloned() else {
+        return guardrail_error(
+            StatusCode::NOT_FOUND,
+            "line_not_found",
+            format!("Experiment line '{id}' does not exist in this training session."),
+            Some(serde_json::json!({ "line_id": id })),
+            vec![GuardrailSuggestedTool {
+                tool: "experiment_lines_list".to_string(),
+                args: None,
+            }],
+        )
+        .into_response();
+    };
+    let (refs, drift_inputs) = {
+        let idx = state.index.read().await;
+        (run_line_refs(&idx.runs), current_line_drift_inputs(&idx))
+    };
+    let (video_ids, label_ids, test_fp, pose_sha) = drift_inputs;
+    let drift = crate::lines::compute_drift(
+        &line,
+        &video_ids,
+        &label_ids,
+        test_fp.as_deref(),
+        pose_sha.as_deref(),
+    );
+    let run_count = crate::lines::count_runs_in_line(&refs, &line.line_id);
+    Json(serde_json::json!({
+        "line": line,
+        "drift": drift,
+        "run_count": run_count,
+    }))
+    .into_response()
+}
+
+async fn patch_experiment_line(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<crate::lines::UpdateLineRequest>,
+) -> Response {
+    let actor = line_actor(&headers);
+    let mut store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match crate::lines::update_line(&mut store, &id, &actor, req) {
+        Ok(line) => {
+            if let Err(e) = crate::lines::save_store_atomic(&state.data_dir, &store) {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist experiment lines: {e:#}"),
+                );
+            }
+            Json(serde_json::json!({ "line": line })).into_response()
+        }
+        Err(err) => {
+            let status = if err.reason_code == "line_not_found" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(err.to_json())).into_response()
+        }
+    }
+}
+
+async fn delete_experiment_line(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let run_count = {
+        let idx = state.index.read().await;
+        crate::lines::count_runs_in_line(&run_line_refs(&idx.runs), &id)
+    };
+    match crate::lines::delete_empty_line(&mut store, &id, run_count) {
+        Ok(deleted) => {
+            if let Err(e) = crate::lines::save_store_atomic(&state.data_dir, &store) {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist experiment lines: {e:#}"),
+                );
+            }
+            Json(serde_json::json!({ "deleted": deleted })).into_response()
+        }
+        Err(err) => {
+            let status = match err.reason_code.as_str() {
+                "line_not_found" => StatusCode::NOT_FOUND,
+                "line_has_runs" | "cannot_delete_main_line" => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(err.to_json())).into_response()
+        }
+    }
+}
+
+async fn get_experiment_line_context(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let Some(line) = store.lines.iter().find(|l| l.line_id == id).cloned() else {
+        return guardrail_error(
+            StatusCode::NOT_FOUND,
+            "line_not_found",
+            format!("Experiment line '{id}' does not exist in this training session."),
+            Some(serde_json::json!({ "line_id": id })),
+            vec![GuardrailSuggestedTool {
+                tool: "experiment_lines_list".to_string(),
+                args: None,
+            }],
+        )
+        .into_response();
+    };
+    let (training_session, lineage, evidence, constraints, drift_value) = {
+        let idx = state.index.read().await;
+        let catalog = match ensure_catalog(&state) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        let record = catalog
+            .sessions
+            .iter()
+            .find(|r| r.session_id == state.session_id)
+            .cloned();
+        let training_session = match record {
+            Some(rec) => {
+                let summary = crate::sessions::summarize_session(
+                    &rec,
+                    &state.session_id,
+                    state.active_job_count(),
+                    live_current_step(&idx).as_deref(),
+                    Some(true),
+                );
+                serde_json::json!({
+                    "session_id": rec.session_id,
+                    "title": rec.title,
+                    "data_dir": rec.data_dir,
+                    "status": rec.status.as_str(),
+                    "is_connected": summary.is_connected,
+                    "current_step": summary.current_step,
+                    "active_jobs": summary.active_jobs,
+                    "completed_runs": summary.completed_runs,
+                })
+            }
+            None => serde_json::json!({ "session_id": state.session_id }),
+        };
+        let refs = run_line_refs(&idx.runs);
+        let in_line: Vec<serde_json::Value> = idx
+            .runs
+            .iter()
+            .filter(|r| r.line_id == line.line_id)
+            .map(|r| {
+                serde_json::json!({
+                    "run_id": r.run_id,
+                    "strategy": r.strategy,
+                    "parent_run_ids": r.parent_run_ids,
+                    "combined_score": r.metrics.combined_score,
+                    "status": r.status.as_str(),
+                })
+            })
+            .collect();
+        let lineage = serde_json::json!({
+            "line_id": line.line_id,
+            "run_count": crate::lines::count_runs_in_line(&refs, &line.line_id),
+            "runs": in_line,
+            "base_run_ids": line.base_run_ids,
+            "latest_run_id": line.latest_run_id,
+            "active_run_id": idx.active_run_id,
+        });
+        let (video_ids, label_ids, test_fp, pose_sha) = current_line_drift_inputs(&idx);
+        let drift = crate::lines::compute_drift(
+            &line,
+            &video_ids,
+            &label_ids,
+            test_fp.as_deref(),
+            pose_sha.as_deref(),
+        );
+        let latest_in_line = idx
+            .runs
+            .iter()
+            .filter(|r| r.line_id == line.line_id)
+            .max_by_key(|r| (r.created_at_ms, parse_run_number(&r.run_id).unwrap_or(0)));
+        let best_val = idx
+            .runs
+            .iter()
+            .filter(|r| r.line_id == line.line_id)
+            .filter_map(|r| r.metrics.val_combined_score)
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let evidence = serde_json::json!({
+            "best_val": best_val,
+            "best_val_combined_score": best_val,
+            "parent_comparisons": latest_in_line
+                .and_then(|r| r.ancestry_summary.clone())
+                .unwrap_or(serde_json::Value::Null),
+            "drift": drift,
+            "changes_since_latest_run": {
+                "latest_run_id": latest_in_line.map(|r| r.run_id.clone()),
+                "new_videos": latest_in_line.map_or(0, |r| {
+                    idx.videos
+                        .iter()
+                        .filter(|v| v.imported_at_ms > r.created_at_ms)
+                        .count()
+                }),
+                "new_labels": latest_in_line.map_or(0, |r| {
+                    idx.labels
+                        .iter()
+                        .filter(|l| l.created_at_ms > r.created_at_ms)
+                        .count()
+                }),
+            },
+        });
+        let drift_warnings = drift.warnings.clone();
+        let constraints = serde_json::json!({
+            "test_budget": compute_test_budget(&idx),
+            "test_split_locked": idx.test_split_locked,
+            "warnings": drift_warnings,
+        });
+        (training_session, lineage, evidence, constraints, drift)
+    };
+    let _ = drift_value;
+    let suggested_tools = serde_json::json!([
+        { "tool": "runs_list", "args": { "line_id": line.line_id } },
+        { "tool": "pipeline_status", "args": { "line_id": line.line_id } },
+        { "tool": "experiment_lines_update", "args": { "line_id": line.line_id } },
+    ]);
+    let ctx = crate::lines::build_line_context(
+        training_session,
+        &line,
+        lineage,
+        evidence,
+        constraints,
+        suggested_tools,
+        10,
+    );
+    Json(ctx).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AppendDecisionRequest {
+    rationale: String,
+    #[serde(default)]
+    evidence_run_ids: Vec<String>,
+    #[serde(default)]
+    strategy: Option<String>,
+}
+
+async fn post_experiment_line_decision(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<AppendDecisionRequest>,
+) -> Response {
+    let actor = line_actor(&headers);
+    let mut store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match crate::lines::append_decision(
+        &mut store,
+        &id,
+        &actor,
+        &req.rationale,
+        req.evidence_run_ids.clone(),
+        req.strategy.clone(),
+    ) {
+        Ok(decision) => {
+            if let Err(e) = crate::lines::save_store_atomic(&state.data_dir, &store) {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist experiment lines: {e:#}"),
+                );
+            }
+            let line = store
+                .lines
+                .iter()
+                .find(|l| l.line_id == id)
+                .cloned();
+            Json(serde_json::json!({ "decision": decision, "line": line })).into_response()
+        }
+        Err(err) => {
+            let status = if err.reason_code == "line_not_found" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(err.to_json())).into_response()
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// ADR-038 v2 Wave 3A: multi-parent combine route.
+// --------------------------------------------------------------------------- //
+
+#[derive(Debug, Deserialize)]
+struct CombineRunsRequest {
+    #[serde(default)]
+    line_id: Option<String>,
+    parent_run_ids: Vec<String>,
+    strategy: String,
+    #[serde(default)]
+    config: Option<serde_json::Value>,
+    #[serde(default)]
+    epochs: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    rationale: Option<String>,
+    #[serde(default)]
+    force_promote: Option<bool>,
+    #[serde(default)]
+    acknowledge_test_reuse: bool,
+    #[serde(default)]
+    wait: Option<bool>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+fn combine_config_json(req: &CombineRunsRequest) -> String {
+    match &req.config {
+        Some(v) if !v.is_null() => v.to_string(),
+        _ => "{}".to_string(),
+    }
+}
+
+async fn start_combine_runs_job(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<CombineRunsRequest>,
+) -> Response {
+    let actor = line_actor(&headers);
+    let requested_device = req
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+    let py_repo = state.repo_root.clone();
+    let py_data = state.data_dir.clone();
+    let pre_env = match tokio::task::spawn_blocking(move || {
+        crate::python_env::check_accelerator_python_env(&py_repo, &py_data)
+    })
+    .await
+    {
+        Ok(env) => env,
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Accelerator pre-flight task failed: {e}"),
+            );
+        }
+    };
+    let decision = crate::python_env::plan_train_device(&requested_device, &pre_env.accelerator);
+    if !decision.ok {
+        let reason_code = decision
+            .reason_code
+            .clone()
+            .unwrap_or_else(|| "accelerator_not_usable".to_string());
+        let error_message = decision
+            .error_message
+            .clone()
+            .unwrap_or_else(|| "Training device is not usable".to_string());
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            &reason_code,
+            error_message,
+            Some(serde_json::json!({
+                "requested_device": requested_device,
+                "accelerator": pre_env.accelerator.clone(),
+                "fix": decision.suggested_fix.clone(),
+            })),
+            vec![GuardrailSuggestedTool {
+                tool: "server_health".to_string(),
+                args: Some(serde_json::json!({ "refresh_accelerator": true })),
+            }],
+        )
+        .into_response();
+    }
+    let resolved_device = decision.device_arg.clone();
+    let acc_kind_bg = pre_env.accelerator.kind.clone();
+    let acc_name_bg = pre_env.accelerator.name.clone();
+    let gpu_warning_bg = decision.gpu_warning.clone();
+
+    let strategy = match parse_run_strategy(&req.strategy) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !strategy.is_combine_strategy() {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_combine_strategy",
+            format!(
+                "Strategy '{}' is not a combine strategy; runs_combine requires ensemble, weight_average, or distill.",
+                strategy.as_str()
+            ),
+            Some(serde_json::json!({ "strategy": req.strategy })),
+            vec![GuardrailSuggestedTool {
+                tool: "runs_combine".to_string(),
+                args: Some(serde_json::json!({ "strategy": "ensemble" })),
+            }],
+        )
+        .into_response();
+    }
+    let line_id = req
+        .line_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::lines::MAIN_LINE_ID.to_string());
+    let store = match load_lines_store(&state, true) {
+        Ok(s) => s,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    if let Err((status, body)) = require_line_exists(&store, &line_id, &state.session_id) {
+        return (status, body).into_response();
+    }
+    let (test_budget, compatibility_report, parent_infos) = {
+        let idx = state.index.read().await;
+        let budget = compute_test_budget(&idx);
+        match validate_lineage_guards(&state, &idx, strategy, &req.parent_run_ids) {
+            Ok((report, infos)) => (budget, report, infos),
+            Err(resp) => return resp,
+        }
+    };
+    if test_budget.used >= test_budget.limit && !req.acknowledge_test_reuse {
+        return guardrail_error(
+            StatusCode::BAD_REQUEST,
+            "test_budget_exhausted",
+            format!(
+                "Locked-test evaluation budget exhausted ({}/{} used for test set {}). Iterate on split='val', or pass acknowledge_test_reuse=true.",
+                test_budget.used, test_budget.limit, test_budget.fingerprint
+            ),
+            Some(serde_json::json!({
+                "test_eval_count": test_budget.used,
+                "budget": test_budget.limit,
+                "test_lock_fingerprint": test_budget.fingerprint,
+            })),
+            vec![GuardrailSuggestedTool {
+                tool: "runs_combine".to_string(),
+                args: Some(serde_json::json!({
+                    "strategy": strategy.as_str(),
+                    "parent_run_ids": req.parent_run_ids,
+                    "acknowledge_test_reuse": true,
+                })),
+            }],
+        )
+        .into_response();
+    }
+    let (pose_model, bundle_dir_setting) = {
+        let idx = state.index.read().await;
+        let reg = idx.active_pose_model_id.as_ref().and_then(|aid| {
+            idx.models.iter().find(|m| &m.model_id == aid).cloned()
+        });
+        (reg, idx.settings.bundle_dir.clone())
+    };
+    let Some(pose_model) = pose_model else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Register a local ONNX seeing model before combining parent runs.",
+        );
+    };
+    let Some(pose_path_str) = pose_model.local_path.clone() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Registered pose model file not found on disk; register a local ONNX seeing model before combining parent runs.",
+        );
+    };
+    if !FsPath::new(&pose_path_str).exists() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Registered pose model file not found on disk: {pose_path_str}."),
+        );
+    }
+    let pose_model_id = pose_model.model_id.clone();
+    let resolved_bundle_dir = state.resolve_bundle_dir(&bundle_dir_setting);
+    let force_promote = req.force_promote.unwrap_or(false);
+    let device_arg = resolved_device.clone();
+    let epochs_req = req.epochs;
+    let seed_req = req.seed;
+    let config_json = combine_config_json(&req);
+    let config_for_entry = req.config.clone();
+    let parent_dirs: Vec<String> = compatibility_report
+        .parent_run_ids
+        .iter()
+        .filter_map(|pid| {
+            parent_infos
+                .iter()
+                .find(|i| i.run_id == *pid)
+                .map(|i| i.run_dir.clone())
+        })
+        .collect();
+    let parent_run_ids_bg = req.parent_run_ids.clone();
+    let line_id_bg = line_id.clone();
+    let strategy_bg = strategy.as_str().to_string();
+    let inherited_epochs_bg = compatibility_report.inherited_epochs_total;
+    let inference_cost_guard = serde_json::to_value(&compatibility_report.inference_cost)
+        .unwrap_or(serde_json::Value::Null);
+    let ancestry_summary_bg = serde_json::json!({
+        "strategy": strategy.as_str(),
+        "parent_run_ids": compatibility_report.parent_run_ids,
+        "common_ancestors": compatibility_report.common_ancestors,
+        "inherited_epochs_total": compatibility_report.inherited_epochs_total,
+        "inherited_train_person_ids": compatibility_report.inherited_train_person_ids,
+        "warnings": compatibility_report.warnings,
+    });
+    let rationale_bg = req
+        .rationale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (job_id, scope_guard) = match state
+        .try_create_exclusive_job("combine_runs", "train_benchmark")
+        .await
+    {
+        Ok(pair) => pair,
+        Err(active_job_id) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("A training job is already running (job_id: {active_job_id})"),
+                    "active_job_id": active_job_id,
+                })),
+            )
+                .into_response();
+        }
+    };
+    let runs_root = state.data_dir.join("runs");
+    let (run_id, videos_total, train_videos, test_videos) = {
+        let mut idx = state.index.write().await;
+        if !idx.test_split_locked {
+            idx.test_split_locked = true;
+            if let Err(e) = idx.save_atomic(&state.index_path) {
+                drop(scope_guard);
+                state.jobs.write().await.remove(&job_id);
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to lock test split before combining runs: {e}"),
+                );
+            }
+        }
+        let rid = next_run_id(&idx.runs, &runs_root);
+        let total = idx.videos.len();
+        let tr = idx.videos.iter().filter(|v| v.split == Split::Train).count();
+        let te = idx.videos.iter().filter(|v| v.split == Split::Test).count();
+        (rid, total, tr, te)
+    };
+    let mut initial_stats = serde_json::Map::new();
+    initial_stats.insert("run_id".to_string(), serde_json::json!(run_id));
+    initial_stats.insert("device".to_string(), serde_json::json!(device_arg.clone()));
+    initial_stats.insert("strategy".to_string(), serde_json::json!(strategy_bg.clone()));
+    initial_stats.insert(
+        "parent_run_ids".to_string(),
+        serde_json::json!(parent_run_ids_bg.clone()),
+    );
+    state
+        .set_job_stats(&job_id, serde_json::Value::Object(initial_stats))
+        .await;
+
+    let state_bg = state.clone();
+    let job_id_bg = job_id.clone();
+    let run_id_bg = run_id.clone();
+    let test_fingerprint_bg = test_budget.fingerprint.clone();
+    let pose_path_bg = pose_path_str.clone();
+    let actor_bg = actor.clone();
+    let test_adaptive_reuse_bg = req.acknowledge_test_reuse;
+    let force_promote_bg = force_promote;
+    let gpu_warning_bg2 = gpu_warning_bg.clone();
+    let _ = &gpu_warning_bg2;
+
+    tokio::spawn(async move {
+        let cancel = scope_guard.cancel_handle();
+        let _guard = scope_guard;
+        let acc_kind_bg = acc_kind_bg.clone();
+        let acc_name_bg = acc_name_bg.clone();
+        let pose_model_id_bg = pose_model_id.clone();
+        let python = resolve_training_python(&state_bg.repo_root, &state_bg.data_dir);
+        let live_artifacts_dir = state_bg.repo_root.join("training").join("artifacts");
+        let run_dir = runs_root.join(&run_id_bg);
+        let run_artifacts_dir = run_dir.join("artifacts");
+        let run_bundle_dir = run_dir.join("bundle");
+        let combine_script = state_bg
+            .repo_root
+            .join("training")
+            .join("combine_runs.py");
+        let py_status =
+            crate::python_env::inspect_python_env(&state_bg.repo_root, &state_bg.data_dir);
+        if !py_status.ready {
+            state_bg
+                .fail_job(
+                    &job_id_bg,
+                    format!(
+                        "{} (run `motions setup python`, call `environment_setup_python`, or click Set Up Python Env in Settings)",
+                        py_status.issue.unwrap_or_else(|| format!(
+                            "Python training environment not ready at {}",
+                            python.display()
+                        ))
+                    ),
+                )
+                .await;
+            return;
+        }
+        if let Err(e) = fs::create_dir_all(&run_dir)
+            .and_then(|_| fs::create_dir_all(&run_artifacts_dir))
+            .and_then(|_| fs::create_dir_all(&run_bundle_dir))
+        {
+            state_bg
+                .fail_job(
+                    &job_id_bg,
+                    format!("Failed to create snapshot directory {}: {e}", run_dir.display()),
+                )
+                .await;
+            return;
+        }
+        state_bg
+            .push_job_log(
+                &job_id_bg,
+                JobStatus::Running,
+                0.1,
+                format!(
+                    "Combining {} parent run(s) via strategy '{strategy_bg}' into snapshot {run_id_bg}...",
+                    parent_run_ids_bg.len()
+                ),
+            )
+            .await;
+        let mut cmd = Command::new(&python);
+        cmd.arg(&combine_script)
+            .arg("--strategy")
+            .arg(&strategy_bg)
+            .arg("--index-path")
+            .arg(&state_bg.index_path)
+            .arg("--out-dir")
+            .arg(&run_artifacts_dir)
+            .arg("--bundle-dir")
+            .arg(&run_bundle_dir)
+            .arg("--pose-model")
+            .arg(&pose_path_bg)
+            .arg("--rubrics-dir")
+            .arg(run_dir.join("rubrics_snapshot"))
+            .arg("--profiles-dir")
+            .arg(run_dir.join("profiles_snapshot"))
+            .arg("--config-json")
+            .arg(&config_json)
+            .arg("--device")
+            .arg(&device_arg);
+        for parent_dir in &parent_dirs {
+            cmd.arg("--parent-run-dir").arg(parent_dir);
+        }
+        if let Some(ep) = epochs_req {
+            cmd.arg("--epochs").arg(ep.to_string());
+        }
+        if let Some(sd) = seed_req {
+            cmd.arg("--seed").arg(sd.to_string());
+        }
+        cmd.arg("--line-id")
+            .arg(&line_id_bg)
+            .arg("--session-id")
+            .arg(state_bg.session_id.as_str());
+        let mut child = match cmd
+            .envs(build_train_command_env())
+            .current_dir(&state_bg.repo_root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+                return;
+            }
+        };
+        let last_reason_code_json: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            let st = state_bg.clone();
+            let jid = job_id_bg.clone();
+            let reason_slot = last_reason_code_json.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('{')
+                        && trimmed.contains("\"reason_code\"")
+                        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+                        && let Ok(mut slot) = reason_slot.lock()
+                    {
+                        *slot = Some(trimmed.to_string());
+                    }
+                    st.push_job_log(&jid, JobStatus::Running, 0.5, line).await;
+                }
+            })
+        });
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            let st = state_bg.clone();
+            let jid = job_id_bg.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    st.push_job_log(&jid, JobStatus::Running, 0.5, line).await;
+                }
+            })
+        });
+        let combine_wait = tokio::select! {
+            res = child.wait() => Some(res),
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+        };
+        if let Some(h) = stdout_handle {
+            let _ = h.await;
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.await;
+        }
+        let Some(wait_res) = combine_wait else {
+            let _ = fs::remove_dir_all(&run_dir);
+            return;
+        };
+        match wait_res {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                let reason_json = last_reason_code_json
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                let detail = reason_json.map(|j| format!(": {j}")).unwrap_or_default();
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg
+                    .fail_job(&job_id_bg, format!("combine_runs.py exited with {s}{detail}"))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg.fail_job(&job_id_bg, e.to_string()).await;
+                return;
+            }
+        }
+        if cancel.is_cancelled() {
+            let _ = fs::remove_dir_all(&run_dir);
+            return;
+        }
+        let verify_target = run_bundle_dir.clone();
+        match tokio::task::spawn_blocking(move || verify_bundle(&verify_target)).await {
+            Ok(Ok(report)) => {
+                if !report.parity_probe_ok {
+                    let _ = fs::remove_dir_all(&run_dir);
+                    state_bg
+                        .fail_job(
+                            &job_id_bg,
+                            "Combined bundle failed verification: parity_probe.json check did not pass (parity_probe_ok=false).".to_string(),
+                        )
+                        .await;
+                    return;
+                }
+            }
+            Ok(Err(e)) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Combined bundle failed verification: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                state_bg
+                    .fail_job(&job_id_bg, format!("Bundle verification task failed: {e}"))
+                    .await;
+                return;
+            }
+        }
+        let report_path = run_artifacts_dir.join("benchmark_report.json");
+        let parsed = match parse_benchmark_summary(&report_path) {
+            Ok(p) => p,
+            Err(e) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Combine finished, but parsing benchmark_report.json failed: {e}"),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let report_value: serde_json::Value = fs::read(&report_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let inference_cost_value = report_value
+            .get("inference_cost")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| inference_cost_guard.clone());
+        let experimental = report_value
+            .get("experimental")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let report_warnings: Vec<String> = report_value
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let actual_device =
+            report_device_or_fallback(&report_value, &device_arg);
+        let git_commit = detect_git_commit(&state_bg.repo_root);
+        let live_bundle_exists = resolved_bundle_dir.join("manifest.json").is_file();
+        let (decision, _prev_id, _prev_score) = {
+            let idx = state_bg.index.read().await;
+            let champ = idx
+                .active_run_id
+                .as_deref()
+                .and_then(|aid| idx.runs.iter().find(|r| r.run_id == aid));
+            let dec = decide_run_promotion(
+                parsed.metrics.combined_score,
+                champ,
+                live_bundle_exists,
+                force_promote_bg,
+            );
+            (dec, champ.map(|c| c.run_id.clone()), champ.map(|c| c.metrics.combined_score))
+        };
+        let mut loaded_bundle_ver: Option<String> = None;
+        if decision.promote {
+            state_bg
+                .push_job_log(
+                    &job_id_bg,
+                    JobStatus::Running,
+                    0.92,
+                    format!("Promoting {run_id_bg} to live bundle ({})...", resolved_bundle_dir.display()),
+                )
+                .await;
+            if let Err(e) = sync_dir_files(&run_bundle_dir, &resolved_bundle_dir) {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Snapshot {run_id_bg} combined, but syncing to live bundle failed: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            if let Err(e) = sync_dir_files(&run_artifacts_dir, &live_artifacts_dir) {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Snapshot {run_id_bg} combined, but syncing live benchmark artifacts failed: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            match state_bg.load_bundle_from(&resolved_bundle_dir) {
+                Ok(ver) => loaded_bundle_ver = Some(ver),
+                Err(e) => {
+                    state_bg
+                        .fail_job(
+                            &job_id_bg,
+                            format!(
+                                "Combine finished, but loading the promoted bundle failed: {e}"
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+        let entry = TrainingRunEntry {
+            run_id: run_id_bg.clone(),
+            created_at_ms: now_ms(),
+            epochs: epochs_req.unwrap_or(0),
+            selected_model: parsed.selected_model.clone(),
+            metrics: parsed.metrics.clone(),
+            videos_total,
+            train_videos,
+            test_videos,
+            unique_people: parsed.unique_people,
+            labels_used: parsed.labels_used,
+            pose_model_id: pose_model_id_bg.clone(),
+            git_commit: git_commit.clone(),
+            run_dir: run_dir.display().to_string(),
+            bundle_dir: run_bundle_dir.display().to_string(),
+            status: if decision.promote {
+                RunPromotionStatus::Promoted
+            } else {
+                RunPromotionStatus::KeptAsArchive
+            },
+            promotion_note: decision.note.clone(),
+            method: "builtin".to_string(),
+            method_sha256: None,
+            method_config: config_for_entry.clone(),
+            test_adaptive_reuse: test_adaptive_reuse_bg,
+            external_dots_only: false,
+            last_val_metrics: None,
+            selected_per_tag: parsed.selected_per_tag.clone(),
+            device: Some(actual_device.clone()),
+            accelerator: Some(RunAcceleratorInfo {
+                kind: acc_kind_bg.clone(),
+                name: acc_name_bg.clone(),
+            }),
+            session_id: Some(state_bg.session_id.clone()),
+            line_id: line_id_bg.clone(),
+            parent_run_ids: parent_run_ids_bg.clone(),
+            strategy: strategy_bg.clone(),
+            strategy_config: Some(serde_json::json!({
+                "strategy": strategy_bg,
+                "parent_run_ids": parent_run_ids_bg,
+                "line_id": line_id_bg,
+                "session_id": state_bg.session_id,
+                "experimental": experimental,
+                "warnings": report_warnings,
+                "config": config_for_entry,
+            })),
+            inherited_epochs: Some(inherited_epochs_bg),
+            ancestry_summary: Some(ancestry_summary_bg.clone()),
+            inference_cost: Some(inference_cost_value.clone()),
+        };
+        let test_eval_count_after = {
+            let mut idx = state_bg.index.write().await;
+            if decision.promote {
+                for r in idx.runs.iter_mut() {
+                    if r.status == RunPromotionStatus::Promoted {
+                        r.status = RunPromotionStatus::Superseded;
+                    }
+                }
+                idx.active_run_id = Some(run_id_bg.clone());
+            }
+            let next_count = idx
+                .test_eval_counts
+                .get(&test_fingerprint_bg)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            idx.test_eval_counts
+                .insert(test_fingerprint_bg.clone(), next_count);
+            idx.runs.push(entry);
+            if let Err(e) = idx.save_atomic(&state_bg.index_path) {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Run {run_id_bg} combined, but failed to persist project_index.json: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            next_count
+        };
+        {
+            let mut store = crate::lines::load_store(&state_bg.data_dir)
+                .ok()
+                .flatten()
+                .unwrap_or(crate::lines::ExperimentLinesStore {
+                    version: 1,
+                    lines: Vec::new(),
+                });
+            let _ = crate::lines::set_latest_run_id(&mut store, &line_id_bg, &run_id_bg);
+            if let Some(rationale) = rationale_bg.as_deref() {
+                let _ = crate::lines::append_decision(
+                    &mut store,
+                    &line_id_bg,
+                    &actor_bg,
+                    rationale,
+                    parent_run_ids_bg.clone(),
+                    Some(strategy_bg.clone()),
+                );
+            }
+            if let Err(e) = crate::lines::save_store_atomic(&state_bg.data_dir, &store) {
+                state_bg
+                    .push_job_log(
+                        &job_id_bg,
+                        JobStatus::Running,
+                        0.97,
+                        format!("Warning: failed to persist experiment lines: {e:#}"),
+                    )
+                    .await;
+            }
+        }
+        let final_stats = serde_json::json!({
+            "run_id": run_id_bg,
+            "device": actual_device,
+            "promoted": decision.promote,
+            "status": if decision.promote { "promoted" } else { "kept_as_archive" },
+            "selected_model": parsed.selected_model.clone(),
+            "combined_score": parsed.metrics.combined_score,
+            "strategy": strategy_bg,
+            "line_id": line_id_bg,
+            "parent_run_ids": parent_run_ids_bg,
+            "inherited_epochs": inherited_epochs_bg,
+            "inference_cost": inference_cost_value,
+            "experimental": experimental,
+            "warnings": report_warnings,
+            "git_commit": git_commit,
+            "bundle_version": loaded_bundle_ver,
+            "promotion_note": decision.note,
+            "test_eval_count_after": test_eval_count_after,
+        });
+        state_bg.set_job_stats(&job_id_bg, final_stats).await;
+        state_bg
+            .push_job_log(
+                &job_id_bg,
+                JobStatus::Succeeded,
+                1.0,
+                format!("Combine run {run_id_bg} complete."),
+            )
+            .await;
+    });
+
+    if wait_requested(&req) {
+        let timeout = req.timeout_secs.unwrap_or(120);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+        loop {
+            let (status, stats) = {
+                let jobs = state.jobs.read().await;
+                match jobs.get(&job_id) {
+                    Some(j) => (j.status.clone(), j.stats.clone()),
+                    None => (JobStatus::Failed, None),
+                }
+            };
+            if status.is_terminal() {
+                if status == JobStatus::Succeeded {
+                    return (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "job_id": job_id,
+                            "run_id": run_id,
+                            "status": "succeeded",
+                            "stats": stats,
+                        })),
+                    )
+                        .into_response();
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "job_id": job_id,
+                        "run_id": run_id,
+                        "status": status.as_str(),
+                        "stats": stats,
+                    })),
+                )
+                    .into_response();
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "job_id": job_id,
+                "run_id": run_id,
+                "status": "running",
+                "timed_out_waiting": true,
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "job_id": job_id, "run_id": run_id })),
+    )
+        .into_response()
+}
+
+fn wait_requested(req: &CombineRunsRequest) -> bool {
+    req.wait.unwrap_or(false)
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -10337,6 +12816,12 @@ struct ListRunsQuery {
     limit: Option<usize>,
     #[serde(default)]
     offset: Option<usize>,
+    /// ADR-038 v2: filter runs to one experiment line.
+    #[serde(default)]
+    line_id: Option<String>,
+    /// ADR-038 v2: filter runs to one lineage strategy.
+    #[serde(default)]
+    strategy: Option<String>,
 }
 
 async fn list_runs(
@@ -10355,6 +12840,25 @@ async fn list_runs(
             compute_test_budget(&idx),
         )
     };
+    // ADR-038 v2 optional line/strategy filters (absent = legacy behavior).
+    let line_filter = q
+        .line_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let strategy_filter = q
+        .strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(line) = &line_filter {
+        runs.retain(|r| &r.line_id == line);
+    }
+    if let Some(strategy) = &strategy_filter {
+        runs.retain(|r| &r.strategy == strategy);
+    }
     runs.reverse(); // newest first
     let total = runs.len();
     let offset = q.offset.unwrap_or(0);
@@ -10372,12 +12876,56 @@ async fn list_runs(
 }
 
 async fn get_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let (run, active_run_id) = {
+    let (run, active_run_id, lineage_info) = {
         let idx = state.index.read().await;
-        (
-            idx.runs.iter().find(|r| r.run_id == id).cloned(),
-            idx.active_run_id.clone(),
-        )
+        let found = idx.runs.iter().find(|r| r.run_id == id).cloned();
+        let info = found.as_ref().map(|run| {
+            let infos = build_parent_run_infos(&idx);
+            let by_id: BTreeMap<String, &crate::lineage::ParentRunInfo> = infos
+                .iter()
+                .map(|info| (info.run_id.clone(), info))
+                .collect();
+            let ancestors = crate::lineage::compute_ancestors(&run.run_id, &by_id);
+            let inherited_people: BTreeSet<String> = ancestors
+                .iter()
+                .filter_map(|aid| by_id.get(aid))
+                .flat_map(|info| info.train_person_ids.iter().cloned())
+                .collect();
+            let (expected_pose, expected_skeleton, expected_bridge) =
+                current_compat_expectations(&idx);
+            let own = by_id.get(&run.run_id).copied();
+            let compatible_now = own.is_some_and(|info| {
+                expected_pose
+                    .as_deref()
+                    .is_none_or(|e| info.pose_model_sha256.as_deref() == Some(e))
+                    && expected_skeleton
+                        .as_deref()
+                        .is_none_or(|e| info.skeleton_id.as_deref() == Some(e))
+                    && expected_bridge
+                        .as_deref()
+                        .is_none_or(|e| info.bridge_version.as_deref() == Some(e))
+            });
+            serde_json::json!({
+                "run_id": run.run_id,
+                "session_id": run.session_id,
+                "line_id": run.line_id,
+                "strategy": run.strategy,
+                "parent_run_ids": run.parent_run_ids,
+                "ancestors": ancestors.into_iter().collect::<Vec<_>>(),
+                "inherited_train_people": inherited_people.into_iter().collect::<Vec<_>>(),
+                "compatibility": {
+                    "pose_model_sha256": own.and_then(|i| i.pose_model_sha256.clone()),
+                    "skeleton_id": own.and_then(|i| i.skeleton_id.clone()),
+                    "bridge_version": own.and_then(|i| i.bridge_version.clone()),
+                    "active_pose_model_id": idx.active_pose_model_id,
+                    "expected_pose_model_sha256": expected_pose,
+                    "expected_skeleton_id": expected_skeleton,
+                    "expected_bridge_version": expected_bridge,
+                    "compatible_with_current": compatible_now,
+                },
+            })
+        });
+        (found, idx.active_run_id.clone(), info)
     };
     let Some(run) = run else {
         return json_err(StatusCode::NOT_FOUND, format!("Training run '{id}' not found."));
@@ -10392,6 +12940,7 @@ async fn get_run(State(state): State<AppState>, Path(id): Path<String>) -> Respo
         "run": run,
         "is_active": active_run_id.as_deref() == Some(id.as_str()),
         "benchmark_report": benchmark_report,
+        "lineage_info": lineage_info.unwrap_or(serde_json::Value::Null),
     }))
     .into_response()
 }
@@ -12086,6 +14635,7 @@ mod tests {
             selected_per_tag: None,
             device: None,
             accelerator: None,
+            ..Default::default()
         }
     }
 
@@ -12111,6 +14661,7 @@ mod tests {
                     config_path: &config,
                     epochs: 12,
                     device: dev,
+                    extra_args: Vec::new(),
                 });
                 assert_eq!(args[0], script.as_os_str());
                 // Exact uniform shape ending in --device <dev>.

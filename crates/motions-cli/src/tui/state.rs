@@ -11,14 +11,21 @@ use ratatui::text::Line;
 use serde_json::{Value, json};
 
 use super::actions::{
-    ActionId, ActionOutcome, ActionSpec, FieldKind, NextFormData, SettingsView, TrainView, TuiRoute,
-    TuiTab, build_cli_command, default_values, execute_action, filter_actions,
+    ActionId, ActionOutcome, ActionSpec, FieldKind, NextFormData, SettingsView, TrainView,
+    TuiRoute, TuiTab, build_cli_command, default_values, execute_action, filter_actions,
 };
 use super::logo::render_logo_lines;
 use super::theme::Theme;
 
 pub const CANONICAL_STEP_IDS: [&str; 8] = [
-    "seeing_model", "videos", "dots", "splits", "reps", "labels", "trained", "bundle",
+    "seeing_model",
+    "videos",
+    "dots",
+    "splits",
+    "reps",
+    "labels",
+    "trained",
+    "bundle",
 ];
 
 pub const LABEL_FILTER_ORDER: [(&str, &str); 7] = [
@@ -61,6 +68,9 @@ pub struct WorkspaceSnapshot {
     pub settings_schema: Vec<Value>,
     pub benchmark: Value,
     pub agent_log: Vec<Value>,
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    pub experiment_lines: Vec<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,7 +203,11 @@ pub struct ConfirmState {
 impl ConfirmState {
     pub fn new(spec: ActionSpec, values: BTreeMap<String, String>) -> Self {
         let message = confirm_message_for(&spec, &values);
-        Self { spec, values, message }
+        Self {
+            spec,
+            values,
+            message,
+        }
     }
 }
 
@@ -212,7 +226,10 @@ pub fn needs_confirm(spec: &ActionSpec, values: &BTreeMap<String, String>) -> bo
         return true;
     }
     if spec.id == ActionId::LabelCalibrate {
-        return matches!(values.get("apply").map(String::as_str), Some("true" | "1" | "yes"));
+        return matches!(
+            values.get("apply").map(String::as_str),
+            Some("true" | "1" | "yes")
+        );
     }
     false
 }
@@ -354,6 +371,10 @@ pub struct AppState {
     pub settings_schema: Vec<Value>,
     pub benchmark: Value,
     pub agent_log: Vec<Value>,
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    pub experiment_lines: Vec<Value>,
+    pub selected_line_id: String,
     pub dots_summaries: BTreeMap<String, Value>,
     pub run_reports: BTreeMap<String, Value>,
 
@@ -393,12 +414,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(
-        theme: Theme,
-        server_url: String,
-        actor: String,
-        initial_route: TuiRoute,
-    ) -> Self {
+    pub fn new(theme: Theme, server_url: String, actor: String, initial_route: TuiRoute) -> Self {
         let hero_logo = render_logo_lines(22, 7, theme.bg_shell_rgb(), theme.mode);
         let sidebar_logo = render_logo_lines(20, 6, theme.bg_shell_rgb(), theme.mode);
         let mut s = Self {
@@ -438,6 +454,10 @@ impl AppState {
             settings_schema: Vec::new(),
             benchmark: Value::Null,
             agent_log: Vec::new(),
+            session_id: None,
+            session_title: None,
+            experiment_lines: Vec::new(),
+            selected_line_id: "line_0001".to_string(),
             dots_summaries: BTreeMap::new(),
             run_reports: BTreeMap::new(),
             active_tab: initial_route.main_tab(),
@@ -513,14 +533,22 @@ impl AppState {
             TuiTab::Training => {
                 let len = TrainView::ORDER.len();
                 let cur = self.train_view.index();
-                let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+                let next = if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                };
                 self.train_view = TrainView::ORDER[next];
                 self.clamp_selections();
             }
             TuiTab::Settings => {
                 let len = SettingsView::ALL.len();
                 let cur = self.settings_view.index();
-                let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+                let next = if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                };
                 self.settings_view = SettingsView::ALL[next];
                 self.clamp_selections();
             }
@@ -575,6 +603,31 @@ impl AppState {
         })
     }
 
+    pub fn selected_line_title(&self) -> Option<String> {
+        self.experiment_lines
+            .iter()
+            .find(|l| l.get("line_id").and_then(Value::as_str) == Some(self.selected_line_id.as_str()))
+            .and_then(|l| l.get("title").and_then(Value::as_str))
+            .map(str::to_string)
+    }
+
+    pub fn cycle_selected_line(&mut self) {
+        if self.experiment_lines.is_empty() {
+            self.selected_line_id = "line_0001".to_string();
+            return;
+        }
+        let cur = self
+            .experiment_lines
+            .iter()
+            .position(|l| l.get("line_id").and_then(Value::as_str) == Some(self.selected_line_id.as_str()))
+            .unwrap_or(0);
+        let next = self.experiment_lines[(cur + 1) % self.experiment_lines.len()]
+            .get("line_id")
+            .and_then(Value::as_str)
+            .unwrap_or("line_0001");
+        self.selected_line_id = next.to_string();
+    }
+
     pub fn disputed_count(&self) -> usize {
         self.label_summary
             .get("disputed")
@@ -589,11 +642,22 @@ impl AppState {
     }
 
     pub fn available_update_tag(&self) -> Option<&str> {
-        if self.update_status.get("update_available").and_then(Value::as_bool) != Some(true) {
+        if self
+            .update_status
+            .get("update_available")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
             return None;
         }
-        let tag = self.update_status.get("latest_tag").and_then(Value::as_str)?;
-        let dismissed = self.update_status.get("dismissed_version").and_then(Value::as_str);
+        let tag = self
+            .update_status
+            .get("latest_tag")
+            .and_then(Value::as_str)?;
+        let dismissed = self
+            .update_status
+            .get("dismissed_version")
+            .and_then(Value::as_str);
         if dismissed == Some(tag) {
             None
         } else {
@@ -632,7 +696,10 @@ impl AppState {
         self.exercises = snap.exercises;
         self.runs = snap.runs;
         self.active_run_id = snap.active_run_id.or_else(|| {
-            self.health.get("active_run_id").and_then(Value::as_str).map(str::to_string)
+            self.health
+                .get("active_run_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
         });
         self.jobs = snap.jobs;
         self.testing_videos = snap.testing_videos;
@@ -645,6 +712,15 @@ impl AppState {
         self.settings_schema = snap.settings_schema;
         self.benchmark = snap.benchmark;
         self.agent_log = snap.agent_log;
+        if snap.session_id.is_some() {
+            self.session_id = snap.session_id;
+        }
+        if snap.session_title.is_some() {
+            self.session_title = snap.session_title;
+        }
+        if !snap.experiment_lines.is_empty() {
+            self.experiment_lines = snap.experiment_lines;
+        }
         self.clamp_selections();
     }
 
@@ -660,15 +736,26 @@ impl AppState {
         if out.id == ActionId::BundleVerify && out.ok {
             self.last_bundle_verify = out.detail_json.clone();
         }
-        if out.id == ActionId::UpdatePrefs && out.ok
+        if out.id == ActionId::UpdatePrefs
+            && out.ok
             && let Some(v) = out.detail_json.clone()
         {
             self.update_status = v;
         }
-        if matches!(out.id, ActionId::ExtractDots | ActionId::DotsImport | ActionId::VideosDelete | ActionId::VideosImport | ActionId::DatasetImport) {
+        if matches!(
+            out.id,
+            ActionId::ExtractDots
+                | ActionId::DotsImport
+                | ActionId::VideosDelete
+                | ActionId::VideosImport
+                | ActionId::DatasetImport
+        ) {
             self.dots_summaries.clear();
         }
-        if matches!(out.id, ActionId::TrainStart | ActionId::RunDelete) {
+        if matches!(
+            out.id,
+            ActionId::TrainStart | ActionId::RunsCombine | ActionId::RunDelete
+        ) {
             self.run_reports.clear();
         }
         if out.id == ActionId::RunGet
@@ -681,8 +768,7 @@ impl AppState {
 
         if let Some(nf) = out.next_form {
             self.form = Some(FormState::from_next(*nf));
-        } else if let (Some(title), Some(val)) = (out.viewer_title, out.detail_json)
-        {
+        } else if let (Some(title), Some(val)) = (out.viewer_title, out.detail_json) {
             self.viewer = Some(ViewerState::from_json(title, &val));
         }
         if let Some(tab) = out.switch_tab {
@@ -726,8 +812,14 @@ impl AppState {
     /// Always 8 canonical Training steps in order, merged with server `pipeline.steps`.
     pub fn all_steps(&self) -> Vec<Value> {
         let titles = [
-            "Seeing Model", "Videos", "Body Dots", "Person Splits",
-            "Rep Cards", "Rep Labels", "Train & Compare", "Load Bundle",
+            "Seeing Model",
+            "Videos",
+            "Body Dots",
+            "Person Splits",
+            "Rep Cards",
+            "Rep Labels",
+            "Train & Compare",
+            "Load Bundle",
         ];
         let server_steps = self.pipeline.get("steps").and_then(Value::as_array);
         CANONICAL_STEP_IDS
@@ -735,7 +827,8 @@ impl AppState {
             .enumerate()
             .map(|(i, id)| {
                 if let Some(st) = server_steps.and_then(|arr| {
-                    arr.iter().find(|s| s.get("id").and_then(Value::as_str) == Some(*id))
+                    arr.iter()
+                        .find(|s| s.get("id").and_then(Value::as_str) == Some(*id))
                 }) {
                     st.clone()
                 } else {
@@ -756,7 +849,9 @@ impl AppState {
     }
 
     pub fn next_action_step_id(&self) -> Option<&str> {
-        self.pipeline.pointer("/next_action/step_id").and_then(Value::as_str)
+        self.pipeline
+            .pointer("/next_action/step_id")
+            .and_then(Value::as_str)
     }
 
     /// Unified Seeing Models list merging catalog and installed models (Desktop Step 1 unified grid).
@@ -766,14 +861,22 @@ impl AppState {
             let mut item = m.clone();
             item["source"] = json!("installed");
             item["installed"] = json!(true);
-            item["active"] = json!(self.active_model_id.as_deref() == item.get("model_id").and_then(Value::as_str));
+            item["active"] = json!(
+                self.active_model_id.as_deref() == item.get("model_id").and_then(Value::as_str)
+            );
             out.push(item);
         }
         for c in &self.catalog {
             let cid = c.get("model_id").and_then(Value::as_str).unwrap_or("");
-            if out.iter().any(|m| m.get("model_id").and_then(Value::as_str) == Some(cid)) {
+            if out
+                .iter()
+                .any(|m| m.get("model_id").and_then(Value::as_str) == Some(cid))
+            {
                 // Enrich installed entry with catalog metadata (input size, download info).
-                if let Some(existing) = out.iter_mut().find(|m| m.get("model_id").and_then(Value::as_str) == Some(cid)) {
+                if let Some(existing) = out
+                    .iter_mut()
+                    .find(|m| m.get("model_id").and_then(Value::as_str) == Some(cid))
+                {
                     for k in ["input_size", "notes", "sha256"] {
                         if existing.get(k).is_none_or(|v| v.is_null()) && c.get(k).is_some() {
                             existing[k] = c[k].clone();
@@ -795,14 +898,14 @@ impl AppState {
         self.videos
             .iter()
             .filter(|v| {
-                self.step2_split_filter.as_deref().is_none_or(|s| {
-                    v.get("split").and_then(Value::as_str) == Some(s)
-                })
+                self.step2_split_filter
+                    .as_deref()
+                    .is_none_or(|s| v.get("split").and_then(Value::as_str) == Some(s))
             })
             .filter(|v| {
-                self.step2_ex_filter.as_deref().is_none_or(|e| {
-                    v.get("exercise_id").and_then(Value::as_str) == Some(e)
-                })
+                self.step2_ex_filter
+                    .as_deref()
+                    .is_none_or(|e| v.get("exercise_id").and_then(Value::as_str) == Some(e))
             })
             .collect()
     }
@@ -811,12 +914,33 @@ impl AppState {
         type PersonAcc = (BTreeSet<String>, usize, usize, BTreeSet<String>, String);
         let mut map: BTreeMap<String, PersonAcc> = BTreeMap::new();
         for v in &self.videos {
-            let pid = v.get("person_id").and_then(Value::as_str).unwrap_or("unknown").to_string();
-            let sp = v.get("split").and_then(Value::as_str).unwrap_or("train").to_string();
-            let ex = v.get("exercise_id").and_then(Value::as_str).unwrap_or("-").to_string();
-            let vid = v.get("video_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let has_dots = v.get("dot_table_path").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-            let entry = map.entry(pid).or_insert_with(|| (BTreeSet::new(), 0, 0, BTreeSet::new(), vid));
+            let pid = v
+                .get("person_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let sp = v
+                .get("split")
+                .and_then(Value::as_str)
+                .unwrap_or("train")
+                .to_string();
+            let ex = v
+                .get("exercise_id")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_string();
+            let vid = v
+                .get("video_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let has_dots = v
+                .get("dot_table_path")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let entry = map
+                .entry(pid)
+                .or_insert_with(|| (BTreeSet::new(), 0, 0, BTreeSet::new(), vid));
             entry.0.insert(sp);
             entry.1 += 1;
             if has_dots {
@@ -825,18 +949,20 @@ impl AppState {
             entry.3.insert(ex);
         }
         map.into_iter()
-            .map(|(person_id, (splits, clips, with_dots, ex_set, first_video_id))| {
-                let splits_vec: Vec<String> = splits.into_iter().collect();
-                PersonRow {
-                    leak: splits_vec.len() > 1,
-                    person_id,
-                    splits: splits_vec,
-                    clips,
-                    with_dots,
-                    exercises: ex_set.into_iter().collect(),
-                    first_video_id,
-                }
-            })
+            .map(
+                |(person_id, (splits, clips, with_dots, ex_set, first_video_id))| {
+                    let splits_vec: Vec<String> = splits.into_iter().collect();
+                    PersonRow {
+                        leak: splits_vec.len() > 1,
+                        person_id,
+                        splits: splits_vec,
+                        clips,
+                        with_dots,
+                        exercises: ex_set.into_iter().collect(),
+                        first_video_id,
+                    }
+                },
+            )
             .collect()
     }
 
@@ -844,24 +970,34 @@ impl AppState {
         self.reps
             .iter()
             .filter(|r| {
-                self.step5_split_filter.as_deref().is_none_or(|s| {
-                    r.get("split").and_then(Value::as_str) == Some(s)
-                })
+                self.step5_split_filter
+                    .as_deref()
+                    .is_none_or(|s| r.get("split").and_then(Value::as_str) == Some(s))
             })
             .filter(|r| {
-                self.step5_ex_filter.as_deref().is_none_or(|e| {
-                    r.get("exercise_id").and_then(Value::as_str) == Some(e)
-                })
+                self.step5_ex_filter
+                    .as_deref()
+                    .is_none_or(|e| r.get("exercise_id").and_then(Value::as_str) == Some(e))
             })
             .collect()
     }
 
     pub fn active_lease_map(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        if let Some(arr) = self.label_summary.get("active_leases").and_then(Value::as_array) {
+        if let Some(arr) = self
+            .label_summary
+            .get("active_leases")
+            .and_then(Value::as_array)
+        {
             for l in arr {
                 if let Some(rid) = l.get("rep_id").and_then(Value::as_str) {
-                    out.insert(rid.to_string(), l.get("model").and_then(Value::as_str).unwrap_or("").to_string());
+                    out.insert(
+                        rid.to_string(),
+                        l.get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -874,28 +1010,50 @@ impl AppState {
         let mut items = Vec::new();
         let mut by_rep: BTreeMap<&str, &Value> = BTreeMap::new();
         for l in &self.labels {
-            if let Some(rid) = l.get("rep_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+            if let Some(rid) = l
+                .get("rep_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 && !by_rep.contains_key(rid)
             {
                 by_rep.insert(rid, l);
             }
         }
         let mut matched_ids: BTreeSet<String> = BTreeSet::new();
-        let video_splits: BTreeMap<&str, &str> = self.videos.iter().filter_map(|v| {
-            Some((v.get("video_id")?.as_str()?, v.get("split")?.as_str()?))
-        }).collect();
+        let video_splits: BTreeMap<&str, &str> = self
+            .videos
+            .iter()
+            .filter_map(|v| Some((v.get("video_id")?.as_str()?, v.get("split")?.as_str()?)))
+            .collect();
 
         for card in &self.reps {
-            let Some(rid) = card.get("rep_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+            let Some(rid) = card
+                .get("rep_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
             let mut label = by_rep.get(rid).copied();
             if label.is_none() {
-                let c_start = card.pointer("/rep/start_ms").and_then(Value::as_u64).unwrap_or(0);
-                let c_end = card.pointer("/rep/end_ms").and_then(Value::as_u64).unwrap_or(0);
+                let c_start = card
+                    .pointer("/rep/start_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let c_end = card
+                    .pointer("/rep/end_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let c_vid = card.get("video_id").and_then(Value::as_str).unwrap_or("");
                 label = self.labels.iter().find(|l| {
-                    let l_rep_empty = l.get("rep_id").and_then(Value::as_str).is_none_or(|s| s.is_empty());
+                    let l_rep_empty = l
+                        .get("rep_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.is_empty());
                     let l_vid = l.get("video_id").and_then(Value::as_str).unwrap_or("");
-                    if !l_rep_empty || l_vid != c_vid { return false; }
+                    if !l_rep_empty || l_vid != c_vid {
+                        return false;
+                    }
                     let l_start = l.get("start_ms").and_then(Value::as_u64).unwrap_or(0);
                     let l_end = l.get("end_ms").and_then(Value::as_u64).unwrap_or(0);
                     l_start.max(c_start) < l_end.min(c_end)
@@ -914,11 +1072,22 @@ impl AppState {
                 .and_then(|l| l.get("quality").and_then(Value::as_str))
                 .unwrap_or("-")
                 .to_string();
-            let video_id = card.get("video_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let split = card.get("split").and_then(Value::as_str)
+            let video_id = card
+                .get("video_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let split = card
+                .get("split")
+                .and_then(Value::as_str)
                 .or_else(|| video_splits.get(video_id.as_str()).copied())
-                .unwrap_or("-").to_string();
-            let exercise_id = card.get("exercise_id").and_then(Value::as_str).unwrap_or("-").to_string();
+                .unwrap_or("-")
+                .to_string();
+            let exercise_id = card
+                .get("exercise_id")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_string();
             let segment_kind = card
                 .get("segment_kind")
                 .and_then(Value::as_str)
@@ -927,7 +1096,9 @@ impl AppState {
             items.push(LabelBrowserItem {
                 key: format!("rep:{rid}"),
                 rep_id: Some(rid.to_string()),
-                label_id: label.and_then(|l| l.get("label_id").and_then(Value::as_str)).map(str::to_string),
+                label_id: label
+                    .and_then(|l| l.get("label_id").and_then(Value::as_str))
+                    .map(str::to_string),
                 video_id,
                 exercise_id,
                 split,
@@ -935,8 +1106,14 @@ impl AppState {
                 leased: leases.contains_key(rid),
                 lease_model: leases.get(rid).cloned(),
                 quality,
-                start_ms: card.pointer("/rep/start_ms").and_then(Value::as_u64).unwrap_or(0),
-                end_ms: card.pointer("/rep/end_ms").and_then(Value::as_u64).unwrap_or(0),
+                start_ms: card
+                    .pointer("/rep/start_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                end_ms: card
+                    .pointer("/rep/end_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
                 has_label: label.is_some(),
                 label: label.cloned(),
                 card: Some(card.clone()),
@@ -949,22 +1126,50 @@ impl AppState {
             if matched_ids.contains(lid) {
                 continue;
             }
-            let rid_opt = l.get("rep_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let rid_opt = l
+                .get("rep_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let leased = rid_opt.as_ref().is_some_and(|r| leases.contains_key(r));
-            let video_id = l.get("video_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let split = video_splits.get(video_id.as_str()).copied().unwrap_or("-").to_string();
-            let exercise_id = l.get("exercise_id").and_then(Value::as_str).unwrap_or("-").to_string();
+            let video_id = l
+                .get("video_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let split = video_splits
+                .get(video_id.as_str())
+                .copied()
+                .unwrap_or("-")
+                .to_string();
+            let exercise_id = l
+                .get("exercise_id")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_string();
             items.push(LabelBrowserItem {
                 key: format!("label:{lid}"),
                 rep_id: rid_opt,
-                label_id: if lid.is_empty() { None } else { Some(lid.to_string()) },
+                label_id: if lid.is_empty() {
+                    None
+                } else {
+                    Some(lid.to_string())
+                },
                 video_id,
                 exercise_id: exercise_id.clone(),
                 split,
-                status: l.get("status").and_then(Value::as_str).unwrap_or("accepted").to_string(),
+                status: l
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("accepted")
+                    .to_string(),
                 leased,
                 lease_model: None,
-                quality: l.get("quality").and_then(Value::as_str).unwrap_or("-").to_string(),
+                quality: l
+                    .get("quality")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_string(),
                 start_ms: l.get("start_ms").and_then(Value::as_u64).unwrap_or(0),
                 end_ms: l.get("end_ms").and_then(Value::as_u64).unwrap_or(0),
                 has_label: true,
@@ -976,13 +1181,25 @@ impl AppState {
         items
     }
 
-    pub fn label_items_for_filter<'a>(all: &'a [LabelBrowserItem], filter: &str) -> Vec<&'a LabelBrowserItem> {
+    pub fn label_items_for_filter<'a>(
+        all: &'a [LabelBrowserItem],
+        filter: &str,
+    ) -> Vec<&'a LabelBrowserItem> {
         // Exact Desktop `getBrowserItemsForFilter` predicates.
         match filter {
             "all" => all.iter().collect(),
-            "leased" => all.iter().filter(|it| it.rep_id.is_some() && it.leased).collect(),
-            "pending" => all.iter().filter(|it| !it.has_label && !it.leased).collect(),
-            other => all.iter().filter(|it| it.has_label && it.status == other).collect(),
+            "leased" => all
+                .iter()
+                .filter(|it| it.rep_id.is_some() && it.leased)
+                .collect(),
+            "pending" => all
+                .iter()
+                .filter(|it| !it.has_label && !it.leased)
+                .collect(),
+            other => all
+                .iter()
+                .filter(|it| it.has_label && it.status == other)
+                .collect(),
         }
     }
 
@@ -1003,19 +1220,43 @@ impl AppState {
         by_status
             .into_iter()
             .filter(|it| {
-                self.label_ex_filter.as_deref().is_none_or(|ex| it.exercise_id == ex)
+                self.label_ex_filter
+                    .as_deref()
+                    .is_none_or(|ex| it.exercise_id == ex)
             })
             .cloned()
             .collect()
     }
 
     pub fn display_runs(&self) -> Vec<Value> {
-        let mut runs = self.runs.clone();
+        // ADR-038: the selected Experiment line scopes Step 7 Run History and
+        // Combine parent prefill, matching the HTTP `GET /api/runs?line_id=` filter.
+        let selected_line = self.selected_line_id.as_str();
+        let mut runs: Vec<Value> = if selected_line.is_empty() || selected_line == "all" {
+            self.runs.clone()
+        } else {
+            self.runs
+                .iter()
+                .filter(|r| {
+                    r.get("line_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("line_0001")
+                        == selected_line
+                })
+                .cloned()
+                .collect()
+        };
         // Pin live run first like Desktop Run History.
         runs.sort_by_key(|r| {
-            let is_live = self.active_run_id.as_deref().is_some_and(|a| r.get("run_id").and_then(Value::as_str) == Some(a))
+            let is_live = self
+                .active_run_id
+                .as_deref()
+                .is_some_and(|a| r.get("run_id").and_then(Value::as_str) == Some(a))
                 || r.get("status").and_then(Value::as_str) == Some("promoted");
-            (!is_live, -(r.get("created_at_ms").and_then(Value::as_u64).unwrap_or(0) as i128))
+            (
+                !is_live,
+                -(r.get("created_at_ms").and_then(Value::as_u64).unwrap_or(0) as i128),
+            )
         });
         runs
     }
@@ -1059,23 +1300,56 @@ impl AppState {
     }
 
     pub fn step7_gates(&self) -> Vec<GateRow> {
-        let with_dots = self.videos.iter().filter(|v| v.get("dot_table_path").and_then(Value::as_str).is_some_and(|s| !s.is_empty())).count();
+        let with_dots = self
+            .videos
+            .iter()
+            .filter(|v| {
+                v.get("dot_table_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            })
+            .count();
         let lc = self.pipeline.get("label_counts").unwrap_or(&Value::Null);
-        let train_labels = lc.get("accepted_train").and_then(Value::as_u64).unwrap_or(0);
+        let train_labels = lc
+            .get("accepted_train")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let test_labels = lc.get("accepted_test").and_then(Value::as_u64).unwrap_or(0);
-        let rec_per = self.pipeline.pointer("/split_health/summary/recordings_per_split").unwrap_or(&Value::Null);
-        let tr_clips = rec_per.get("train").and_then(Value::as_u64).unwrap_or_else(|| {
-            self.videos.iter().filter(|v| v.get("split").and_then(Value::as_str) == Some("train")).count() as u64
-        });
-        let te_clips = rec_per.get("test").and_then(Value::as_u64).unwrap_or_else(|| {
-            self.videos.iter().filter(|v| v.get("split").and_then(Value::as_str) == Some("test")).count() as u64
-        });
+        let rec_per = self
+            .pipeline
+            .pointer("/split_health/summary/recordings_per_split")
+            .unwrap_or(&Value::Null);
+        let tr_clips = rec_per
+            .get("train")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                self.videos
+                    .iter()
+                    .filter(|v| v.get("split").and_then(Value::as_str) == Some("train"))
+                    .count() as u64
+            });
+        let te_clips = rec_per
+            .get("test")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                self.videos
+                    .iter()
+                    .filter(|v| v.get("split").and_then(Value::as_str) == Some("test"))
+                    .count() as u64
+            });
         let env = self.health.get("environment").unwrap_or(&Value::Null);
-        let py_ready = env.get("python_training_ready").and_then(Value::as_bool).unwrap_or(false);
+        let py_ready = env
+            .get("python_training_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let py_sub = if py_ready {
             "PyTorch virtual environment and motions_py ready".to_string()
         } else {
-            env.get("python_issue").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("Missing Python training env").to_string()
+            env.get("python_issue")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Missing Python training env")
+                .to_string()
         };
         vec![
             GateRow {
@@ -1090,14 +1364,22 @@ impl AppState {
                 title: "Train labels",
                 sub: format!("{train_labels} accepted/gold in train ({tr_clips} train clips)"),
                 ok: train_labels > 0,
-                fix_hint: if tr_clips == 0 { "open Step 4 Splits (s)" } else { "open Step 6 Labels (l)" },
+                fix_hint: if tr_clips == 0 {
+                    "open Step 4 Splits (s)"
+                } else {
+                    "open Step 6 Labels (l)"
+                },
             },
             GateRow {
                 key: "test",
                 title: "Held-out test labels",
                 sub: format!("{test_labels} accepted/gold in test ({te_clips} test clips)"),
                 ok: test_labels > 0,
-                fix_hint: if te_clips == 0 { "open Step 4 Splits (s)" } else { "open Step 6 Labels (l)" },
+                fix_hint: if te_clips == 0 {
+                    "open Step 4 Splits (s)"
+                } else {
+                    "open Step 6 Labels (l)"
+                },
             },
             GateRow {
                 key: "python",
@@ -1111,14 +1393,39 @@ impl AppState {
 
     pub fn live_train_info(&self) -> Option<LiveTrainInfo> {
         let job = self.running_job_for_kind("train_benchmark")?;
-        let progress = job.get("progress").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0);
-        let logs: Vec<String> = job.get("logs").and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        let progress = job
+            .get("progress")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let logs: Vec<String> = job
+            .get("logs")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default();
-        let has_bench = logs.iter().any(|l| l.contains("Running 3-way + MAE benchmark")) || progress >= 0.1;
-        let has_export = logs.iter().any(|l| l.contains("Exporting ONNX shipping bundle")) || progress >= 0.78;
+        let has_bench = logs
+            .iter()
+            .any(|l| l.contains("Running 3-way + MAE benchmark"))
+            || progress >= 0.1;
+        let has_export = logs
+            .iter()
+            .any(|l| l.contains("Exporting ONNX shipping bundle"))
+            || progress >= 0.78;
         let has_final = logs.iter().any(|l| l.trim().starts_with("Promoting ")) || progress >= 0.92;
-        let stage_idx = if has_final { 3 } else if has_export { 2 } else if has_bench { 1 } else { 0 };
+        let stage_idx = if has_final {
+            3
+        } else if has_export {
+            2
+        } else if has_bench {
+            1
+        } else {
+            0
+        };
 
         let mut tags = BTreeSet::new();
         for l in &logs {
@@ -1128,26 +1435,49 @@ impl AppState {
             {
                 let head = &rest[..end];
                 let tail = rest[end + 1..].trim_start();
-                let model_ok = ["baseline_1_rust_angle_rules", "supervised_tcn", "jepa_sigreg", "mae"]
-                    .iter()
-                    .any(|p| head.starts_with(p));
+                let model_ok = [
+                    "baseline_1_rust_angle_rules",
+                    "supervised_tcn",
+                    "jepa_sigreg",
+                    "mae",
+                ]
+                .iter()
+                .any(|p| head.starts_with(p));
                 if model_ok && tail.starts_with("phase_acc=") {
                     tags.insert(head.to_string());
                 }
             }
         }
-        let done_evals = if stage_idx > 1 { 10 } else { tags.len().min(10) };
-        let non_empty: Vec<String> = logs.iter().filter(|s| !s.trim().is_empty()).cloned().collect();
+        let done_evals = if stage_idx > 1 {
+            10
+        } else {
+            tags.len().min(10)
+        };
+        let non_empty: Vec<String> = logs
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .collect();
         let tail: Vec<String> = non_empty.iter().rev().take(5).rev().cloned().collect();
-        let run_label = job.pointer("/stats/run_id").and_then(Value::as_str)
+        let run_label = job
+            .pointer("/stats/run_id")
+            .and_then(Value::as_str)
             .or_else(|| job.get("run_id").and_then(Value::as_str))
             .map(str::to_string)
             .unwrap_or_else(|| {
-                let n = self.pipeline_run().get("current_number").and_then(Value::as_u64).unwrap_or(1);
+                let n = self
+                    .pipeline_run()
+                    .get("current_number")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
                 format!("Run {n}")
             });
         Some(LiveTrainInfo {
-            job_id: job.get("job_id").and_then(Value::as_str).unwrap_or("-").to_string(),
+            job_id: job
+                .get("job_id")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_string(),
             run_label,
             progress,
             stage_idx,
@@ -1160,16 +1490,38 @@ impl AppState {
     pub fn step7_benchmark_view(&self) -> (Vec<Value>, Option<String>, String, bool) {
         match &self.step7_source_run {
             None => {
-                let rows = self.benchmark.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-                let sel = self.benchmark.get("selected_model").and_then(Value::as_str).map(str::to_string);
+                let rows = self
+                    .benchmark
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let sel = self
+                    .benchmark
+                    .get("selected_model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 (rows, sel, "Live champion report".to_string(), false)
             }
             Some(rid) => {
                 if let Some(cached) = self.run_reports.get(rid) {
-                    let report = cached.get("benchmark_report").filter(|r| !r.is_null()).unwrap_or(cached);
-                    let rows = report.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-                    let sel = report.get("selected_model").and_then(Value::as_str)
-                        .or_else(|| cached.pointer("/run/selected_model").and_then(Value::as_str))
+                    let report = cached
+                        .get("benchmark_report")
+                        .filter(|r| !r.is_null())
+                        .unwrap_or(cached);
+                    let rows = report
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let sel = report
+                        .get("selected_model")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            cached
+                                .pointer("/run/selected_model")
+                                .and_then(Value::as_str)
+                        })
                         .map(str::to_string);
                     (rows, sel, format!("{rid} snapshot"), false)
                 } else {
@@ -1186,7 +1538,10 @@ impl AppState {
                 options.push(Some(id.to_string()));
             }
         }
-        let cur_idx = options.iter().position(|o| *o == self.step7_source_run).unwrap_or(0);
+        let cur_idx = options
+            .iter()
+            .position(|o| *o == self.step7_source_run)
+            .unwrap_or(0);
         let next = options[(cur_idx + 1) % options.len()].clone();
         self.step7_source_run = next.clone();
         if let Some(rid) = next
@@ -1213,29 +1568,50 @@ impl AppState {
     pub fn detection_settings(&self) -> Vec<Value> {
         self.settings_schema
             .iter()
-            .filter(|e| e.get("key").and_then(Value::as_str).is_some_and(|k| k.starts_with("bridge.")))
+            .filter(|e| {
+                e.get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.starts_with("bridge."))
+            })
             .cloned()
             .collect()
     }
 
     pub fn training_settings_rows(&self) -> Vec<TrainingSettingRow> {
         let main_keys = [
-            "default_judging_engine", "default_train_epochs", "split_train_ratio", "split_val_ratio",
-            "split_seed", "consensus_min_votes", "label_lease_secs",
+            "default_judging_engine",
+            "default_train_epochs",
+            "split_train_ratio",
+            "split_val_ratio",
+            "split_seed",
+            "consensus_min_votes",
+            "label_lease_secs",
         ];
         let mut out = Vec::new();
         for k in main_keys {
-            if let Some(e) = self.settings_schema.iter().find(|e| e.get("key").and_then(Value::as_str) == Some(k)) {
+            if let Some(e) = self
+                .settings_schema
+                .iter()
+                .find(|e| e.get("key").and_then(Value::as_str) == Some(k))
+            {
                 out.push(TrainingSettingRow::Setting(e.clone()));
             }
         }
-        let tracker: Vec<Value> = self.settings_schema
+        let tracker: Vec<Value> = self
+            .settings_schema
             .iter()
-            .filter(|e| e.get("key").and_then(Value::as_str).is_some_and(|k| k.starts_with("tracker.")))
+            .filter(|e| {
+                e.get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.starts_with("tracker."))
+            })
             .cloned()
             .collect();
         if !tracker.is_empty() || self.settings_schema.is_empty() {
-            out.push(TrainingSettingRow::TrackerToggle { count: tracker.len(), expanded: self.show_tracker_advanced });
+            out.push(TrainingSettingRow::TrackerToggle {
+                count: tracker.len(),
+                expanded: self.show_tracker_advanced,
+            });
             if self.show_tracker_advanced {
                 for t in tracker {
                     out.push(TrainingSettingRow::Setting(t));
@@ -1246,34 +1622,141 @@ impl AppState {
     }
 
     pub fn ai_agents_action_rows(&self) -> Vec<ActionRow> {
-        let def_tr = self.mcp_meta.get("default_transport").and_then(Value::as_str).unwrap_or("stdio");
+        let def_tr = self
+            .mcp_meta
+            .get("default_transport")
+            .and_then(Value::as_str)
+            .unwrap_or("stdio");
         let mk = |id: ActionId, label: &str, sub: &str, pre: &[(&str, &str)]| ActionRow {
             id,
             label: label.to_string(),
             sub: sub.to_string(),
-            values: pre.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            values: pre
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         };
         vec![
-            mk(ActionId::McpInstall, "Connect / Repair Selected AI Agents", "Server policy; backs up configs (.motions.bak) first", &[("transport", def_tr)]),
-            mk(ActionId::McpStatus, "Inspect MCP Client Status JSON", "Full /api/mcp/clients report with health diagnostics", &[]),
-            mk(ActionId::McpConfig, "Copy / View MCP Config Snippets", "stdio and Streamable HTTP mcpServers JSON", &[]),
-            mk(ActionId::McpUninstall, "Disconnect AI Agents (MCP)", "Remove motions entries without touching other servers", &[]),
-            mk(ActionId::SetupPython, "Set Up Python Training Env", "Create/repair .venv with PyTorch + motions_py wheel", &[]),
-            mk(ActionId::AcceleratorCheck, "Try Again: Check GPU / Accelerator", "Force fresh detection and GPU self-test (no reinstall)", &[]),
-            mk(ActionId::ServiceInstall, "Enable Background Server Auto-Start", "Per-user login auto-start on server listen port", &[]),
-            mk(ActionId::ServiceUninstall, "Disable Background Server Auto-Start", "Remove login auto-start service", &[]),
-            mk(ActionId::ServiceStatus, "View Service Status", "Login auto-start mechanism & port status", &[]),
-            mk(ActionId::PathInstall, "Add motions CLI to PATH", "Per-user bin link + shell profile block", &[]),
-            mk(ActionId::PathUninstall, "Remove motions CLI from PATH", "Undo managed PATH registration", &[]),
-            mk(ActionId::UpdateStatus, "View Software Update Status", "Cached version & auto-check settings", &[]),
-            mk(ActionId::UpdateCheck, "Check for Software Updates", "Query GitHub Releases now", &[]),
-            mk(ActionId::UpdatePrefs, "Update Preferences (auto-check / dismiss)", "Toggle auto-check or dismiss version", &[]),
-            mk(ActionId::UpdateInstall, "Install Software Update", "SHA-256 verified CLI/desktop update", &[]),
-            mk(ActionId::ServerStart, "Start Local Server", "Start shared engine in background", &[]),
-            mk(ActionId::ServerRestart, "Restart Local Server", "Graceful stop + start (sync version)", &[]),
-            mk(ActionId::ServerStop, "Stop Local Server", "Graceful shutdown of HTTP server", &[]),
-            mk(ActionId::StressTest, "Run Bridge/Bundle Stress Tests", "Local Phase 5 edge-case diagnostics", &[]),
-            mk(ActionId::SettingsSchema, "View Settings Schema & Ranges", "All 32 editable keys, types, min/max, defaults", &[]),
+            mk(
+                ActionId::McpInstall,
+                "Connect / Repair Selected AI Agents",
+                "Server policy; backs up configs (.motions.bak) first",
+                &[("transport", def_tr)],
+            ),
+            mk(
+                ActionId::McpStatus,
+                "Inspect MCP Client Status JSON",
+                "Full /api/mcp/clients report with health diagnostics",
+                &[],
+            ),
+            mk(
+                ActionId::McpConfig,
+                "Copy / View MCP Config Snippets",
+                "stdio and Streamable HTTP mcpServers JSON",
+                &[],
+            ),
+            mk(
+                ActionId::McpUninstall,
+                "Disconnect AI Agents (MCP)",
+                "Remove motions entries without touching other servers",
+                &[],
+            ),
+            mk(
+                ActionId::SetupPython,
+                "Set Up Python Training Env",
+                "Create/repair .venv with PyTorch + motions_py wheel",
+                &[],
+            ),
+            mk(
+                ActionId::AcceleratorCheck,
+                "Try Again: Check GPU / Accelerator",
+                "Force fresh detection and GPU self-test (no reinstall)",
+                &[],
+            ),
+            mk(
+                ActionId::ServiceInstall,
+                "Enable Background Server Auto-Start",
+                "Per-user login auto-start on server listen port",
+                &[],
+            ),
+            mk(
+                ActionId::ServiceUninstall,
+                "Disable Background Server Auto-Start",
+                "Remove login auto-start service",
+                &[],
+            ),
+            mk(
+                ActionId::ServiceStatus,
+                "View Service Status",
+                "Login auto-start mechanism & port status",
+                &[],
+            ),
+            mk(
+                ActionId::PathInstall,
+                "Add motions CLI to PATH",
+                "Per-user bin link + shell profile block",
+                &[],
+            ),
+            mk(
+                ActionId::PathUninstall,
+                "Remove motions CLI from PATH",
+                "Undo managed PATH registration",
+                &[],
+            ),
+            mk(
+                ActionId::UpdateStatus,
+                "View Software Update Status",
+                "Cached version & auto-check settings",
+                &[],
+            ),
+            mk(
+                ActionId::UpdateCheck,
+                "Check for Software Updates",
+                "Query GitHub Releases now",
+                &[],
+            ),
+            mk(
+                ActionId::UpdatePrefs,
+                "Update Preferences (auto-check / dismiss)",
+                "Toggle auto-check or dismiss version",
+                &[],
+            ),
+            mk(
+                ActionId::UpdateInstall,
+                "Install Software Update",
+                "SHA-256 verified CLI/desktop update",
+                &[],
+            ),
+            mk(
+                ActionId::ServerStart,
+                "Start Local Server",
+                "Start shared engine in background",
+                &[],
+            ),
+            mk(
+                ActionId::ServerRestart,
+                "Restart Local Server",
+                "Graceful stop + start (sync version)",
+                &[],
+            ),
+            mk(
+                ActionId::ServerStop,
+                "Stop Local Server",
+                "Graceful shutdown of HTTP server",
+                &[],
+            ),
+            mk(
+                ActionId::StressTest,
+                "Run Bridge/Bundle Stress Tests",
+                "Local Phase 5 edge-case diagnostics",
+                &[],
+            ),
+            mk(
+                ActionId::SettingsSchema,
+                "View Settings Schema & Ranges",
+                "All 32 editable keys, types, min/max, defaults",
+                &[],
+            ),
         ]
     }
 
@@ -1282,16 +1765,49 @@ impl AppState {
             id,
             label: label.to_string(),
             sub: sub.to_string(),
-            values: pre.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            values: pre
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         };
         let cur_dir = self.settings_value_at("bundle_dir");
         vec![
-            mk(ActionId::BundleVerify, "Verify Current Bundle (v)", "Check manifest, SHA-256 checksums & smoke inference", &[]),
-            mk(ActionId::BundleLoad, "Load Bundle into Server (l)", "Load verified bundle so Testing uses trained model", &[]),
-            mk(ActionId::BundleVerify, "Verify Custom Bundle Folder…", "Verify any bundle directory path", &[("dir", cur_dir.as_str())]),
-            mk(ActionId::SettingSet, "Edit Bundle Folder Setting (bundle_dir)", "Change settings.bundle_dir (auto-reloads if changed)", &[("key", "bundle_dir"), ("value", cur_dir.as_str())]),
-            mk(ActionId::BundleBench, "Benchmark Bundle CPU Latency", "Local host pose/bridge/judging timing (motions bundle bench)", &[]),
-            mk(ActionId::SettingsReset, "Reset All Settings to Defaults", "Factory defaults for bridge, tracker, splits & training", &[]),
+            mk(
+                ActionId::BundleVerify,
+                "Verify Current Bundle (v)",
+                "Check manifest, SHA-256 checksums & smoke inference",
+                &[],
+            ),
+            mk(
+                ActionId::BundleLoad,
+                "Load Bundle into Server (l)",
+                "Load verified bundle so Testing uses trained model",
+                &[],
+            ),
+            mk(
+                ActionId::BundleVerify,
+                "Verify Custom Bundle Folder…",
+                "Verify any bundle directory path",
+                &[("dir", cur_dir.as_str())],
+            ),
+            mk(
+                ActionId::SettingSet,
+                "Edit Bundle Folder Setting (bundle_dir)",
+                "Change settings.bundle_dir (auto-reloads if changed)",
+                &[("key", "bundle_dir"), ("value", cur_dir.as_str())],
+            ),
+            mk(
+                ActionId::BundleBench,
+                "Benchmark Bundle CPU Latency",
+                "Local host pose/bridge/judging timing (motions bundle bench)",
+                &[],
+            ),
+            mk(
+                ActionId::SettingsReset,
+                "Reset All Settings to Defaults",
+                "Factory defaults for bridge, tracker, splits & training",
+                &[],
+            ),
         ]
     }
 
@@ -1392,16 +1908,23 @@ impl AppState {
                     4 => "motions splits auto --human".into(),
                     5 => "motions reps propose --human".into(),
                     6 => "motions label summary --human".into(),
-                    7 => "motions train --human".into(),
+                    7 => format!("motions train --line {}", self.selected_line_id),
                     _ => "motions bundle verify --human".into(),
                 }
             }
             TuiRoute::Train(TrainView::Step(1)) => {
                 let models = self.unified_models();
                 if let Some(m) = models.get(self.get_route_sel()) {
-                    let mid = m.get("model_id").and_then(Value::as_str).unwrap_or("movenet_lightning");
+                    let mid = m
+                        .get("model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("movenet_lightning");
                     let installed = m.get("installed").and_then(Value::as_bool).unwrap_or(false);
-                    if installed { format!("motions models use {mid}") } else { format!("motions models download {mid}") }
+                    if installed {
+                        format!("motions models use {mid}")
+                    } else {
+                        format!("motions models download {mid}")
+                    }
                 } else {
                     "motions models list --with-active --human".into()
                 }
@@ -1409,7 +1932,10 @@ impl AppState {
             TuiRoute::Train(TrainView::Step(2)) => {
                 let vids = self.filtered_videos();
                 if let Some(v) = vids.get(self.get_route_sel()) {
-                    let id = v.get("video_id").and_then(Value::as_str).unwrap_or("<video_id>");
+                    let id = v
+                        .get("video_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<video_id>");
                     format!("motions videos dots-summary {id}")
                 } else {
                     "motions videos list --human".into()
@@ -1417,7 +1943,10 @@ impl AppState {
             }
             TuiRoute::Train(TrainView::Step(3)) => {
                 if let Some(v) = self.videos.get(self.get_route_sel()) {
-                    let id = v.get("video_id").and_then(Value::as_str).unwrap_or("<video_id>");
+                    let id = v
+                        .get("video_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<video_id>");
                     format!("motions extract --video-id {id} --skip-existing")
                 } else {
                     "motions extract --skip-existing".into()
@@ -1433,7 +1962,10 @@ impl AppState {
             TuiRoute::Train(TrainView::Step(5)) => {
                 let reps = self.filtered_reps();
                 if let Some(r) = reps.get(self.get_route_sel()) {
-                    let rid = r.get("rep_id").and_then(Value::as_str).unwrap_or("<rep_id>");
+                    let rid = r
+                        .get("rep_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<rep_id>");
                     format!("motions reps inspect {rid} --include-metrics")
                 } else {
                     "motions reps list --human".into()
@@ -1443,7 +1975,14 @@ impl AppState {
                 let items = self.filtered_label_items();
                 if let Some(it) = items.get(self.get_route_sel()) {
                     if let Some(lid) = it.label_id.as_deref() {
-                        format!("motions label resolve {lid} --overall {} --status accepted", if it.quality.is_empty() || it.quality == "-" { "good" } else { &it.quality })
+                        format!(
+                            "motions label resolve {lid} --overall {} --status accepted",
+                            if it.quality.is_empty() || it.quality == "-" {
+                                "good"
+                            } else {
+                                &it.quality
+                            }
+                        )
                     } else if let Some(rid) = it.rep_id.as_deref() {
                         format!("motions reps inspect {rid} --include-metrics")
                     } else {
@@ -1456,7 +1995,10 @@ impl AppState {
             TuiRoute::Train(TrainView::Step(7)) => {
                 let runs = self.display_runs();
                 if let Some(r) = runs.get(self.get_route_sel()) {
-                    let rid = r.get("run_id").and_then(Value::as_str).unwrap_or("<run_id>");
+                    let rid = r
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<run_id>");
                     format!("motions runs get {rid}")
                 } else {
                     "motions benchmark --human".into()
@@ -1465,7 +2007,10 @@ impl AppState {
             TuiRoute::Train(TrainView::Step(_)) => {
                 let runs = self.display_runs();
                 if let Some(r) = runs.get(self.get_route_sel()) {
-                    let rid = r.get("run_id").and_then(Value::as_str).unwrap_or("<run_id>");
+                    let rid = r
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<run_id>");
                     format!("motions runs promote {rid}")
                 } else {
                     "motions bundle verify --human".into()
@@ -1473,9 +2018,16 @@ impl AppState {
             }
             TuiRoute::Testing => {
                 if let Some(v) = self.testing_videos.get(self.get_route_sel()) {
-                    let id = v.get("video_id").and_then(Value::as_str).unwrap_or("<testvid_id>");
+                    let id = v
+                        .get("video_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<testvid_id>");
                     let has_dots = v.get("dot_table_path").and_then(Value::as_str).is_some();
-                    if has_dots { format!("motions testing eval {id}") } else { format!("motions testing extract {id}") }
+                    if has_dots {
+                        format!("motions testing eval {id}")
+                    } else {
+                        format!("motions testing extract {id}")
+                    }
                 } else {
                     "motions testing list --human".into()
                 }
@@ -1491,7 +2043,10 @@ impl AppState {
             TuiRoute::Settings(SettingsView::SeeingModels) => {
                 let models = self.unified_models();
                 if let Some(m) = models.get(self.get_route_sel()) {
-                    let mid = m.get("model_id").and_then(Value::as_str).unwrap_or("movenet_lightning");
+                    let mid = m
+                        .get("model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("movenet_lightning");
                     if m.get("installed").and_then(Value::as_bool).unwrap_or(false) {
                         format!("motions models use {mid}")
                     } else {
@@ -1514,7 +2069,10 @@ impl AppState {
                 if let Some(e) = entries.get(self.get_route_sel()) {
                     let k = e.get("key").and_then(Value::as_str).unwrap_or("");
                     let v = self.settings_value_at(k);
-                    format!("motions settings set {k}={}", if v.is_empty() { "<value>" } else { &v })
+                    format!(
+                        "motions settings set {k}={}",
+                        if v.is_empty() { "<value>" } else { &v }
+                    )
                 } else {
                     "motions settings schema".into()
                 }
@@ -1525,7 +2083,10 @@ impl AppState {
                     Some(TrainingSettingRow::Setting(e)) => {
                         let k = e.get("key").and_then(Value::as_str).unwrap_or("");
                         let v = self.settings_value_at(k);
-                        format!("motions settings set {k}={}", if v.is_empty() { "<value>" } else { &v })
+                        format!(
+                            "motions settings set {k}={}",
+                            if v.is_empty() { "<value>" } else { &v }
+                        )
                     }
                     _ => "motions settings get".into(),
                 }
@@ -1533,7 +2094,10 @@ impl AppState {
             TuiRoute::Activity => {
                 let jobs = self.filtered_jobs();
                 if let Some(j) = jobs.get(self.get_route_sel()) {
-                    let id = j.get("job_id").and_then(Value::as_str).unwrap_or("<job_id>");
+                    let id = j
+                        .get("job_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<job_id>");
                     format!("motions jobs get {id} --human")
                 } else {
                     "motions jobs list --human".into()
@@ -1545,16 +2109,29 @@ impl AppState {
 
 /// Latest log line for a JobRecord (JobRecord has `logs`, not `message`).
 pub fn job_status_line(j: &Value) -> String {
-    if let Some(err) = j.get("error").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    if let Some(err) = j
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
         return err.to_string();
     }
-    if let Some(last) = j.get("logs").and_then(Value::as_array)
-        .and_then(|a| a.iter().rev().find(|l| l.as_str().is_some_and(|s| !s.trim().is_empty())))
+    if let Some(last) = j
+        .get("logs")
+        .and_then(Value::as_array)
+        .and_then(|a| {
+            a.iter()
+                .rev()
+                .find(|l| l.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
         .and_then(Value::as_str)
     {
         return last.to_string();
     }
-    j.get("message").and_then(Value::as_str).unwrap_or("").to_string()
+    j.get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Spawns the background worker thread handling HTTP calls & local helpers.
@@ -1575,16 +2152,23 @@ pub fn spawn_worker(
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::Refresh => {
                     if !autostart::is_workbench_healthy(&server_url) {
-                        if let Some((rec, _)) = autostart::discover_running_server(autostart_cfg.data_dir.as_deref()) {
+                        if let Some((rec, _)) =
+                            autostart::discover_running_server(autostart_cfg.data_dir.as_deref())
+                        {
                             server_url = rec.url;
                         } else if autostart_cfg.enabled
-                            && let Ok((url, _)) = autostart::ensure_default_server_running(8765, &autostart_cfg)
+                            && let Ok((url, _)) =
+                                autostart::ensure_default_server_running(8765, &autostart_cfg)
                         {
                             server_url = url;
                         }
                     }
                     if server_url != client.server() {
-                        client = Client::with_dynamic_autostart(&server_url, &actor, autostart_cfg.clone());
+                        client = Client::with_dynamic_autostart(
+                            &server_url,
+                            &actor,
+                            autostart_cfg.clone(),
+                        );
                     }
                     let snap = fetch_snapshot(&server_url, &actor);
                     if ev_tx.send(UiEvent::Snapshot(Box::new(snap))).is_err() {
@@ -1593,7 +2177,11 @@ pub fn spawn_worker(
                 }
                 WorkerCmd::FetchDetail(df) => {
                     if server_url != client.server() {
-                        client = Client::with_dynamic_autostart(&server_url, &actor, autostart_cfg.clone());
+                        client = Client::with_dynamic_autostart(
+                            &server_url,
+                            &actor,
+                            autostart_cfg.clone(),
+                        );
                     }
                     let res = match &df {
                         DetailFetch::DotsSummary(vid) => client.get(&format!(
@@ -1606,23 +2194,40 @@ pub fn spawn_worker(
                         )),
                     };
                     if let Ok(val) = res
-                        && ev_tx.send(UiEvent::DetailReady { kind: df, value: val }).is_err()
+                        && ev_tx
+                            .send(UiEvent::DetailReady {
+                                kind: df,
+                                value: val,
+                            })
+                            .is_err()
                     {
                         break;
                     }
                 }
                 WorkerCmd::RunAction { id, values } => {
                     if server_url != client.server() {
-                        client = Client::with_dynamic_autostart(&server_url, &actor, autostart_cfg.clone());
+                        client = Client::with_dynamic_autostart(
+                            &server_url,
+                            &actor,
+                            autostart_cfg.clone(),
+                        );
                     }
                     let outcome = execute_action(&client, &server_url, &autostart_cfg, id, &values);
                     // Pick up any new server URL returned by ServerStart/ServerRestart immediately.
-                    if let Some(new_url) = outcome.detail_json.as_ref().and_then(|d| d.get("url")).and_then(Value::as_str)
+                    if let Some(new_url) = outcome
+                        .detail_json
+                        .as_ref()
+                        .and_then(|d| d.get("url"))
+                        .and_then(Value::as_str)
                         && new_url != server_url
                         && autostart::is_workbench_healthy(new_url)
                     {
                         server_url = new_url.to_string();
-                        client = Client::with_dynamic_autostart(&server_url, &actor, autostart_cfg.clone());
+                        client = Client::with_dynamic_autostart(
+                            &server_url,
+                            &actor,
+                            autostart_cfg.clone(),
+                        );
                     }
                     let discovered = client.server();
                     if discovered != server_url && autostart::is_workbench_healthy(&discovered) {
@@ -1674,9 +2279,25 @@ fn fetch_snapshot(server_url: &str, actor: &str) -> WorkspaceSnapshot {
         "default_transport": "stdio",
         "unhealthy_count": snap.mcp_clients.iter().filter(|c| c.get("installed").and_then(Value::as_bool) == Some(true) && c.get("healthy").and_then(Value::as_bool) == Some(false)).count(),
     });
-    let port = server_url.trim_end_matches('/').rsplit(':').next().and_then(|s| s.split('/').next().unwrap_or("8765").parse::<u16>().ok()).unwrap_or(8765);
-    snap.service_status = serde_json::to_value(service::service_status(&env, &service::ServiceOptions { port, ..service::ServiceOptions::default() })).unwrap_or(Value::Null);
-    snap.path_status = serde_json::to_value(path_install::path_status(&path_install::PathEnv::current(), None)).unwrap_or(Value::Null);
+    let port = server_url
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.split('/').next().unwrap_or("8765").parse::<u16>().ok())
+        .unwrap_or(8765);
+    snap.service_status = serde_json::to_value(service::service_status(
+        &env,
+        &service::ServiceOptions {
+            port,
+            ..service::ServiceOptions::default()
+        },
+    ))
+    .unwrap_or(Value::Null);
+    snap.path_status = serde_json::to_value(path_install::path_status(
+        &path_install::PathEnv::current(),
+        None,
+    ))
+    .unwrap_or(Value::Null);
     let data_dir = autostart::default_user_data_dir();
     let (cached_upd, _) = updater::get_cached_status(&data_dir);
     snap.update_status = serde_json::to_value(cached_upd).unwrap_or(Value::Null);
@@ -1691,54 +2312,135 @@ fn fetch_snapshot(server_url: &str, actor: &str) -> WorkspaceSnapshot {
         }
         Err(err) => {
             snap.connected = false;
-            snap.error = err.to_json().get("error").and_then(Value::as_str).map(str::to_string);
+            snap.error = err
+                .to_json()
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             return snap;
         }
     }
 
     // Server-backed endpoints (identical source of truth as Desktop UI).
-    if let Ok(upd) = client.get("/api/updates/status") { snap.update_status = upd; }
+    if let Ok(upd) = client.get("/api/updates/status") {
+        snap.update_status = upd;
+    }
     if let Ok(mc) = client.get("/api/mcp/clients") {
         if let Some(arr) = mc.get("clients").and_then(Value::as_array) {
             snap.mcp_clients = arr.clone();
         }
         snap.mcp_meta = mc;
     }
-    if let Ok(st) = client.get("/api/service/status") { snap.service_status = st; }
-    if let Ok(ps) = client.get("/api/path/status") { snap.path_status = ps; }
+    if let Ok(st) = client.get("/api/service/status") {
+        snap.service_status = st;
+    }
+    if let Ok(ps) = client.get("/api/path/status") {
+        snap.path_status = ps;
+    }
 
     snap.pipeline = client.get("/api/pipeline/status").unwrap_or(Value::Null);
     if let Ok(v) = client.get_with_query("/api/videos", &[("limit", "500")]) {
         snap.videos = extract_array(&v, "videos");
     }
     if let Ok(m) = client.get_with_query("/api/models", &[("with_active", "true")]) {
-        snap.active_model_id = m.get("active_pose_model_id").and_then(Value::as_str).map(str::to_string).or(snap.active_model_id);
-        snap.models = m.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
+        snap.active_model_id = m
+            .get("active_pose_model_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or(snap.active_model_id);
+        snap.models = m
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
     }
-    snap.catalog = client.get("/api/models/catalog").ok().map(|v| extract_array(&v, "catalog")).unwrap_or_default();
-    if let Ok(r) = client.get_with_query("/api/reps", &[("compact", "true"), ("limit", "500"), ("offset", "0")]) {
+    snap.catalog = client
+        .get("/api/models/catalog")
+        .ok()
+        .map(|v| extract_array(&v, "catalog"))
+        .unwrap_or_default();
+    if let Ok(r) = client.get_with_query(
+        "/api/reps",
+        &[("compact", "true"), ("limit", "500"), ("offset", "0")],
+    ) {
         snap.reps = extract_array(&r, "reps");
     }
-    if let Ok(l) = client.get_with_query("/api/labels", &[("include_submissions", "false"), ("limit", "500"), ("offset", "0")]) {
+    if let Ok(l) = client.get_with_query(
+        "/api/labels",
+        &[
+            ("include_submissions", "false"),
+            ("limit", "500"),
+            ("offset", "0"),
+        ],
+    ) {
         snap.labels = extract_array(&l, "labels");
     }
-    snap.label_summary = client.get("/api/label-tasks/summary").unwrap_or(Value::Null);
-    snap.rubrics = client.get("/api/rubrics").ok().map(|v| extract_array(&v, "rubrics")).unwrap_or_default();
-    snap.exercises = client.get("/api/exercises").ok().map(|v| extract_array(&v, "exercises")).unwrap_or_default();
+    snap.label_summary = client
+        .get("/api/label-tasks/summary")
+        .unwrap_or(Value::Null);
+    snap.rubrics = client
+        .get("/api/rubrics")
+        .ok()
+        .map(|v| extract_array(&v, "rubrics"))
+        .unwrap_or_default();
+    snap.exercises = client
+        .get("/api/exercises")
+        .ok()
+        .map(|v| extract_array(&v, "exercises"))
+        .unwrap_or_default();
     if let Ok(r) = client.get_with_query("/api/runs", &[("limit", "50")]) {
         if let Some(aid) = r.get("active_run_id").and_then(Value::as_str) {
             snap.active_run_id = Some(aid.to_string());
         }
-        snap.runs = r.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
+        snap.runs = r
+            .get("runs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
     }
-    if let Ok(j) = client.get_with_query("/api/jobs", &[("envelope", "true"), ("limit", "50"), ("max_logs", "200")]) {
+    if let Ok(j) = client.get_with_query(
+        "/api/jobs",
+        &[("envelope", "true"), ("limit", "50"), ("max_logs", "200")],
+    ) {
         snap.jobs = extract_array(&j, "jobs");
     }
-    snap.testing_videos = client.get("/api/testing/videos").ok().map(|v| extract_array(&v, "videos")).unwrap_or_default();
+    snap.testing_videos = client
+        .get("/api/testing/videos")
+        .ok()
+        .map(|v| extract_array(&v, "videos"))
+        .unwrap_or_default();
     snap.settings = client.get("/api/settings").unwrap_or(json!({}));
-    snap.settings_schema = client.get("/api/settings/schema").ok().map(|v| extract_array(&v, "schema")).unwrap_or_default();
+    snap.settings_schema = client
+        .get("/api/settings/schema")
+        .ok()
+        .map(|v| extract_array(&v, "schema"))
+        .unwrap_or_default();
     snap.benchmark = client.get("/api/benchmark").unwrap_or(Value::Null);
-    snap.agent_log = client.get_with_query("/api/agent-log", &[("limit", "30")]).ok().map(|v| extract_array(&v, "entries")).unwrap_or_default();
+    snap.agent_log = client
+        .get_with_query("/api/agent-log", &[("limit", "30")])
+        .ok()
+        .map(|v| extract_array(&v, "entries"))
+        .unwrap_or_default();
+    snap.session_id = snap
+        .health
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| snap.pipeline.get("session_id").and_then(Value::as_str).map(str::to_string));
+    snap.session_title = snap
+        .health
+        .get("session_title")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Ok(lines) = client.get("/api/experiment-lines") {
+        snap.experiment_lines = extract_array(&lines, "lines");
+        if snap.session_id.is_none() {
+            snap.session_id = lines
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+    }
     snap
 }
 
@@ -1748,7 +2450,32 @@ mod tests {
     use crate::tui::theme::{ColorMode, Theme};
 
     fn app() -> AppState {
-        AppState::new(Theme::new(ColorMode::TrueColor), "http://127.0.0.1:8765".into(), "human:tui".into(), TuiRoute::Train(TrainView::Overview))
+        AppState::new(
+            Theme::new(ColorMode::TrueColor),
+            "http://127.0.0.1:8765".into(),
+            "human:tui".into(),
+            TuiRoute::Train(TrainView::Overview),
+        )
+    }
+
+    #[test]
+    fn display_runs_scopes_to_selected_experiment_line() {
+        let mut a = app();
+        a.runs = vec![
+            json!({"run_id": "run_0001", "line_id": "line_0001", "created_at_ms": 100}),
+            json!({"run_id": "run_0002", "line_id": "line_0002", "created_at_ms": 200}),
+            json!({"run_id": "run_0003", "line_id": "line_0002", "created_at_ms": 300}),
+        ];
+        a.selected_line_id = "line_0001".into();
+        let runs = a.display_runs();
+        let ids: Vec<&str> = runs.iter().filter_map(|r| r["run_id"].as_str()).collect();
+        assert_eq!(ids, vec!["run_0001"]);
+        a.selected_line_id = "line_0002".into();
+        let runs = a.display_runs();
+        let ids: Vec<&str> = runs.iter().filter_map(|r| r["run_id"].as_str()).collect();
+        assert_eq!(ids, vec!["run_0003", "run_0002"]);
+        a.selected_line_id = "all".into();
+        assert_eq!(a.display_runs().len(), 3);
     }
 
     #[test]
@@ -1771,7 +2498,11 @@ mod tests {
             json!({"video_id": "vid2", "split": "test"}),
         ];
 
-        let pills: std::collections::BTreeMap<&str, usize> = a.label_filter_pills().into_iter().map(|(k, _, n, _)| (k, n)).collect();
+        let pills: std::collections::BTreeMap<&str, usize> = a
+            .label_filter_pills()
+            .into_iter()
+            .map(|(k, _, n, _)| (k, n))
+            .collect();
         // vid1_r0 -> disputed, vid1_r1 -> matches manual label via overlap -> accepted, vid2_r0 -> leased
         assert_eq!(pills["all"], 3);
         assert_eq!(pills["disputed"], 1);
@@ -1782,7 +2513,10 @@ mod tests {
         a.label_status_filter = "disputed".into();
         let disp = a.filtered_label_items();
         assert_eq!(disp.len(), 1);
-        assert_eq!(disp[0].quality, "needs_work", "must read RepLabel.quality not 'overall'");
+        assert_eq!(
+            disp[0].quality, "needs_work",
+            "must read RepLabel.quality not 'overall'"
+        );
     }
 
     #[test]
@@ -1805,7 +2539,10 @@ mod tests {
         let mut a = app();
         a.models = vec![json!({"model_id": "mv1", "name": "MoveNet Lightning"})];
         a.active_model_id = Some("mv1".into());
-        a.catalog = vec![json!({"model_id": "mv1", "name": "Catalog Lightning"}), json!({"model_id": "mv2", "name": "MoveNet Thunder"})];
+        a.catalog = vec![
+            json!({"model_id": "mv1", "name": "Catalog Lightning"}),
+            json!({"model_id": "mv2", "name": "MoveNet Thunder"}),
+        ];
         let u = a.unified_models();
         assert_eq!(u.len(), 2);
         assert_eq!(u[0]["installed"], json!(true));

@@ -140,7 +140,9 @@ pub fn run_tui(
             && !app.dots_summaries.contains_key(vid)
             && requested_dots.insert(vid.to_string())
         {
-            let _ = cmd_tx.send(WorkerCmd::FetchDetail(DetailFetch::DotsSummary(vid.to_string())));
+            let _ = cmd_tx.send(WorkerCmd::FetchDetail(DetailFetch::DotsSummary(
+                vid.to_string(),
+            )));
         }
 
         if let Err(err) = terminal.draw(|f| ui::draw(f, &app)) {
@@ -175,7 +177,9 @@ fn handle_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, key: KeyEvent) {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
                 app.show_help = false;
             }
-            KeyCode::Down | KeyCode::Char('j') => app.help_scroll = app.help_scroll.saturating_add(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.help_scroll = app.help_scroll.saturating_add(1)
+            }
             KeyCode::Up | KeyCode::Char('k') => app.help_scroll = app.help_scroll.saturating_sub(1),
             KeyCode::PageDown => app.help_scroll = app.help_scroll.saturating_add(10),
             KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(10),
@@ -264,6 +268,19 @@ fn handle_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, key: KeyEvent) {
         KeyCode::Char('A') => {
             let mut m = BTreeMap::new();
             m.insert("_ctx_route".to_string(), route_context_key(app.route()));
+            m.insert(
+                "_ctx_session_id".to_string(),
+                app.session_id.clone().unwrap_or_default(),
+            );
+            m.insert(
+                "_ctx_session_title".to_string(),
+                app.session_title.clone().unwrap_or_default(),
+            );
+            m.insert("_ctx_line_id".to_string(), app.selected_line_id.clone());
+            m.insert(
+                "_ctx_line_title".to_string(),
+                app.selected_line_title().unwrap_or_default(),
+            );
             trigger_quick(app, cmd_tx, ActionId::AskAgent, m);
         }
         KeyCode::Char('o') => trigger_quick(app, cmd_tx, ActionId::OpenGui, BTreeMap::new()),
@@ -272,7 +289,10 @@ fn handle_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, key: KeyEvent) {
             if crate::open_url_in_browser(&url) {
                 app.set_toast(format!("Opened {url} in browser."), false);
             } else {
-                app.set_toast(format!("Could not open browser automatically. URL: {url}"), true);
+                app.set_toast(
+                    format!("Could not open browser automatically. URL: {url}"),
+                    true,
+                );
             }
         }
         KeyCode::Tab => {
@@ -344,7 +364,11 @@ fn handle_palette_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, key: KeyEv
             }
         }
         KeyCode::Up | KeyCode::BackTab => {
-            p.selected = if p.selected == 0 { p.matches.len().saturating_sub(1) } else { p.selected - 1 };
+            p.selected = if p.selected == 0 {
+                p.matches.len().saturating_sub(1)
+            } else {
+                p.selected - 1
+            };
         }
         KeyCode::PageDown => {
             p.selected = (p.selected + 10).min(p.matches.len().saturating_sub(1));
@@ -381,8 +405,14 @@ fn handle_form_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, key: KeyEvent
                 && closed.values.get("_ctx_leased").map(String::as_str) == Some("1")
             {
                 let mut rel_vals = BTreeMap::new();
-                rel_vals.insert("rep_id".to_string(), closed.values.get("rep_id").cloned().unwrap_or_default());
-                rel_vals.insert("model".to_string(), closed.values.get("model").cloned().unwrap_or_default());
+                rel_vals.insert(
+                    "rep_id".to_string(),
+                    closed.values.get("rep_id").cloned().unwrap_or_default(),
+                );
+                rel_vals.insert(
+                    "model".to_string(),
+                    closed.values.get("model").cloned().unwrap_or_default(),
+                );
                 dispatch_action(app, cmd_tx, ActionId::LabelRelease, rel_vals);
             }
         }
@@ -499,7 +529,10 @@ fn open_with_mode(
                 let next = if opts.iter().any(|o| o == &field.default_value) {
                     field.default_value.clone()
                 } else {
-                    opts.iter().find(|o| !o.is_empty()).cloned().unwrap_or_else(|| opts[0].clone())
+                    opts.iter()
+                        .find(|o| !o.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| opts[0].clone())
                 };
                 merged.insert(field.key.clone(), next);
             }
@@ -579,12 +612,20 @@ fn apply_live_exercise_fields(app: &AppState, spec: &mut ActionSpec) {
                     if !rubric_ids.is_empty() {
                         opts.extend(rubric_ids.iter().cloned());
                     } else {
-                        opts.extend(["squat", "glute_bridge", "bird_dog"].into_iter().map(str::to_string));
+                        opts.extend(
+                            ["squat", "glute_bridge", "bird_dog"]
+                                .into_iter()
+                                .map(str::to_string),
+                        );
                     }
                 } else if !all_ids.is_empty() {
                     opts.extend(all_ids.iter().cloned());
                 } else {
-                    opts.extend(["squat", "glute_bridge", "bird_dog"].into_iter().map(str::to_string));
+                    opts.extend(
+                        ["squat", "glute_bridge", "bird_dog"]
+                            .into_iter()
+                            .map(str::to_string),
+                    );
                 }
                 field.kind = FieldKind::Enum(opts);
             }
@@ -600,7 +641,11 @@ fn apply_live_exercise_fields(app: &AppState, spec: &mut ActionSpec) {
 
 fn open_setting_form(app: &mut AppState, key: &str) {
     let cur = app.settings_value_at(key);
-    if let Some(entry) = app.settings_schema.iter().find(|e| e.get("key").and_then(Value::as_str) == Some(key)) {
+    if let Some(entry) = app
+        .settings_schema
+        .iter()
+        .find(|e| e.get("key").and_then(Value::as_str) == Some(key))
+    {
         let (spec, values, note) = build_setting_edit_form(entry, &cur);
         let mut f = FormState::new(spec, values);
         f.note = note;
@@ -615,16 +660,29 @@ fn open_setting_form(app: &mut AppState, key: &str) {
     }
 }
 
-fn trigger_form(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, id: ActionId, prefill: BTreeMap<String, String>) {
+fn trigger_form(
+    app: &mut AppState,
+    cmd_tx: &Sender<WorkerCmd>,
+    id: ActionId,
+    prefill: BTreeMap<String, String>,
+) {
     open_with_mode(app, cmd_tx, get_action(id), prefill, OpenMode::Form);
 }
 
-fn trigger_quick(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, id: ActionId, prefill: BTreeMap<String, String>) {
+fn trigger_quick(
+    app: &mut AppState,
+    cmd_tx: &Sender<WorkerCmd>,
+    id: ActionId,
+    prefill: BTreeMap<String, String>,
+) {
     open_with_mode(app, cmd_tx, get_action(id), prefill, OpenMode::Quick);
 }
 
 fn pre(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs.iter().map(|(k, v)| (k.to_string(), (*v).to_string())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), (*v).to_string()))
+        .collect()
 }
 
 fn cycle_option(current: &Option<String>, options: &[String]) -> Option<String> {
@@ -657,10 +715,16 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                 let n = (app.current_sel() % 8) as u8 + 1;
                 app.set_route(TuiRoute::Train(TrainView::Step(n)));
             }
-            KeyCode::Char('a') => trigger_form(app, cmd_tx, ActionId::VideosImport, BTreeMap::new()),
+            KeyCode::Char('a') => {
+                trigger_form(app, cmd_tx, ActionId::VideosImport, BTreeMap::new())
+            }
             KeyCode::Char('t') => {
                 let mut m = BTreeMap::new();
-                m.insert("epochs".to_string(), app.settings_value_at("default_train_epochs"));
+                m.insert(
+                    "epochs".to_string(),
+                    app.settings_value_at("default_train_epochs"),
+                );
+                m.insert("line_id".to_string(), app.selected_line_id.clone());
                 trigger_form(app, cmd_tx, ActionId::TrainStart, m);
             }
             KeyCode::Char('n') => {
@@ -680,41 +744,87 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
             match code {
                 KeyCode::Enter | KeyCode::Char('u') => {
                     if let Some(m) = sel_model {
-                        let mid = m.get("model_id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let mid = m
+                            .get("model_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         if m.get("installed").and_then(Value::as_bool).unwrap_or(false) {
-                            trigger_quick(app, cmd_tx, ActionId::ModelUse, pre(&[("model_id", &mid)]));
+                            trigger_quick(
+                                app,
+                                cmd_tx,
+                                ActionId::ModelUse,
+                                pre(&[("model_id", &mid)]),
+                            );
                         } else {
-                            trigger_form(app, cmd_tx, ActionId::ModelDownload, pre(&[("catalog_id", &mid)]));
+                            trigger_form(
+                                app,
+                                cmd_tx,
+                                ActionId::ModelDownload,
+                                pre(&[("catalog_id", &mid)]),
+                            );
                         }
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     let cid = sel_model
-                        .and_then(|m| m.get("model_id").and_then(Value::as_str).map(str::to_string))
+                        .and_then(|m| {
+                            m.get("model_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
                         .unwrap_or_else(|| "movenet_lightning".to_string());
-                    trigger_form(app, cmd_tx, ActionId::ModelDownload, pre(&[("catalog_id", &cid)]));
+                    trigger_form(
+                        app,
+                        cmd_tx,
+                        ActionId::ModelDownload,
+                        pre(&[("catalog_id", &cid)]),
+                    );
                 }
-                KeyCode::Char('c') => trigger_form(app, cmd_tx, ActionId::ModelRegister, BTreeMap::new()),
-                KeyCode::Char('S') => trigger_form(app, cmd_tx, ActionId::Shootout, BTreeMap::new()),
+                KeyCode::Char('c') => {
+                    trigger_form(app, cmd_tx, ActionId::ModelRegister, BTreeMap::new())
+                }
+                KeyCode::Char('S') => {
+                    trigger_form(app, cmd_tx, ActionId::Shootout, BTreeMap::new())
+                }
                 _ => {}
             }
         }
         TuiRoute::Train(TrainView::Step(2)) => {
             let vids = app.filtered_videos();
             let sel = vids.get(app.current_sel()).copied().cloned();
-            let vid = sel.as_ref().and_then(|v| v.get("video_id")).and_then(Value::as_str).map(str::to_string);
+            let vid = sel
+                .as_ref()
+                .and_then(|v| v.get("video_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             match code {
-                KeyCode::Char('a') => trigger_form(app, cmd_tx, ActionId::VideosImport, BTreeMap::new()),
-                KeyCode::Char('M') => trigger_form(app, cmd_tx, ActionId::DatasetImport, BTreeMap::new()),
-                KeyCode::Char('f') => app.step2_split_filter = split_filter_cycle(&app.step2_split_filter),
+                KeyCode::Char('a') => {
+                    trigger_form(app, cmd_tx, ActionId::VideosImport, BTreeMap::new())
+                }
+                KeyCode::Char('M') => {
+                    trigger_form(app, cmd_tx, ActionId::DatasetImport, BTreeMap::new())
+                }
+                KeyCode::Char('f') => {
+                    app.step2_split_filter = split_filter_cycle(&app.step2_split_filter)
+                }
                 KeyCode::Char('F') => {
                     let opts: Vec<String> = app.exercise_list();
                     app.step2_ex_filter = cycle_option(&app.step2_ex_filter, &opts);
                 }
-                KeyCode::Char('e') => trigger_form(app, cmd_tx, ActionId::ExtractDots, vid.as_deref().map(|id| pre(&[("video_ids", id)])).unwrap_or_default()),
+                KeyCode::Char('e') => trigger_form(
+                    app,
+                    cmd_tx,
+                    ActionId::ExtractDots,
+                    vid.as_deref()
+                        .map(|id| pre(&[("video_ids", id)]))
+                        .unwrap_or_default(),
+                ),
                 KeyCode::Char('x') => {
                     let mut m = BTreeMap::new();
-                    if let Some(id) = &vid { m.insert("video_ids".into(), id.clone()); }
+                    if let Some(id) = &vid {
+                        m.insert("video_ids".into(), id.clone());
+                    }
                     m.insert("skip_existing".into(), "false".into());
                     trigger_form(app, cmd_tx, ActionId::ExtractDots, m);
                 }
@@ -726,7 +836,9 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                     ]);
                     trigger_form(app, cmd_tx, ActionId::SplitsAuto, m);
                 }
-                KeyCode::Char('L') => trigger_quick(app, cmd_tx, ActionId::SplitsLock, BTreeMap::new()),
+                KeyCode::Char('L') => {
+                    trigger_quick(app, cmd_tx, ActionId::SplitsLock, BTreeMap::new())
+                }
                 KeyCode::Char('u') => {
                     if let Some(v) = &sel {
                         open_video_edit_form(app, v);
@@ -746,12 +858,26 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
             }
         }
         TuiRoute::Train(TrainView::Step(3)) => {
-            let vid = app.videos.get(app.current_sel()).and_then(|v| v.get("video_id")).and_then(Value::as_str).map(str::to_string);
+            let vid = app
+                .videos
+                .get(app.current_sel())
+                .and_then(|v| v.get("video_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             match code {
-                KeyCode::Char('e') => trigger_form(app, cmd_tx, ActionId::ExtractDots, vid.as_deref().map(|id| pre(&[("video_ids", id)])).unwrap_or_default()),
+                KeyCode::Char('e') => trigger_form(
+                    app,
+                    cmd_tx,
+                    ActionId::ExtractDots,
+                    vid.as_deref()
+                        .map(|id| pre(&[("video_ids", id)]))
+                        .unwrap_or_default(),
+                ),
                 KeyCode::Char('x') => {
                     let mut m = BTreeMap::new();
-                    if let Some(id) = &vid { m.insert("video_ids".into(), id.clone()); }
+                    if let Some(id) = &vid {
+                        m.insert("video_ids".into(), id.clone());
+                    }
                     m.insert("skip_existing".into(), "false".into());
                     trigger_form(app, cmd_tx, ActionId::ExtractDots, m);
                 }
@@ -765,7 +891,9 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                         app,
                         cmd_tx,
                         ActionId::DotsImport,
-                        vid.as_deref().map(|id| pre(&[("video_id", id)])).unwrap_or_default(),
+                        vid.as_deref()
+                            .map(|id| pre(&[("video_id", id)]))
+                            .unwrap_or_default(),
                     );
                 }
                 KeyCode::Enter => {
@@ -788,10 +916,20 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                     ]);
                     trigger_form(app, cmd_tx, ActionId::SplitsAuto, m);
                 }
-                KeyCode::Char('L') => trigger_quick(app, cmd_tx, ActionId::SplitsLock, BTreeMap::new()),
+                KeyCode::Char('L') => {
+                    trigger_quick(app, cmd_tx, ActionId::SplitsLock, BTreeMap::new())
+                }
                 KeyCode::Enter => {
                     if let Some(p) = person {
-                        let clips: Vec<Value> = app.videos.iter().filter(|v| v.get("person_id").and_then(Value::as_str) == Some(p.person_id.as_str())).cloned().collect();
+                        let clips: Vec<Value> = app
+                            .videos
+                            .iter()
+                            .filter(|v| {
+                                v.get("person_id").and_then(Value::as_str)
+                                    == Some(p.person_id.as_str())
+                            })
+                            .cloned()
+                            .collect();
                         app.viewer = Some(ViewerState::from_json(
                             format!("Person {} — {} clip(s)", p.person_id, clips.len()),
                             &json!({ "person_id": p.person_id, "split_label": p.split_label(), "clips": clips }),
@@ -800,7 +938,14 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                 }
                 KeyCode::Char('u') => {
                     if let Some(p) = person
-                        && let Some(v) = app.videos.iter().find(|v| v.get("video_id").and_then(Value::as_str) == Some(p.first_video_id.as_str())).cloned()
+                        && let Some(v) = app
+                            .videos
+                            .iter()
+                            .find(|v| {
+                                v.get("video_id").and_then(Value::as_str)
+                                    == Some(p.first_video_id.as_str())
+                            })
+                            .cloned()
                     {
                         open_video_edit_form(app, &v);
                     }
@@ -811,12 +956,31 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
         TuiRoute::Train(TrainView::Step(5)) => {
             let reps = app.filtered_reps();
             let sel = reps.get(app.current_sel()).copied().cloned();
-            let rid = sel.as_ref().and_then(|r| r.get("rep_id")).and_then(Value::as_str).map(str::to_string);
-            let vid = sel.as_ref().and_then(|r| r.get("video_id")).and_then(Value::as_str).map(str::to_string);
+            let rid = sel
+                .as_ref()
+                .and_then(|r| r.get("rep_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let vid = sel
+                .as_ref()
+                .and_then(|r| r.get("video_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             match code {
-                KeyCode::Char('p') => trigger_form(app, cmd_tx, ActionId::RepsPropose, BTreeMap::new()),
-                KeyCode::Char('P') => trigger_form(app, cmd_tx, ActionId::RepsPropose, vid.as_deref().map(|v| pre(&[("video_id", v)])).unwrap_or_default()),
-                KeyCode::Char('f') => app.step5_split_filter = split_filter_cycle(&app.step5_split_filter),
+                KeyCode::Char('p') => {
+                    trigger_form(app, cmd_tx, ActionId::RepsPropose, BTreeMap::new())
+                }
+                KeyCode::Char('P') => trigger_form(
+                    app,
+                    cmd_tx,
+                    ActionId::RepsPropose,
+                    vid.as_deref()
+                        .map(|v| pre(&[("video_id", v)]))
+                        .unwrap_or_default(),
+                ),
+                KeyCode::Char('f') => {
+                    app.step5_split_filter = split_filter_cycle(&app.step5_split_filter)
+                }
                 KeyCode::Char('F') => {
                     let opts = app.exercise_list();
                     app.step5_ex_filter = cycle_option(&app.step5_ex_filter, &opts);
@@ -837,7 +1001,10 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                     app.label_status_filter = "all".to_string();
                     if let Some(rid_str) = rid.as_deref() {
                         let items = app.filtered_label_items();
-                        if let Some(idx) = items.iter().position(|it| it.rep_id.as_deref() == Some(rid_str)) {
+                        if let Some(idx) = items
+                            .iter()
+                            .position(|it| it.rep_id.as_deref() == Some(rid_str))
+                        {
                             app.set_route_sel(idx);
                         }
                     }
@@ -851,13 +1018,24 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
             let sel = items.get(app.current_sel()).cloned();
             match code {
                 KeyCode::Char('f') => {
-                    let keys: Vec<String> = LABEL_FILTER_ORDER.iter().map(|(k, _)| (*k).to_string()).collect();
-                    app.label_status_filter = cycle_option(&Some(app.label_status_filter.clone()), &keys).unwrap_or_else(|| "all".into());
+                    let keys: Vec<String> = LABEL_FILTER_ORDER
+                        .iter()
+                        .map(|(k, _)| (*k).to_string())
+                        .collect();
+                    app.label_status_filter =
+                        cycle_option(&Some(app.label_status_filter.clone()), &keys)
+                            .unwrap_or_else(|| "all".into());
                     app.clamp_selections();
                 }
                 KeyCode::Char('F') => {
-                    let keys: Vec<String> = LABEL_FILTER_ORDER.iter().map(|(k, _)| (*k).to_string()).collect();
-                    let cur_idx = keys.iter().position(|k| *k == app.label_status_filter).unwrap_or(0);
+                    let keys: Vec<String> = LABEL_FILTER_ORDER
+                        .iter()
+                        .map(|(k, _)| (*k).to_string())
+                        .collect();
+                    let cur_idx = keys
+                        .iter()
+                        .position(|k| *k == app.label_status_filter)
+                        .unwrap_or(0);
                     app.label_status_filter = keys[(cur_idx + keys.len() - 1) % keys.len()].clone();
                     app.clamp_selections();
                 }
@@ -869,11 +1047,29 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                 KeyCode::Enter => {
                     if let Some(it) = sel {
                         if let Some(lid) = it.label_id.as_deref() {
-                            let overall = if it.quality == "needs_work" { "needs_work" } else { "good" };
-                            let status = if it.status == "gold" { "gold" } else { "accepted" };
-                            trigger_form(app, cmd_tx, ActionId::LabelResolve, pre(&[("label_id", lid), ("overall", overall), ("status", status)]));
+                            let overall = if it.quality == "needs_work" {
+                                "needs_work"
+                            } else {
+                                "good"
+                            };
+                            let status = if it.status == "gold" {
+                                "gold"
+                            } else {
+                                "accepted"
+                            };
+                            trigger_form(
+                                app,
+                                cmd_tx,
+                                ActionId::LabelResolve,
+                                pre(&[("label_id", lid), ("overall", overall), ("status", status)]),
+                            );
                         } else if let Some(rid) = it.rep_id.as_deref() {
-                            trigger_quick(app, cmd_tx, ActionId::LabelSubmit, pre(&[("rep_id", rid), ("model", "human:tui")]));
+                            trigger_quick(
+                                app,
+                                cmd_tx,
+                                ActionId::LabelSubmit,
+                                pre(&[("rep_id", rid), ("model", "human:tui")]),
+                            );
                         }
                     } else {
                         app.set_toast("Queue empty for this filter — press n to pull from lease queue or f to show All.".into(), false);
@@ -881,7 +1077,12 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                 }
                 KeyCode::Char('n') => {
                     let ex = app.label_ex_filter.clone().unwrap_or_default();
-                    trigger_form(app, cmd_tx, ActionId::LabelNext, pre(&[("model", "human:tui"), ("exercise_id", &ex)]));
+                    trigger_form(
+                        app,
+                        cmd_tx,
+                        ActionId::LabelNext,
+                        pre(&[("model", "human:tui"), ("exercise_id", &ex)]),
+                    );
                 }
                 KeyCode::Char('m') => {
                     let mut m = BTreeMap::new();
@@ -898,37 +1099,82 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                     if let Some(rid) = sel.as_ref().and_then(|it| it.rep_id.as_deref()) {
                         trigger_quick(app, cmd_tx, ActionId::RepsInspect, pre(&[("rep_id", rid)]));
                     } else {
-                        app.set_toast("This label has no rep card to inspect (manual range label).".into(), false);
+                        app.set_toast(
+                            "This label has no rep card to inspect (manual range label).".into(),
+                            false,
+                        );
                     }
                 }
                 KeyCode::Char('x') => {
                     if let Some(rid) = sel.as_ref().and_then(|it| it.rep_id.as_deref()) {
-                        let lm = sel.as_ref().and_then(|it| it.lease_model.as_deref()).unwrap_or("");
-                        trigger_quick(app, cmd_tx, ActionId::LabelRelease, pre(&[("rep_id", rid), ("model", lm)]));
+                        let lm = sel
+                            .as_ref()
+                            .and_then(|it| it.lease_model.as_deref())
+                            .unwrap_or("");
+                        trigger_quick(
+                            app,
+                            cmd_tx,
+                            ActionId::LabelRelease,
+                            pre(&[("rep_id", rid), ("model", lm)]),
+                        );
                     } else {
-                        app.set_toast("Selected item has no rep card lease to release.".into(), false);
+                        app.set_toast(
+                            "Selected item has no rep card lease to release.".into(),
+                            false,
+                        );
                     }
                 }
-                KeyCode::Char('b') => trigger_form(app, cmd_tx, ActionId::LabelAutolabel, BTreeMap::new()),
-                KeyCode::Char('G') => trigger_form(app, cmd_tx, ActionId::LabelImportGold, BTreeMap::new()),
+                KeyCode::Char('b') => {
+                    trigger_form(app, cmd_tx, ActionId::LabelAutolabel, BTreeMap::new())
+                }
+                KeyCode::Char('G') => {
+                    trigger_form(app, cmd_tx, ActionId::LabelImportGold, BTreeMap::new())
+                }
                 KeyCode::Char('c') => {
                     let ex = app.label_ex_filter.clone().unwrap_or_default();
-                    trigger_form(app, cmd_tx, ActionId::LabelCalibrate, pre(&[("exercise_id", &ex)]));
+                    trigger_form(
+                        app,
+                        cmd_tx,
+                        ActionId::LabelCalibrate,
+                        pre(&[("exercise_id", &ex)]),
+                    );
                 }
-                KeyCode::Char('C') => trigger_quick(app, cmd_tx, ActionId::LabelCalibrationGet, BTreeMap::new()),
+                KeyCode::Char('C') => {
+                    trigger_quick(app, cmd_tx, ActionId::LabelCalibrationGet, BTreeMap::new())
+                }
                 KeyCode::Char('v') => {
-                    let ex = sel.as_ref().map(|it| it.exercise_id.as_str()).unwrap_or("squat");
-                    trigger_quick(app, cmd_tx, ActionId::RubricGet, pre(&[("exercise_id", ex)]));
+                    let ex = sel
+                        .as_ref()
+                        .map(|it| it.exercise_id.as_str())
+                        .unwrap_or("squat");
+                    trigger_quick(
+                        app,
+                        cmd_tx,
+                        ActionId::RubricGet,
+                        pre(&[("exercise_id", ex)]),
+                    );
                 }
                 KeyCode::Char('t') => {
                     let (ex, fid, enabled) = rubric_fault_prefill(app, sel.as_ref());
-                    trigger_form(app, cmd_tx, ActionId::RubricSetFault, pre(&[("exercise_id", &ex), ("fault_id", &fid), ("enabled", &enabled)]));
+                    trigger_form(
+                        app,
+                        cmd_tx,
+                        ActionId::RubricSetFault,
+                        pre(&[
+                            ("exercise_id", &ex),
+                            ("fault_id", &fid),
+                            ("enabled", &enabled),
+                        ]),
+                    );
                 }
                 KeyCode::Char('d') => {
                     if let Some(lid) = sel.as_ref().and_then(|it| it.label_id.as_deref()) {
                         trigger_quick(app, cmd_tx, ActionId::LabelDelete, pre(&[("id", lid)]));
                     } else {
-                        app.set_toast("Selected item has no saved label to delete yet.".into(), false);
+                        app.set_toast(
+                            "Selected item has no saved label to delete yet.".into(),
+                            false,
+                        );
                     }
                 }
                 _ => {}
@@ -936,16 +1182,55 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
         }
         TuiRoute::Train(TrainView::Step(7)) => {
             let runs = app.display_runs();
-            let rid = runs.get(app.current_sel()).and_then(|r| r.get("run_id")).and_then(Value::as_str).map(str::to_string);
+            let rid = runs
+                .get(app.current_sel())
+                .and_then(|r| r.get("run_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             match code {
                 KeyCode::Char('t') => {
                     let mut m = BTreeMap::new();
-                    m.insert("epochs".to_string(), app.settings_value_at("default_train_epochs"));
+                    m.insert(
+                        "epochs".to_string(),
+                        app.settings_value_at("default_train_epochs"),
+                    );
+                    m.insert("line_id".to_string(), app.selected_line_id.clone());
                     trigger_form(app, cmd_tx, ActionId::TrainStart, m);
+                }
+                KeyCode::Char('K') => {
+                    let parents = {
+                        let mut ids: Vec<String> = app
+                            .display_runs()
+                            .iter()
+                            .filter_map(|r| r.get("run_id").and_then(Value::as_str).map(str::to_string))
+                            .take(2)
+                            .collect();
+                        if let Some(cur) = rid.clone()
+                            && !ids.contains(&cur)
+                        {
+                            ids.push(cur);
+                        }
+                        ids.join(",")
+                    };
+                    let mut m = BTreeMap::new();
+                    m.insert("parent_run_ids".to_string(), parents);
+                    m.insert("line_id".to_string(), app.selected_line_id.clone());
+                    trigger_form(app, cmd_tx, ActionId::RunsCombine, m);
+                }
+                KeyCode::Char('y') => {
+                    app.cycle_selected_line();
+                    app.set_toast(
+                        format!("Selected experiment line: {}", app.selected_line_id),
+                        false,
+                    );
                 }
                 KeyCode::Char('c') => {
                     if let Some(j) = app.running_job_for_kind("train_benchmark") {
-                        let jid = j.get("job_id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let jid = j
+                            .get("job_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         trigger_quick(app, cmd_tx, ActionId::JobCancel, pre(&[("id", &jid)]));
                     } else {
                         app.set_toast("No training job is currently running.".into(), false);
@@ -977,11 +1262,20 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                         trigger_quick(app, cmd_tx, ActionId::RunDelete, pre(&[("id", id)]));
                     }
                 }
-                KeyCode::Char('v') => trigger_quick(app, cmd_tx, ActionId::BundleVerify, BTreeMap::new()),
-                KeyCode::Char('l') => trigger_quick(app, cmd_tx, ActionId::BundleLoad, BTreeMap::new()),
-                KeyCode::Char('B') => trigger_quick(app, cmd_tx, ActionId::BenchmarkGet, BTreeMap::new()),
+                KeyCode::Char('v') => {
+                    trigger_quick(app, cmd_tx, ActionId::BundleVerify, BTreeMap::new())
+                }
+                KeyCode::Char('l') => {
+                    trigger_quick(app, cmd_tx, ActionId::BundleLoad, BTreeMap::new())
+                }
+                KeyCode::Char('B') => {
+                    trigger_quick(app, cmd_tx, ActionId::BenchmarkGet, BTreeMap::new())
+                }
                 KeyCode::Char('m') => {
-                    app.viewer = Some(ViewerState::from_json("Metric Guide (Desktop Step 7 parity)".into(), &Value::String(metric_guide_text())));
+                    app.viewer = Some(ViewerState::from_json(
+                        "Metric Guide (Desktop Step 7 parity)".into(),
+                        &Value::String(metric_guide_text()),
+                    ));
                 }
                 _ => {}
             }
@@ -990,19 +1284,47 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
             // Step 8 · Load Bundle
             let runs = app.display_runs();
             let sel_run = runs.get(app.current_sel()).cloned();
-            let rid = sel_run.as_ref().and_then(|r| r.get("run_id")).and_then(Value::as_str).map(str::to_string);
-            let rdir = sel_run.as_ref().and_then(|r| r.get("bundle_dir")).and_then(Value::as_str).map(str::to_string);
+            let rid = sel_run
+                .as_ref()
+                .and_then(|r| r.get("run_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let rdir = sel_run
+                .as_ref()
+                .and_then(|r| r.get("bundle_dir"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             match code {
-                KeyCode::Char('v') => trigger_quick(app, cmd_tx, ActionId::BundleVerify, BTreeMap::new()),
-                KeyCode::Char('V') => trigger_form(app, cmd_tx, ActionId::BundleVerify, rdir.as_deref().map(|d| pre(&[("dir", d)])).unwrap_or_default()),
-                KeyCode::Char('l') => trigger_quick(app, cmd_tx, ActionId::BundleLoad, BTreeMap::new()),
-                KeyCode::Char('L') => trigger_form(app, cmd_tx, ActionId::BundleLoad, rdir.as_deref().map(|d| pre(&[("dir", d)])).unwrap_or_default()),
+                KeyCode::Char('v') => {
+                    trigger_quick(app, cmd_tx, ActionId::BundleVerify, BTreeMap::new())
+                }
+                KeyCode::Char('V') => trigger_form(
+                    app,
+                    cmd_tx,
+                    ActionId::BundleVerify,
+                    rdir.as_deref()
+                        .map(|d| pre(&[("dir", d)]))
+                        .unwrap_or_default(),
+                ),
+                KeyCode::Char('l') => {
+                    trigger_quick(app, cmd_tx, ActionId::BundleLoad, BTreeMap::new())
+                }
+                KeyCode::Char('L') => trigger_form(
+                    app,
+                    cmd_tx,
+                    ActionId::BundleLoad,
+                    rdir.as_deref()
+                        .map(|d| pre(&[("dir", d)]))
+                        .unwrap_or_default(),
+                ),
                 KeyCode::Char('p') | KeyCode::Char('P') => {
                     if let Some(id) = rid.as_deref() {
                         trigger_quick(app, cmd_tx, ActionId::RunPromote, pre(&[("id", id)]));
                     }
                 }
-                KeyCode::Char('b') => trigger_form(app, cmd_tx, ActionId::BundleBench, BTreeMap::new()),
+                KeyCode::Char('b') => {
+                    trigger_form(app, cmd_tx, ActionId::BundleBench, BTreeMap::new())
+                }
                 KeyCode::Char('t') => app.set_route(TuiRoute::Testing),
                 KeyCode::Enter => {
                     if let Some(id) = rid.as_deref() {
@@ -1016,10 +1338,18 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
         }
         TuiRoute::Testing => {
             let sel = app.testing_videos.get(app.current_sel());
-            let tid = sel.and_then(|v| v.get("video_id")).and_then(Value::as_str).map(str::to_string);
-            let has_dots = sel.and_then(|v| v.get("dot_table_path")).and_then(Value::as_str).is_some();
+            let tid = sel
+                .and_then(|v| v.get("video_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let has_dots = sel
+                .and_then(|v| v.get("dot_table_path"))
+                .and_then(Value::as_str)
+                .is_some();
             match code {
-                KeyCode::Char('a') => trigger_form(app, cmd_tx, ActionId::TestingImport, BTreeMap::new()),
+                KeyCode::Char('a') => {
+                    trigger_form(app, cmd_tx, ActionId::TestingImport, BTreeMap::new())
+                }
                 KeyCode::Char('e') => {
                     if let Some(id) = tid.as_deref() {
                         trigger_quick(app, cmd_tx, ActionId::TestingExtract, pre(&[("id", id)]));
@@ -1037,9 +1367,19 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                 KeyCode::Char('b') => {
                     if let Some(id) = tid.as_deref() {
                         if !has_dots {
-                            app.set_toast(format!("Dots not extracted for {id} yet — press e on this clip first."), false);
+                            app.set_toast(
+                                format!(
+                                    "Dots not extracted for {id} yet — press e on this clip first."
+                                ),
+                                false,
+                            );
                         } else {
-                            trigger_quick(app, cmd_tx, ActionId::TestingEval, pre(&[("id", id), ("engine", "baseline")]));
+                            trigger_quick(
+                                app,
+                                cmd_tx,
+                                ActionId::TestingEval,
+                                pre(&[("id", id), ("engine", "baseline")]),
+                            );
                         }
                     }
                 }
@@ -1055,11 +1395,30 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
             KeyCode::Enter => {
                 let rows = app.ai_agents_action_rows();
                 if let Some(r) = rows.get(app.current_sel()) {
-                    open_with_mode(app, cmd_tx, get_action(r.id), r.values.clone(), OpenMode::Form);
+                    open_with_mode(
+                        app,
+                        cmd_tx,
+                        get_action(r.id),
+                        r.values.clone(),
+                        OpenMode::Form,
+                    );
                 }
             }
-            KeyCode::Char('i') => trigger_form(app, cmd_tx, ActionId::McpInstall, pre(&[("transport", app.mcp_meta.get("default_transport").and_then(Value::as_str).unwrap_or("stdio"))])),
-            KeyCode::Char('X') => trigger_form(app, cmd_tx, ActionId::McpUninstall, BTreeMap::new()),
+            KeyCode::Char('i') => trigger_form(
+                app,
+                cmd_tx,
+                ActionId::McpInstall,
+                pre(&[(
+                    "transport",
+                    app.mcp_meta
+                        .get("default_transport")
+                        .and_then(Value::as_str)
+                        .unwrap_or("stdio"),
+                )]),
+            ),
+            KeyCode::Char('X') => {
+                trigger_form(app, cmd_tx, ActionId::McpUninstall, BTreeMap::new())
+            }
             KeyCode::Char('m') => trigger_quick(app, cmd_tx, ActionId::McpConfig, BTreeMap::new()),
             _ => {}
         },
@@ -1069,19 +1428,46 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
             match code {
                 KeyCode::Enter | KeyCode::Char('u') => {
                     if let Some(m) = sel {
-                        let mid = m.get("model_id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let mid = m
+                            .get("model_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         if m.get("installed").and_then(Value::as_bool).unwrap_or(false) {
-                            trigger_quick(app, cmd_tx, ActionId::ModelUse, pre(&[("model_id", &mid)]));
+                            trigger_quick(
+                                app,
+                                cmd_tx,
+                                ActionId::ModelUse,
+                                pre(&[("model_id", &mid)]),
+                            );
                         } else {
-                            trigger_form(app, cmd_tx, ActionId::ModelDownload, pre(&[("catalog_id", &mid)]));
+                            trigger_form(
+                                app,
+                                cmd_tx,
+                                ActionId::ModelDownload,
+                                pre(&[("catalog_id", &mid)]),
+                            );
                         }
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
-                    let cid = sel.and_then(|m| m.get("model_id").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "movenet_lightning".into());
-                    trigger_form(app, cmd_tx, ActionId::ModelDownload, pre(&[("catalog_id", &cid)]));
+                    let cid = sel
+                        .and_then(|m| {
+                            m.get("model_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "movenet_lightning".into());
+                    trigger_form(
+                        app,
+                        cmd_tx,
+                        ActionId::ModelDownload,
+                        pre(&[("catalog_id", &cid)]),
+                    );
                 }
-                KeyCode::Char('c') => trigger_form(app, cmd_tx, ActionId::ModelRegister, BTreeMap::new()),
+                KeyCode::Char('c') => {
+                    trigger_form(app, cmd_tx, ActionId::ModelRegister, BTreeMap::new())
+                }
                 _ => {}
             }
         }
@@ -1089,12 +1475,22 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
             KeyCode::Enter => {
                 let rows = app.bundle_action_rows();
                 if let Some(r) = rows.get(app.current_sel()) {
-                    open_with_mode(app, cmd_tx, get_action(r.id), r.values.clone(), OpenMode::Form);
+                    open_with_mode(
+                        app,
+                        cmd_tx,
+                        get_action(r.id),
+                        r.values.clone(),
+                        OpenMode::Form,
+                    );
                 }
             }
-            KeyCode::Char('v') => trigger_quick(app, cmd_tx, ActionId::BundleVerify, BTreeMap::new()),
+            KeyCode::Char('v') => {
+                trigger_quick(app, cmd_tx, ActionId::BundleVerify, BTreeMap::new())
+            }
             KeyCode::Char('l') => trigger_quick(app, cmd_tx, ActionId::BundleLoad, BTreeMap::new()),
-            KeyCode::Char('R') => trigger_quick(app, cmd_tx, ActionId::SettingsReset, BTreeMap::new()),
+            KeyCode::Char('R') => {
+                trigger_quick(app, cmd_tx, ActionId::SettingsReset, BTreeMap::new())
+            }
             _ => {}
         },
         TuiRoute::Settings(SettingsView::Detection) => match code {
@@ -1105,31 +1501,37 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                     open_setting_form(app, k);
                 }
             }
-            KeyCode::Char('s') => trigger_quick(app, cmd_tx, ActionId::SettingsSchema, BTreeMap::new()),
-            KeyCode::Char('R') => trigger_quick(app, cmd_tx, ActionId::SettingsReset, BTreeMap::new()),
+            KeyCode::Char('s') => {
+                trigger_quick(app, cmd_tx, ActionId::SettingsSchema, BTreeMap::new())
+            }
+            KeyCode::Char('R') => {
+                trigger_quick(app, cmd_tx, ActionId::SettingsReset, BTreeMap::new())
+            }
             _ => {}
         },
         TuiRoute::Settings(SettingsView::Training) => match code {
-            KeyCode::Enter => {
-                match app.training_settings_rows().get(app.current_sel()) {
-                    Some(state::TrainingSettingRow::Setting(e)) => {
-                        if let Some(k) = e.get("key").and_then(Value::as_str) {
-                            open_setting_form(app, k);
-                        }
+            KeyCode::Enter => match app.training_settings_rows().get(app.current_sel()) {
+                Some(state::TrainingSettingRow::Setting(e)) => {
+                    if let Some(k) = e.get("key").and_then(Value::as_str) {
+                        open_setting_form(app, k);
                     }
-                    Some(state::TrainingSettingRow::TrackerToggle { .. }) => {
-                        app.show_tracker_advanced = !app.show_tracker_advanced;
-                        app.clamp_selections();
-                    }
-                    None => {}
                 }
-            }
+                Some(state::TrainingSettingRow::TrackerToggle { .. }) => {
+                    app.show_tracker_advanced = !app.show_tracker_advanced;
+                    app.clamp_selections();
+                }
+                None => {}
+            },
             KeyCode::Char('z') => {
                 app.show_tracker_advanced = !app.show_tracker_advanced;
                 app.clamp_selections();
             }
-            KeyCode::Char('s') => trigger_quick(app, cmd_tx, ActionId::SettingsSchema, BTreeMap::new()),
-            KeyCode::Char('R') => trigger_quick(app, cmd_tx, ActionId::SettingsReset, BTreeMap::new()),
+            KeyCode::Char('s') => {
+                trigger_quick(app, cmd_tx, ActionId::SettingsSchema, BTreeMap::new())
+            }
+            KeyCode::Char('R') => {
+                trigger_quick(app, cmd_tx, ActionId::SettingsReset, BTreeMap::new())
+            }
             _ => {}
         },
         TuiRoute::Activity => {
@@ -1149,7 +1551,10 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                         if matches!(st, "queued" | "running") {
                             trigger_quick(app, cmd_tx, ActionId::JobCancel, pre(&[("id", id)]));
                         } else {
-                            app.set_toast(format!("Job {id} is already {st} — nothing to cancel."), false);
+                            app.set_toast(
+                                format!("Job {id} is already {st} — nothing to cancel."),
+                                false,
+                            );
                         }
                     }
                 }
@@ -1163,7 +1568,9 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
                     .to_string();
                     app.clamp_selections();
                 }
-                KeyCode::Char('v') => trigger_quick(app, cmd_tx, ActionId::AgentLog, pre(&[("limit", "100")])),
+                KeyCode::Char('v') => {
+                    trigger_quick(app, cmd_tx, ActionId::AgentLog, pre(&[("limit", "100")]))
+                }
                 _ => {}
             }
         }
@@ -1172,7 +1579,15 @@ fn handle_tab_action_key(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, code: K
 
 fn open_video_edit_form(app: &mut AppState, v: &Value) {
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let is_ref = if v.get("is_reference").and_then(Value::as_bool).unwrap_or(false) { "true" } else { "false" };
+    let is_ref = if v
+        .get("is_reference")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "true"
+    } else {
+        "false"
+    };
     let comm = match v.get("commercial_ok").and_then(Value::as_bool) {
         Some(true) => "true",
         Some(false) => "false",
@@ -1194,27 +1609,50 @@ fn open_video_edit_form(app: &mut AppState, v: &Value) {
     app.form = Some(f);
 }
 
-fn rubric_fault_prefill(app: &AppState, sel: Option<&state::LabelBrowserItem>) -> (String, String, String) {
-    let ex = sel.map(|it| it.exercise_id.as_str()).unwrap_or("squat").to_string();
-    let rubric = app.rubrics.iter().find(|r| r.get("exercise_id").and_then(Value::as_str) == Some(ex.as_str()));
+fn rubric_fault_prefill(
+    app: &AppState,
+    sel: Option<&state::LabelBrowserItem>,
+) -> (String, String, String) {
+    let ex = sel
+        .map(|it| it.exercise_id.as_str())
+        .unwrap_or("squat")
+        .to_string();
+    let rubric = app
+        .rubrics
+        .iter()
+        .find(|r| r.get("exercise_id").and_then(Value::as_str) == Some(ex.as_str()));
     if let Some(lbl) = sel.and_then(|it| it.label.as_ref())
         && let Some(verdicts) = lbl.get("fault_verdicts").and_then(Value::as_array)
-        && let Some(first) = verdicts.iter().find(|v| v.get("verdict").and_then(Value::as_str) != Some("no"))
-        .or_else(|| verdicts.first())
+        && let Some(first) = verdicts
+            .iter()
+            .find(|v| v.get("verdict").and_then(Value::as_str) != Some("no"))
+            .or_else(|| verdicts.first())
         && let Some(fid) = first.get("fault_id").and_then(Value::as_str)
     {
         let cur = rubric
             .and_then(|r| r.get("faults").and_then(Value::as_array))
-            .and_then(|fs| fs.iter().find(|f| f.get("id").and_then(Value::as_str) == Some(fid)))
+            .and_then(|fs| {
+                fs.iter()
+                    .find(|f| f.get("id").and_then(Value::as_str) == Some(fid))
+            })
             .and_then(|f| f.get("auto_label_enabled").and_then(Value::as_bool))
             .unwrap_or(true);
         return (ex, fid.to_string(), (!cur).to_string());
     }
     if let Some(fs) = rubric.and_then(|r| r.get("faults").and_then(Value::as_array))
-        && let Some(f) = fs.iter().find(|f| f.get("decided_by").and_then(Value::as_str) == Some("llm"))
+        && let Some(f) = fs
+            .iter()
+            .find(|f| f.get("decided_by").and_then(Value::as_str) == Some("llm"))
     {
-        let fid = f.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-        let cur = f.get("auto_label_enabled").and_then(Value::as_bool).unwrap_or(true);
+        let fid = f
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cur = f
+            .get("auto_label_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         return (ex, fid, (!cur).to_string());
     }
     (ex, "knee_valgus".to_string(), "true".to_string())
@@ -1234,7 +1672,8 @@ fn metric_guide_text() -> String {
      • Scores are measured on the locked held-out person-level test split. `train_start`\n\
        permanently locks the test split once pre-flight gates pass.\n\n\
      • Promotion rule: a new run automatically replaces live bundle/ in Testing ONLY\n\
-       when it beats or ties the live champion's combined_score (or Force Promote is on).\n".to_string()
+       when it beats or ties the live champion's combined_score (or Force Promote is on).\n"
+        .to_string()
 }
 
 fn dispatch_action(
@@ -1262,14 +1701,35 @@ mod tests {
         );
         let (tx, _rx) = std::sync::mpsc::channel::<WorkerCmd>();
         let del_spec = get_action(ActionId::VideosDelete);
-        open_with_mode(&mut app, &tx, del_spec, pre(&[("id", "vid_1")]), OpenMode::Quick);
-        assert!(app.form.is_none(), "quick mode must skip form when id prefilled");
-        assert!(app.confirm.is_some(), "destructive action must open confirm modal instead");
+        open_with_mode(
+            &mut app,
+            &tx,
+            del_spec,
+            pre(&[("id", "vid_1")]),
+            OpenMode::Quick,
+        );
+        assert!(
+            app.form.is_none(),
+            "quick mode must skip form when id prefilled"
+        );
+        assert!(
+            app.confirm.is_some(),
+            "destructive action must open confirm modal instead"
+        );
 
         app.confirm = None;
         let up_spec = get_action(ActionId::VideosUpdate);
-        open_with_mode(&mut app, &tx, up_spec, pre(&[("id", "vid_1")]), OpenMode::Quick);
-        assert!(app.form.is_none(), "blank optional fields should dispatch unchanged rather than open form");
+        open_with_mode(
+            &mut app,
+            &tx,
+            up_spec,
+            pre(&[("id", "vid_1")]),
+            OpenMode::Quick,
+        );
+        assert!(
+            app.form.is_none(),
+            "blank optional fields should dispatch unchanged rather than open form"
+        );
     }
 
     #[test]
@@ -1287,21 +1747,46 @@ mod tests {
         app.videos = vec![serde_json::json!({"exercise_id": "plank"})];
         let (tx, _rx) = std::sync::mpsc::channel::<WorkerCmd>();
 
-        open_with_mode(&mut app, &tx, get_action(ActionId::RubricGet), BTreeMap::new(), OpenMode::Form);
+        open_with_mode(
+            &mut app,
+            &tx,
+            get_action(ActionId::RubricGet),
+            BTreeMap::new(),
+            OpenMode::Form,
+        );
         let form = app.form.as_ref().expect("rubric get form");
-        let ex_field = form.spec.fields.iter().find(|f| f.key == "exercise_id").unwrap();
+        let ex_field = form
+            .spec
+            .fields
+            .iter()
+            .find(|f| f.key == "exercise_id")
+            .unwrap();
         match &ex_field.kind {
             FieldKind::Enum(opts) => {
                 assert!(opts.contains(&"squat".to_string()));
                 assert!(opts.contains(&"custom_lunge".to_string()));
-                assert!(!opts.contains(&"plank".to_string()), "rubric enum excludes non-rubric clip exercise");
+                assert!(
+                    !opts.contains(&"plank".to_string()),
+                    "rubric enum excludes non-rubric clip exercise"
+                );
             }
             _ => panic!("expected Enum field for RubricGet"),
         }
 
-        open_with_mode(&mut app, &tx, get_action(ActionId::LabelNext), BTreeMap::new(), OpenMode::Form);
+        open_with_mode(
+            &mut app,
+            &tx,
+            get_action(ActionId::LabelNext),
+            BTreeMap::new(),
+            OpenMode::Form,
+        );
         let form = app.form.as_ref().expect("label next form");
-        let ex_field = form.spec.fields.iter().find(|f| f.key == "exercise_id").unwrap();
+        let ex_field = form
+            .spec
+            .fields
+            .iter()
+            .find(|f| f.key == "exercise_id")
+            .unwrap();
         match &ex_field.kind {
             FieldKind::Enum(opts) => {
                 assert!(opts.contains(&String::new()));
@@ -1311,11 +1796,28 @@ mod tests {
             _ => panic!("expected Enum filter for LabelNext"),
         }
 
-        open_with_mode(&mut app, &tx, get_action(ActionId::LabelCreate), BTreeMap::new(), OpenMode::Form);
+        open_with_mode(
+            &mut app,
+            &tx,
+            get_action(ActionId::LabelCreate),
+            BTreeMap::new(),
+            OpenMode::Form,
+        );
         let form = app.form.as_ref().expect("label create form");
-        assert!(!form.note.is_empty(), "LabelCreate shows rubric-optional note");
-        let ex_field = form.spec.fields.iter().find(|f| f.key == "exercise_id").unwrap();
-        assert!(matches!(ex_field.kind, FieldKind::Text), "manual exercise_id allows custom text");
+        assert!(
+            !form.note.is_empty(),
+            "LabelCreate shows rubric-optional note"
+        );
+        let ex_field = form
+            .spec
+            .fields
+            .iter()
+            .find(|f| f.key == "exercise_id")
+            .unwrap();
+        assert!(
+            matches!(ex_field.kind, FieldKind::Text),
+            "manual exercise_id allows custom text"
+        );
     }
 
     #[test]
@@ -1330,7 +1832,10 @@ mod tests {
 
     #[test]
     fn invalid_tui_tab_name_returns_usage_error_without_tty() {
-        assert_eq!(run_tui(None, None, true, Some("definitely_not_a_tab".into())), 2);
+        assert_eq!(
+            run_tui(None, None, true, Some("definitely_not_a_tab".into())),
+            2
+        );
     }
 
     #[test]

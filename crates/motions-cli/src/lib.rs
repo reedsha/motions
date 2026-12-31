@@ -45,6 +45,16 @@ pub struct Cli {
     /// Print readable tables/summaries instead of raw JSON (for interactive human use).
     #[arg(long, global = true, default_value_t = false)]
     pub human: bool,
+    /// Target Training session by ID (e.g. `session_0002`). Resolves the session's
+    /// data directory from the catalog (`sessions.json`) so server.json discovery and
+    /// auto-start use that session's engine. Ignored when `--server` is explicit.
+    #[arg(long, global = true)]
+    pub session: Option<String>,
+    /// Explicit persistent data directory (catalog root for `--session` lookup, or the
+    /// session data directory itself; also MOTIONS_DATA_DIR). Subcommand-level
+    /// `--data-dir` flags (serve/mcp/ui/server/…) still take precedence for those commands.
+    #[arg(long, global = true)]
+    pub data_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -52,9 +62,23 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Show pipeline steps and the exact next command to run.
-    Status,
+    Status {
+        /// Scope status output to one experiment line (`?line_id=` on /api/pipeline/status).
+        #[arg(long)]
+        line: Option<String>,
+    },
     /// Show workbench server health.
     Health,
+    /// Manage Training sessions (list, create, inspect, update, or open one).
+    Sessions {
+        #[command(subcommand)]
+        command: SessionsCommand,
+    },
+    /// Manage experiment lines inside the connected Training session.
+    Lines {
+        #[command(subcommand)]
+        command: LinesCommand,
+    },
     /// Show the full project index.
     Index,
     /// Import, list, or update videos.
@@ -118,12 +142,24 @@ pub enum Command {
         /// Acknowledge reusing the locked-test evaluation budget if exhausted.
         #[arg(long)]
         acknowledge_test_reuse: bool,
+        /// Experiment line to train in (forwarded as `line_id`).
+        #[arg(long)]
+        line: Option<String>,
+        /// Run strategy (`from_scratch` default, or `continue` from parent runs).
+        #[arg(long, value_parser = ["from_scratch", "continue"])]
+        strategy: Option<String>,
+        /// Parent run ID (`continue` strategy). Repeat the flag for multiple parents.
+        #[arg(long = "parent-run", value_delimiter = ',')]
+        parent_run: Vec<String>,
+        /// Why this run is being trained (forwarded as `rationale`).
+        #[arg(long)]
+        rationale: Option<String>,
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
-    /// Inspect, promote/roll back, or delete versioned training runs.
+    /// Inspect, promote/roll back, delete, or combine versioned training runs.
     Runs {
         #[command(subcommand)]
         command: RunsCommand,
@@ -697,14 +733,18 @@ pub enum JobsCommand {
         #[arg(long)]
         envelope: bool,
     },
-    Get { id: String },
+    Get {
+        id: String,
+    },
     Wait {
         id: String,
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
     /// Cancel a queued or running background job cleanly.
-    Cancel { id: String },
+    Cancel {
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -722,7 +762,9 @@ pub enum ModelsCommand {
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
-    Use { model_id: String },
+    Use {
+        model_id: String,
+    },
     Register {
         #[arg(long)]
         model_id: String,
@@ -791,7 +833,9 @@ pub enum LabelsCommand {
         #[arg(long)]
         set: Option<String>,
     },
-    Delete { id: String },
+    Delete {
+        id: String,
+    },
     /// Record a clinician rep label via POST /api/labels (`--person-id` and `--exercise-id` auto-fill from `--video-id` when omitted).
     Create {
         #[arg(long)]
@@ -1142,6 +1186,115 @@ pub enum LabelCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum SessionsCommand {
+    /// List all Training sessions (GET /api/training-sessions).
+    List,
+    /// Create a genuinely empty Training session (POST /api/training-sessions).
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Show one Training session by ID (GET /api/training-sessions/{id}).
+    Get { session_id: String },
+    /// Show the full agent context for one Training session (GET /api/training-sessions/{id}/context).
+    Context { session_id: String },
+    /// Rename, archive/unarchive, or annotate a Training session (PATCH /api/training-sessions/{id}).
+    Update {
+        session_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, value_parser = ["active", "archived"])]
+        status: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Print launch info for opening a session (POST /api/training-sessions/{id}/open-info).
+    /// Reports `safe_to_...` flags and `serve_cmd`; never kills a session with active jobs.
+    Open { session_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LinesCommand {
+    /// List experiment lines in the connected session (GET /api/experiment-lines).
+    List {
+        #[arg(long, value_parser = ["active", "paused", "completed", "archived"])]
+        status: Option<String>,
+    },
+    /// Create a blank or forked experiment line (POST /api/experiment-lines).
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        goal: Option<String>,
+        /// Base (parent) run ID to fork from. Repeat the flag for multiple parents.
+        #[arg(long = "base-run", value_delimiter = ',')]
+        base_run: Vec<String>,
+        /// How the line's data scope relates to the session (`follow_session` or `pinned`).
+        #[arg(long, value_parser = ["follow_session", "pinned"])]
+        data_mode: Option<String>,
+        /// Initial data scope as JSON (or @file), matching MCP `experiment_lines_create`.
+        #[arg(long)]
+        data_scope: Option<String>,
+        /// Initial training recipe as JSON (or @file), matching MCP `experiment_lines_create`.
+        #[arg(long)]
+        recipe: Option<String>,
+        /// Initial working-brief summary for the line.
+        #[arg(long)]
+        working_brief: Option<String>,
+        /// Initial next-action text for the working brief.
+        #[arg(long)]
+        next_action: Option<String>,
+        /// Recorded as the initial decision-log entry when non-empty.
+        #[arg(long)]
+        rationale: Option<String>,
+    },
+    /// Show one experiment line by ID (GET /api/experiment-lines/{id}).
+    Get { line_id: String },
+    /// Show the full agent context for one line (GET /api/experiment-lines/{id}/context).
+    Context { line_id: String },
+    /// Edit a line's title/goal/status/outcome, brief, or append a decision (PATCH /api/experiment-lines/{id}).
+    Update {
+        line_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long, value_parser = ["active", "paused", "completed", "archived"])]
+        status: Option<String>,
+        #[arg(long, value_parser = ["promoted", "rejected", "inconclusive", "superseded"])]
+        outcome: Option<String>,
+        /// Clear the recorded outcome (conflicts with --outcome).
+        #[arg(long, conflicts_with = "outcome")]
+        clear_outcome: bool,
+        /// Working-brief summary text.
+        #[arg(long)]
+        working_brief: Option<String>,
+        /// Working-brief next-action text.
+        #[arg(long)]
+        next_action: Option<String>,
+        /// Data scope as JSON (or @file), matching MCP `experiment_lines_update`.
+        #[arg(long)]
+        data_scope: Option<String>,
+        /// Training recipe as JSON (or @file), matching MCP `experiment_lines_update`.
+        #[arg(long)]
+        recipe: Option<String>,
+        /// Append a decision-log entry with this rationale.
+        #[arg(long)]
+        rationale: Option<String>,
+        /// Evidence run ID for the decision entry. Repeatable.
+        #[arg(long = "evidence-run", value_delimiter = ',')]
+        evidence_run: Vec<String>,
+        /// Strategy recorded on the decision entry.
+        #[arg(long)]
+        strategy: Option<String>,
+    },
+    /// Delete an empty experiment line (DELETE /api/experiment-lines/{id}).
+    Delete { line_id: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum RunsCommand {
     /// List versioned training runs newest-first.
     List {
@@ -1149,6 +1302,12 @@ pub enum RunsCommand {
         limit: Option<usize>,
         #[arg(long)]
         offset: Option<usize>,
+        /// Only list runs in this experiment line (`line_id` query param).
+        #[arg(long)]
+        line: Option<String>,
+        /// Only list runs with this strategy (`strategy` query param).
+        #[arg(long)]
+        strategy: Option<String>,
     },
     /// Show details and full benchmark report for one saved run.
     Get { id: String },
@@ -1172,6 +1331,44 @@ pub enum RunsCommand {
     Promote { id: String },
     /// Delete a non-active archived training run from disk.
     Delete { id: String },
+    /// Combine 2+ parent runs via ensemble, weight averaging, or distillation
+    /// (POST /api/jobs/combine-runs).
+    Combine {
+        /// Combine strategy.
+        #[arg(long, required = true, value_parser = ["ensemble", "weight_average", "distill"])]
+        strategy: String,
+        /// Parent run ID. Repeat the flag (2+ parents required).
+        #[arg(long = "parent-run", required = true, value_delimiter = ',')]
+        parent_run: Vec<String>,
+        /// Experiment line the combined run should land in (forwarded as `line_id`).
+        #[arg(long)]
+        line: Option<String>,
+        /// Optional combine configuration JSON or `@path.json`.
+        #[arg(long)]
+        config: Option<String>,
+        #[arg(long)]
+        epochs: Option<u32>,
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Training device (`auto`, `cpu`, `cuda`, or `mps`).
+        #[arg(long, value_parser = ["auto", "cpu", "cuda", "mps"])]
+        device: Option<String>,
+        /// Why these parents are being combined (forwarded as `rationale`).
+        #[arg(long)]
+        rationale: Option<String>,
+        /// Promote the combined snapshot to live bundle/ even if its locked-test score is lower.
+        #[arg(long)]
+        force_promote: bool,
+        /// Acknowledge reusing the locked-test evaluation budget if exhausted.
+        #[arg(long)]
+        acknowledge_test_reuse: bool,
+        /// Wait for the combine job to finish and print the final job record.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait when --wait is set.
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1266,6 +1463,24 @@ where
                 println!();
                 return 2;
             };
+            // `--session <id>` is ignored when an explicit `--server` URL wins,
+            // and never applies to serve/tui/mcp-setup subcommands themselves.
+            let session_ignored = cli.server.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || matches!(
+                    cmd,
+                    Command::Serve { .. } | Command::Tui { .. } | Command::Mcp { .. }
+                );
+            if !session_ignored
+                && let Some(id) = cli
+                    .session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && let Err((class, out)) = resolve_session_target(id, cli.data_dir.as_deref())
+            {
+                print_output(&command_hint(cmd), class, &out, human_mode);
+                return exit_code(class);
+            }
             match cmd {
                 Command::Mcp { action: None, .. } => return run_mcp_command(cli),
                 Command::Serve { .. } => return run_serve_command(cli),
@@ -1297,53 +1512,182 @@ where
 
 fn command_hint(cmd: &Command) -> String {
     match cmd {
-        Command::Status => "status",
+        Command::Status { .. } => "status",
         Command::Health => "health",
-        Command::Videos { command: VideosCommand::List { .. } } => "videos list",
-        Command::Testing { command: TestingCommand::List } => "testing list",
-        Command::Testing { command: TestingCommand::Eval { .. } } => "testing eval",
-        Command::Testing { command: TestingCommand::Extract { .. } } => "testing extract",
-        Command::Models { command: ModelsCommand::List { .. } } => "models list",
-        Command::Models { command: ModelsCommand::Catalog } => "models catalog",
-        Command::Models { command: ModelsCommand::Download { .. } } => "models download",
-        Command::Jobs { command: JobsCommand::List { .. } } => "jobs list",
-        Command::Jobs { command: JobsCommand::Get { .. } } => "jobs get",
+        Command::Sessions {
+            command: SessionsCommand::List,
+        } => "sessions list",
+        Command::Sessions {
+            command: SessionsCommand::Create { .. },
+        } => "sessions create",
+        Command::Sessions {
+            command: SessionsCommand::Get { .. },
+        } => "sessions get",
+        Command::Sessions {
+            command: SessionsCommand::Context { .. },
+        } => "sessions context",
+        Command::Sessions {
+            command: SessionsCommand::Update { .. },
+        } => "sessions update",
+        Command::Sessions {
+            command: SessionsCommand::Open { .. },
+        } => "sessions open",
+        Command::Lines {
+            command: LinesCommand::List { .. },
+        } => "lines list",
+        Command::Lines {
+            command: LinesCommand::Create { .. },
+        } => "lines create",
+        Command::Lines {
+            command: LinesCommand::Get { .. },
+        } => "lines get",
+        Command::Lines {
+            command: LinesCommand::Context { .. },
+        } => "lines context",
+        Command::Lines {
+            command: LinesCommand::Update { .. },
+        } => "lines update",
+        Command::Lines {
+            command: LinesCommand::Delete { .. },
+        } => "lines delete",
+        Command::Videos {
+            command: VideosCommand::List { .. },
+        } => "videos list",
+        Command::Testing {
+            command: TestingCommand::List,
+        } => "testing list",
+        Command::Testing {
+            command: TestingCommand::Eval { .. },
+        } => "testing eval",
+        Command::Testing {
+            command: TestingCommand::Extract { .. },
+        } => "testing extract",
+        Command::Models {
+            command: ModelsCommand::List { .. },
+        } => "models list",
+        Command::Models {
+            command: ModelsCommand::Catalog,
+        } => "models catalog",
+        Command::Models {
+            command: ModelsCommand::Download { .. },
+        } => "models download",
+        Command::Jobs {
+            command: JobsCommand::List { .. },
+        } => "jobs list",
+        Command::Jobs {
+            command: JobsCommand::Get { .. },
+        } => "jobs get",
         Command::Extract { .. } => "extract",
-        Command::Reps { command: RepsCommand::Propose { .. } } => "reps propose",
-        Command::Reps { command: RepsCommand::List { .. } } => "reps list",
-        Command::Reps { command: RepsCommand::Inspect { .. } } => "reps inspect",
-        Command::Exercises { command: ExercisesCommand::List } => "exercises list",
-        Command::Exercises { command: ExercisesCommand::Get { .. } } => "exercises get",
-        Command::Exercises { command: ExercisesCommand::Save { .. } } => "exercises save",
-        Command::Signals { command: SignalsCommand::Compute { .. } } => "signals compute",
-        Command::Methods { command: MethodsCommand::List } => "methods list",
-        Command::Methods { command: MethodsCommand::Save { .. } } => "methods save",
-        Command::Dots { command: DotsCommand::Import { .. } } => "dots import",
+        Command::Reps {
+            command: RepsCommand::Propose { .. },
+        } => "reps propose",
+        Command::Reps {
+            command: RepsCommand::List { .. },
+        } => "reps list",
+        Command::Reps {
+            command: RepsCommand::Inspect { .. },
+        } => "reps inspect",
+        Command::Exercises {
+            command: ExercisesCommand::List,
+        } => "exercises list",
+        Command::Exercises {
+            command: ExercisesCommand::Get { .. },
+        } => "exercises get",
+        Command::Exercises {
+            command: ExercisesCommand::Save { .. },
+        } => "exercises save",
+        Command::Signals {
+            command: SignalsCommand::Compute { .. },
+        } => "signals compute",
+        Command::Methods {
+            command: MethodsCommand::List,
+        } => "methods list",
+        Command::Methods {
+            command: MethodsCommand::Save { .. },
+        } => "methods save",
+        Command::Dots {
+            command: DotsCommand::Import { .. },
+        } => "dots import",
         Command::Train { .. } => "train",
-        Command::Runs { command: RunsCommand::List { .. } } => "runs list",
-        Command::Runs { command: RunsCommand::Evaluate { .. } } => "runs evaluate",
-        Command::Labels { command: LabelsCommand::List { .. } } => "labels list",
-        Command::Labels { command: LabelsCommand::Tag { .. } } => "labels tag",
-        Command::Labels { command: LabelsCommand::Create { .. } } | Command::Label { command: LabelCommand::Create { .. } } => "labels create",
-        Command::Label { command: LabelCommand::Next { .. } } => "label next",
-        Command::Label { command: LabelCommand::Resolve { .. } } => "label resolve",
-        Command::Settings { command: SettingsCommand::Get } => "settings get",
-        Command::Settings { command: SettingsCommand::Schema } => "settings schema",
-        Command::Label { command: LabelCommand::Disputed { .. } } => "label disputed",
-        Command::Label { command: LabelCommand::Summary } => "label summary",
-        Command::Label { command: LabelCommand::Autolabel { .. } } => "label autolabel",
-        Command::Rubrics { command: RubricsCommand::List } => "rubrics list",
-        Command::Mcp { action: Some(McpCommand::Status), .. } => "mcp status",
-        Command::Server { command: ServerCommand::Status { .. } } => "server status",
-        Command::Service { command: ServiceCommand::Status { .. } } => "service status",
-        Command::Path { command: PathCommand::Status } => "path status",
-        Command::Bundle { command: BundleCommand::Verify { .. } } => "bundle verify",
-        Command::Update { command: Some(UpdateCommand::Install { .. }) } => "update install",
-        Command::Update { command: None | Some(UpdateCommand::Status { .. }) } => "update status",
-        Command::Update { command: Some(UpdateCommand::Check { .. }) | Some(UpdateCommand::Prefs { .. }) } => "update check",
-        Command::Setup { command: SetupCommand::Status } => "health",
-        Command::Setup { command: SetupCommand::Check } => "accelerator check",
-        Command::Setup { command: SetupCommand::Python { .. } } => "setup python",
+        Command::Runs {
+            command: RunsCommand::List { .. },
+        } => "runs list",
+        Command::Runs {
+            command: RunsCommand::Combine { .. },
+        } => "runs combine",
+        Command::Runs {
+            command: RunsCommand::Evaluate { .. },
+        } => "runs evaluate",
+        Command::Labels {
+            command: LabelsCommand::List { .. },
+        } => "labels list",
+        Command::Labels {
+            command: LabelsCommand::Tag { .. },
+        } => "labels tag",
+        Command::Labels {
+            command: LabelsCommand::Create { .. },
+        }
+        | Command::Label {
+            command: LabelCommand::Create { .. },
+        } => "labels create",
+        Command::Label {
+            command: LabelCommand::Next { .. },
+        } => "label next",
+        Command::Label {
+            command: LabelCommand::Resolve { .. },
+        } => "label resolve",
+        Command::Settings {
+            command: SettingsCommand::Get,
+        } => "settings get",
+        Command::Settings {
+            command: SettingsCommand::Schema,
+        } => "settings schema",
+        Command::Label {
+            command: LabelCommand::Disputed { .. },
+        } => "label disputed",
+        Command::Label {
+            command: LabelCommand::Summary,
+        } => "label summary",
+        Command::Label {
+            command: LabelCommand::Autolabel { .. },
+        } => "label autolabel",
+        Command::Rubrics {
+            command: RubricsCommand::List,
+        } => "rubrics list",
+        Command::Mcp {
+            action: Some(McpCommand::Status),
+            ..
+        } => "mcp status",
+        Command::Server {
+            command: ServerCommand::Status { .. },
+        } => "server status",
+        Command::Service {
+            command: ServiceCommand::Status { .. },
+        } => "service status",
+        Command::Path {
+            command: PathCommand::Status,
+        } => "path status",
+        Command::Bundle {
+            command: BundleCommand::Verify { .. },
+        } => "bundle verify",
+        Command::Update {
+            command: Some(UpdateCommand::Install { .. }),
+        } => "update install",
+        Command::Update {
+            command: None | Some(UpdateCommand::Status { .. }),
+        } => "update status",
+        Command::Update {
+            command: Some(UpdateCommand::Check { .. }) | Some(UpdateCommand::Prefs { .. }),
+        } => "update check",
+        Command::Setup {
+            command: SetupCommand::Status,
+        } => "health",
+        Command::Setup {
+            command: SetupCommand::Check,
+        } => "accelerator check",
+        Command::Setup {
+            command: SetupCommand::Python { .. },
+        } => "setup python",
         Command::Guide { .. } => "guide",
         Command::Benchmark => "benchmark",
         _ => "",
@@ -1353,8 +1697,7 @@ fn command_hint(cmd: &Command) -> String {
 
 fn print_output(hint: &str, class: ExitClass, value: &Value, human_mode: bool) {
     if human_mode {
-        let use_color =
-            std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
+        let use_color = std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
         println!("{}", human::format_human(hint, class, value, use_color));
     } else {
         print_json(value);
@@ -1392,10 +1735,7 @@ pub(crate) fn resolve_server_target(
     server_opt: Option<&str>,
     data_dir_opt: Option<&std::path::Path>,
 ) -> ResolvedServer {
-    if let Some(s) = server_opt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = server_opt.map(str::trim).filter(|s| !s.is_empty()) {
         return ResolvedServer {
             url: s.to_string(),
             source: "explicit",
@@ -1450,15 +1790,131 @@ fn resolve_actor(actor_opt: Option<String>, default_actor: &str) -> String {
         .unwrap_or_else(|| default_actor.to_string())
 }
 
-fn resolve_server_actor(
-    server_opt: Option<String>,
-    actor_opt: Option<String>,
-    default_actor: &str,
-) -> (String, String) {
-    let resolved = resolve_server_target(server_opt.as_deref(), None);
-    warn_if_version_mismatch(&resolved);
-    let actor = resolve_actor(actor_opt, default_actor);
-    (resolved.url, actor)
+/// Resolved `--session <id>` target: the session's data directory.
+pub(crate) struct SessionTarget {
+    pub data_dir: PathBuf,
+}
+
+/// Candidate catalog roots for `--session` lookup, in priority order:
+/// explicit `--data-dir`, then `MOTIONS_DATA_DIR`, then the default user data dir.
+fn session_catalog_candidates(explicit_data_dir: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Some(p) = explicit_data_dir {
+        push(p.to_path_buf());
+    }
+    if let Some(p) = std::env::var_os("MOTIONS_DATA_DIR").filter(|v| !v.is_empty()) {
+        push(PathBuf::from(p));
+    }
+    push(autostart::default_user_data_dir());
+    roots
+}
+
+/// Reads one `<root>/sessions.json` catalog without panicking; a missing or
+/// malformed file simply yields no records (never destructive on read).
+fn read_session_catalog(root: &std::path::Path) -> Vec<Value> {
+    let raw = match std::fs::read_to_string(root.join("sessions.json")) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let catalog: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    catalog
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Resolves an explicit `--session <id>` to its data directory (ADR-038 Wave 3D).
+///
+/// Lookup order: the explicit `--data-dir` catalog root (if given), then
+/// `$MOTIONS_DATA_DIR`, then `<default_user_data_dir>/sessions.json`. A record's
+/// relative `data_dir` is resolved against its catalog root (matching the
+/// desktop launcher), not the process CWD. When the session id is not found,
+/// returns a clean Usage error (exit 2) listing the available session IDs.
+pub(crate) fn resolve_session_target(
+    session_id: &str,
+    explicit_data_dir: Option<&std::path::Path>,
+) -> Result<SessionTarget, (ExitClass, Value)> {
+    let wanted = session_id.trim();
+    if wanted.is_empty() {
+        return Err((
+            ExitClass::Usage,
+            json!({
+                "error": "--session requires a non-empty session id (e.g. session_0002)",
+                "status": Value::Null,
+            }),
+        ));
+    }
+    let roots = session_catalog_candidates(explicit_data_dir);
+    let mut available: Vec<String> = Vec::new();
+    for root in &roots {
+        let sessions = read_session_catalog(root);
+        for record in &sessions {
+            if let Some(id) = record.get("session_id").and_then(Value::as_str)
+                && !available.contains(&id.to_string())
+            {
+                available.push(id.to_string());
+            }
+        }
+        if let Some(record) = sessions
+            .iter()
+            .find(|r| r.get("session_id").and_then(Value::as_str) == Some(wanted))
+        {
+            let raw_dir = record
+                .get("data_dir")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if raw_dir.is_empty() {
+                continue;
+            }
+            let path = PathBuf::from(raw_dir);
+            let data_dir = if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            };
+            return Ok(SessionTarget { data_dir });
+        }
+    }
+    Err((
+        ExitClass::Usage,
+        json!({
+            "error": if available.is_empty() {
+                format!("Training session '{wanted}' was not found in any session catalog (checked: {}); no sessions are registered yet", roots.iter().map(|r| r.join("sessions.json").display().to_string()).collect::<Vec<_>>().join(", "))
+            } else {
+                format!("Training session '{wanted}' was not found. Available session IDs: {}", available.join(", "))
+            },
+            "status": Value::Null,
+            "session_id": wanted,
+            "available_session_ids": available,
+            "checked_catalogs": roots.iter().map(|r| r.join("sessions.json").display().to_string()).collect::<Vec<_>>(),
+        }),
+    ))
+}
+
+/// Effective data directory for server discovery / auto-start when `--session`
+/// is set and no explicit `--server` URL overrides it. `None` keeps the
+/// legacy default resolution untouched (100% backward compatible).
+fn effective_data_dir(
+    session_opt: Option<&str>,
+    explicit_data_dir: Option<&std::path::Path>,
+) -> Result<Option<PathBuf>, (ExitClass, Value)> {
+    match session_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let target = resolve_session_target(id, explicit_data_dir)?;
+            Ok(Some(target.data_dir))
+        }
+        None => Ok(explicit_data_dir.map(std::path::Path::to_path_buf)),
+    }
 }
 
 pub(crate) fn build_autostart_config(
@@ -1565,6 +2021,10 @@ pub(crate) fn open_url_in_browser(url: &str) -> bool {
 
 fn run_mcp_command(cli: Cli) -> i32 {
     let no_autostart = cli.no_autostart;
+    let session_id = cli.session.clone();
+    let global_data_dir = cli.data_dir.clone();
+    let explicit_server_preset = cli.server.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("MOTIONS_SERVER").is_ok_and(|s| !s.trim().is_empty());
     let (workbench_bin, repo_root, data_dir) = match cli.command {
         Some(Command::Mcp {
             action: None,
@@ -1574,10 +2034,27 @@ fn run_mcp_command(cli: Cli) -> i32 {
         }) => (workbench_bin, repo_root, data_dir),
         _ => unreachable!("run_mcp_command only called for Command::Mcp with no subcommand"),
     };
-    let (server, actor) = resolve_server_actor(cli.server.clone(), cli.actor, "agent:mcp");
-    let explicit = cli.server.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || std::env::var("MOTIONS_SERVER").is_ok_and(|s| !s.trim().is_empty());
-    let autostart_cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
+    let explicit_server = explicit_server_preset;
+    // `--session` only steers MCP auto-start/discovery when no explicit server wins.
+    let session_data_dir = if explicit_server {
+        None
+    } else {
+        match effective_data_dir(session_id.as_deref(), global_data_dir.as_deref()) {
+            Ok(Some(d)) => Some(d),
+            // Unknown session on the stdio MCP path: never write to stdout (protocol);
+            // fall back to legacy default resolution and let the server surface errors.
+            _ => None,
+        }
+    };
+    let merged_data_dir = data_dir.or(session_data_dir).or(global_data_dir);
+    let discovery_dir = merged_data_dir.clone();
+    let resolved = resolve_server_target(cli.server.as_deref(), discovery_dir.as_deref());
+    warn_if_version_mismatch(&resolved);
+    let server = resolved.url.clone();
+    let actor = resolve_actor(cli.actor, "agent:mcp");
+    let explicit = resolved.explicit;
+    let autostart_cfg =
+        build_autostart_config(no_autostart, workbench_bin, repo_root, merged_data_dir);
     let client = if explicit {
         Client::with_autostart(&server, &actor, autostart_cfg)
     } else {
@@ -1629,11 +2106,13 @@ fn execute_server_command(
     actor: &str,
     no_autostart: bool,
     command: ServerCommand,
+    session_data_dir: Option<PathBuf>,
 ) -> (ExitClass, Value) {
     let cli_version = env!("CARGO_PKG_VERSION");
     match command {
         ServerCommand::Status { data_dir } => {
-            let resolved = resolve_server_target(server_opt, data_dir.as_deref());
+            let eff_dir = data_dir.or(session_data_dir);
+            let resolved = resolve_server_target(server_opt, eff_dir.as_deref());
             let health = autostart::fetch_health(&resolved.url);
             if let Some(h) = health {
                 let server_version = h.get("version").and_then(Value::as_str);
@@ -1668,6 +2147,7 @@ fn execute_server_command(
             repo_root,
             data_dir,
         } => {
+            let data_dir = data_dir.or(session_data_dir);
             let resolved = resolve_server_target(server_opt, data_dir.as_deref());
             let cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
             let started_res = if resolved.explicit {
@@ -1695,6 +2175,7 @@ fn execute_server_command(
             }))
         }
         ServerCommand::Stop { force, data_dir } => {
+            let data_dir = data_dir.or(session_data_dir);
             let resolved = resolve_server_target(server_opt, data_dir.as_deref());
             if !autostart::is_workbench_healthy(&resolved.url) {
                 return ok(json!({
@@ -1713,6 +2194,7 @@ fn execute_server_command(
             repo_root,
             data_dir,
         } => {
+            let data_dir = data_dir.or(session_data_dir);
             let resolved = resolve_server_target(server_opt, data_dir.as_deref());
             if autostart::is_workbench_healthy(&resolved.url) {
                 let (stop_class, stop_val) = stop_running_server(&resolved.url, actor, force);
@@ -1753,6 +2235,12 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
     let raw_server_opt = cli.server.clone();
     let actor = resolve_actor(cli.actor, "agent:unknown");
     let no_autostart = cli.no_autostart;
+    let session_opt = cli.session.clone();
+    let global_data_dir = cli.data_dir.clone();
+    let explicit_server = raw_server_opt
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("MOTIONS_SERVER").is_ok_and(|s| !s.trim().is_empty());
 
     let cmd = cli.command.expect("command presence checked in run_from");
     match cmd {
@@ -1763,7 +2251,15 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             action: Some(McpCommand::Config),
             ..
         } => {
-            let resolved = resolve_server_target(raw_server_opt.as_deref(), None);
+            let eff_dir = if explicit_server {
+                None
+            } else {
+                match effective_data_dir(session_opt.as_deref(), global_data_dir.as_deref()) {
+                    Ok(d) => d,
+                    Err(e) => return e,
+                }
+            };
+            let resolved = resolve_server_target(raw_server_opt.as_deref(), eff_dir.as_deref());
             return build_mcp_config_json(&resolved.url);
         }
         Command::Bundle {
@@ -1794,7 +2290,21 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
     let raw_server_opt_clone = raw_server_opt.clone();
     let cli_cmd = cmd;
     if let Command::Server { command } = cli_cmd {
-        return execute_server_command(raw_server_opt_clone.as_deref(), &actor, no_autostart, command);
+        let eff_dir = if explicit_server {
+            None
+        } else {
+            match effective_data_dir(session_opt.as_deref(), global_data_dir.as_deref()) {
+                Ok(d) => d,
+                Err(e) => return e,
+            }
+        };
+        return execute_server_command(
+            raw_server_opt_clone.as_deref(),
+            &actor,
+            no_autostart,
+            command,
+            eff_dir,
+        );
     }
 
     if let Command::Ui {
@@ -1806,9 +2316,20 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         data_dir,
     } = cli_cmd
     {
-        let resolved = resolve_server_target(raw_server_opt_clone.as_deref(), data_dir.as_deref());
+        let eff_dir = data_dir.clone().or_else(|| {
+            if explicit_server {
+                None
+            } else {
+                effective_data_dir(session_opt.as_deref(), global_data_dir.as_deref())
+                    .ok()
+                    .flatten()
+            }
+        });
+        // `motions ui --session <id>`: open that session's engine (already handled
+        // above via eff_dir); the browser URL below is session-scoped by server data_dir.
+        let resolved = resolve_server_target(raw_server_opt_clone.as_deref(), eff_dir.as_deref());
         warn_if_version_mismatch(&resolved);
-        let cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, data_dir);
+        let cfg = build_autostart_config(no_autostart, workbench_bin, repo_root, eff_dir);
         let started_res = if resolved.explicit {
             autostart::ensure_workbench_running(&resolved.url, &cfg)
                 .map(|started| (resolved.url.clone(), started))
@@ -1857,9 +2378,17 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         }));
     }
 
-    let resolved = resolve_server_target(raw_server_opt_clone.as_deref(), None);
+    let eff_dir = if explicit_server {
+        None
+    } else {
+        match effective_data_dir(session_opt.as_deref(), global_data_dir.as_deref()) {
+            Ok(d) => d,
+            Err(e) => return e,
+        }
+    };
+    let resolved = resolve_server_target(raw_server_opt_clone.as_deref(), eff_dir.as_deref());
     warn_if_version_mismatch(&resolved);
-    let autostart_cfg = build_autostart_config(no_autostart, None, None, None);
+    let autostart_cfg = build_autostart_config(no_autostart, None, None, eff_dir.clone());
     let client = if resolved.explicit {
         Client::with_autostart(&resolved.url, &actor, autostart_cfg)
     } else {
@@ -1867,8 +2396,19 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
     };
 
     match cli_cmd {
-        Command::Status => from_client(client.get("/api/pipeline/status")),
+        Command::Status { line } => {
+            let query: Vec<(&str, &str)> =
+                match line.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(id) => vec![("line_id", id)],
+                    None => vec![],
+                };
+            from_client(client.get_with_query("/api/pipeline/status", &query))
+        }
         Command::Health => from_client(client.get("/api/health")),
+        Command::Sessions { command } => {
+            execute_sessions_command(&client, command, eff_dir.as_deref())
+        }
+        Command::Lines { command } => execute_lines_command(&client, command),
         Command::Index => from_client(client.get("/api/index")),
         Command::Serve { .. } => unreachable!("Command::Serve handled before execute"),
         Command::Server { .. } => unreachable!("Command::Server handled above"),
@@ -1876,9 +2416,13 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         Command::Tui { .. } => unreachable!("Command::Tui handled before execute"),
         Command::Shootout { .. } => unreachable!("Command::Shootout handled above"),
         Command::StressTest { .. } => unreachable!("Command::StressTest handled above"),
-        Command::Update { command } => {
-            execute_update_command(command, &client, raw_server_opt_clone.as_deref(), &actor)
-        }
+        Command::Update { command } => execute_update_command(
+            command,
+            &client,
+            raw_server_opt_clone.as_deref(),
+            &actor,
+            eff_dir.as_deref(),
+        ),
         Command::Guide { .. } => unreachable!("Command::Guide handled above"),
         Command::Setup { command } => match command {
             SetupCommand::Status => from_client(client.get("/api/health")),
@@ -2048,10 +2592,9 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                     &Value::Object(body),
                 ))
             }
-            VideosCommand::Delete { id } => from_client(client.delete(&format!(
-                "/api/videos/{}",
-                encode_path_segment(&id)
-            ))),
+            VideosCommand::Delete { id } => {
+                from_client(client.delete(&format!("/api/videos/{}", encode_path_segment(&id))))
+            }
             VideosCommand::DotsSummary { id } => from_client(client.get(&format!(
                 "/api/videos/{}/dots/summary",
                 encode_path_segment(&id)
@@ -2059,9 +2602,13 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         },
         Command::Testing { command } => match command {
             TestingCommand::List => from_client(client.get("/api/testing/videos")),
-            TestingCommand::Import { path, exercise_id, extract, wait, timeout_secs } => {
-                run_testing_import(&client, &path, &exercise_id, extract, wait, timeout_secs)
-            }
+            TestingCommand::Import {
+                path,
+                exercise_id,
+                extract,
+                wait,
+                timeout_secs,
+            } => run_testing_import(&client, &path, &exercise_id, extract, wait, timeout_secs),
             TestingCommand::Extract {
                 id,
                 wait,
@@ -2075,10 +2622,9 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 wait,
                 timeout_secs,
             ),
-            TestingCommand::Delete { id } => from_client(client.delete(&format!(
-                "/api/testing/videos/{}",
-                encode_path_segment(&id)
-            ))),
+            TestingCommand::Delete { id } => from_client(
+                client.delete(&format!("/api/testing/videos/{}", encode_path_segment(&id))),
+            ),
             TestingCommand::Eval {
                 id,
                 engine,
@@ -2174,6 +2720,10 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             method,
             config,
             acknowledge_test_reuse,
+            line,
+            strategy,
+            parent_run,
+            rationale,
             wait,
             timeout_secs,
         } => {
@@ -2200,13 +2750,43 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             if allow_mixed_pose_models {
                 body.insert("allow_mixed_pose_models".to_string(), json!(true));
             }
-            let method_name = if method.trim().is_empty() { "builtin" } else { method.trim() };
+            let method_name = if method.trim().is_empty() {
+                "builtin"
+            } else {
+                method.trim()
+            };
             body.insert("method".to_string(), json!(method_name));
             if let Some(cfg) = parsed_config {
                 body.insert("config".to_string(), cfg);
             }
             if acknowledge_test_reuse {
                 body.insert("acknowledge_test_reuse".to_string(), json!(true));
+            }
+            if let Some(id) = line.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                body.insert("line_id".to_string(), json!(id));
+            }
+            let strategy_clean: Vec<String> = strategy
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !strategy_clean.is_empty() {
+                body.insert("strategy".to_string(), json!(strategy_clean.join(",")));
+            }
+            let clean_parents: Vec<String> = parent_run
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !clean_parents.is_empty() {
+                body.insert("parent_run_ids".to_string(), json!(clean_parents));
+            }
+            if let Some(r) = rationale
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.insert("rationale".to_string(), json!(r));
             }
             start_job(
                 &client,
@@ -2216,7 +2796,12 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
             )
         }
         Command::Runs { command } => match command {
-            RunsCommand::List { limit, offset } => {
+            RunsCommand::List {
+                limit,
+                offset,
+                line,
+                strategy,
+            } => {
                 let mut owned: Vec<(&str, String)> = Vec::new();
                 if let Some(l) = limit {
                     owned.push(("limit", l.to_string()));
@@ -2224,13 +2809,19 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 if let Some(o) = offset {
                     owned.push(("offset", o.to_string()));
                 }
-                let query: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                if let Some(id) = line.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    owned.push(("line_id", id.to_string()));
+                }
+                if let Some(s) = strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    owned.push(("strategy", s.to_string()));
+                }
+                let query: Vec<(&str, &str)> =
+                    owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 from_client(client.get_with_query("/api/runs", &query))
             }
-            RunsCommand::Get { id } => from_client(client.get(&format!(
-                "/api/runs/{}",
-                encode_path_segment(&id)
-            ))),
+            RunsCommand::Get { id } => {
+                from_client(client.get(&format!("/api/runs/{}", encode_path_segment(&id))))
+            }
             RunsCommand::Evaluate {
                 run_id,
                 split,
@@ -2253,10 +2844,100 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 &format!("/api/runs/{}/promote", encode_path_segment(&id)),
                 &json!({}),
             )),
-            RunsCommand::Delete { id } => from_client(client.delete(&format!(
-                "/api/runs/{}",
-                encode_path_segment(&id)
-            ))),
+            RunsCommand::Delete { id } => {
+                from_client(client.delete(&format!("/api/runs/{}", encode_path_segment(&id))))
+            }
+            RunsCommand::Combine {
+                strategy,
+                parent_run,
+                line,
+                config,
+                epochs,
+                seed,
+                device,
+                rationale,
+                force_promote,
+                acknowledge_test_reuse,
+                wait,
+                timeout_secs,
+            } => {
+                let cleaned_parents: Vec<String> = parent_run
+                    .iter()
+                    .flat_map(|raw| raw.split(','))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let min_parents = if strategy == "distill" { 1 } else { 2 };
+                if cleaned_parents.len() < min_parents {
+                    return (
+                        ExitClass::Usage,
+                        json!({
+                            "error": format!("runs combine strategy `{}` requires at least {} --parent-run value(s) (got {})", strategy, min_parents, cleaned_parents.len()),
+                            "status": Value::Null,
+                        }),
+                    );
+                }
+                let parsed_config = match config.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(raw) => match parse_json_or_at_file(raw, "config") {
+                        Ok(v @ Value::Object(_)) => Some(v),
+                        Ok(_) => {
+                            return (
+                                ExitClass::Usage,
+                                json!({ "error": "config must be a JSON object", "status": Value::Null }),
+                            );
+                        }
+                        Err(msg) => {
+                            return (
+                                ExitClass::Usage,
+                                json!({ "error": msg, "status": Value::Null }),
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let mut body = json!({
+                    "strategy": strategy.trim(),
+                    "parent_run_ids": cleaned_parents,
+                });
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(id) = line.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        obj.insert("line_id".to_string(), json!(id));
+                    }
+                    if let Some(cfg) = parsed_config {
+                        obj.insert("config".to_string(), cfg);
+                    }
+                    if let Some(n) = epochs {
+                        obj.insert("epochs".to_string(), json!(n));
+                    }
+                    if let Some(n) = seed {
+                        obj.insert("seed".to_string(), json!(n));
+                    }
+                    if let Some(d) = device.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        obj.insert("device".to_string(), json!(d));
+                    }
+                    if let Some(r) = rationale
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj.insert("rationale".to_string(), json!(r));
+                    }
+                    if force_promote {
+                        obj.insert("force_promote".to_string(), json!(true));
+                    }
+                    if acknowledge_test_reuse {
+                        obj.insert("acknowledge_test_reuse".to_string(), json!(true));
+                    }
+                }
+                start_job(
+                    &client,
+                    client.post("/api/jobs/combine-runs", &body),
+                    wait,
+                    timeout_secs,
+                )
+            }
         },
         Command::Jobs { command } => match command {
             JobsCommand::List {
@@ -2289,10 +2970,9 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 let qref: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 from_client(client.get_with_query("/api/jobs", &qref))
             }
-            JobsCommand::Get { id } => from_client(client.get(&format!(
-                "/api/jobs/{}",
-                encode_path_segment(&id)
-            ))),
+            JobsCommand::Get { id } => {
+                from_client(client.get(&format!("/api/jobs/{}", encode_path_segment(&id))))
+            }
             JobsCommand::Wait { id, timeout_secs } => wait_for_job(&client, &id, timeout_secs),
             JobsCommand::Cancel { id } => from_client(client.post(
                 &format!("/api/jobs/{}/cancel", encode_path_segment(&id)),
@@ -2319,9 +2999,9 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 wait,
                 timeout_secs,
             ),
-            ModelsCommand::Use { model_id } => from_client(
-                client.put("/api/models/active", &json!({ "model_id": model_id })),
-            ),
+            ModelsCommand::Use { model_id } => {
+                from_client(client.put("/api/models/active", &json!({ "model_id": model_id })))
+            }
             ModelsCommand::Register {
                 model_id,
                 name,
@@ -2344,7 +3024,11 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                         }),
                     );
                 }
-                let parsed_joint_map = match joint_map.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let parsed_joint_map = match joint_map
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(raw) => match parse_joint_map_arg(raw) {
                         Ok(v) => Some(v),
                         Err(msg) => {
@@ -2454,10 +3138,9 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                     set_tags.as_deref(),
                 )
             }
-            LabelsCommand::Delete { id } => from_client(client.delete(&format!(
-                "/api/labels/{}",
-                encode_path_segment(&id)
-            ))),
+            LabelsCommand::Delete { id } => {
+                from_client(client.delete(&format!("/api/labels/{}", encode_path_segment(&id))))
+            }
             LabelsCommand::Create {
                 video_id,
                 person_id,
@@ -2509,7 +3192,11 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 if let Some(n) = keyframes {
                     body.insert("keyframes".to_string(), json!(n));
                 }
-                if let Some(raw) = segmentation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(raw) = segmentation
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     match parse_json_or_at_file(raw, "segmentation") {
                         Ok(v @ Value::Object(_)) => {
                             body.insert("segmentation".to_string(), v);
@@ -2528,7 +3215,11 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                         }
                     }
                 }
-                if let Some(raw) = intervals.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(raw) = intervals
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     match parse_json_or_at_file(raw, "intervals") {
                         Ok(v @ Value::Object(_)) => {
                             body.insert("intervals".to_string(), v);
@@ -2599,20 +3290,20 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 include_signals,
                 include_labels,
             } => {
-                let rep_clean = rep_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let rep_clean = rep_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 if let Some(rep_id) = rep_clean {
-                    let mut owned: Vec<(&str, String)> = vec![
+                    if keyframes.is_some() {
+                        return (
+                            ExitClass::Usage,
+                            json!({ "error": "--keyframes applies only to --video-id interval inspect (task cards have fixed keyframe tiles)", "status": Value::Null }),
+                        );
+                    }
+                    let owned: Vec<(&str, String)> = vec![
                         ("include_images", "false".to_string()),
                         ("include_metrics", include_metrics.to_string()),
                         ("include_signals", include_signals.to_string()),
                         ("include_labels", include_labels.to_string()),
                     ];
-                    if let Some(kf) = keyframes {
-                        owned.push(("keyframes", kf.to_string()));
-                    }
                     let qref: Vec<(&str, &str)> =
                         owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
                     let mut resp = match client.get_with_query(
@@ -2622,20 +3313,13 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                         Ok(v) => v,
                         Err(err) => return (err.exit_class(), err.to_json()),
                     };
-                    if !include_metrics
-                        && let Some(obj) = resp.as_object_mut()
-                    {
+                    if !include_metrics && let Some(obj) = resp.as_object_mut() {
                         obj.remove("metrics");
                     }
                     ok(resp)
                 } else {
-                    let vid = video_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let (Some(vid), Some(start_ms), Some(end_ms)) =
-                        (vid, start_ms, end_ms)
-                    else {
+                    let vid = video_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let (Some(vid), Some(start_ms), Some(end_ms)) = (vid, start_ms, end_ms) else {
                         return (
                             ExitClass::Usage,
                             json!({
@@ -2669,12 +3353,15 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
         },
         Command::Exercises { command } => match command {
             ExercisesCommand::List => from_client(client.get("/api/exercises")),
-            ExercisesCommand::Get { exercise_id } => from_client(client.get(
-                &format!("/api/exercises/{}", encode_path_segment(&exercise_id)),
-            )),
-            ExercisesCommand::Save { file, stdin, json: json_arg } => {
-                run_exercises_save(&client, file.as_deref(), stdin, json_arg.as_deref())
-            }
+            ExercisesCommand::Get { exercise_id } => from_client(client.get(&format!(
+                "/api/exercises/{}",
+                encode_path_segment(&exercise_id)
+            ))),
+            ExercisesCommand::Save {
+                file,
+                stdin,
+                json: json_arg,
+            } => run_exercises_save(&client, file.as_deref(), stdin, json_arg.as_deref()),
         },
         Command::Signals { command } => match command {
             SignalsCommand::Compute {
@@ -2765,9 +3452,18 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 let qref: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 from_client(client.get_with_query("/api/label-tasks/next", &qref))
             }
-            LabelCommand::Submit { rep_id, file, stdin, json: json_arg } => {
-                run_label_submit(&client, &rep_id, file.as_deref(), stdin, json_arg.as_deref())
-            }
+            LabelCommand::Submit {
+                rep_id,
+                file,
+                stdin,
+                json: json_arg,
+            } => run_label_submit(
+                &client,
+                &rep_id,
+                file.as_deref(),
+                stdin,
+                json_arg.as_deref(),
+            ),
             LabelCommand::Summary => from_client(client.get("/api/label-tasks/summary")),
             LabelCommand::Create {
                 video_id,
@@ -2851,7 +3547,13 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 if let (Some(obj), Some(n)) = (body.as_object_mut(), notes) {
                     obj.insert("notes".to_string(), json!(n));
                 }
-                if let (Some(obj), Some(fv_raw)) = (body.as_object_mut(), fault_verdicts.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+                if let (Some(obj), Some(fv_raw)) = (
+                    body.as_object_mut(),
+                    fault_verdicts
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
                     match parse_fault_verdicts_arg(fv_raw) {
                         Ok(arr) => {
                             obj.insert("fault_verdicts".to_string(), arr);
@@ -2910,7 +3612,12 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                         obj.insert("delay_ms".to_string(), json!(d));
                     }
                 }
-                start_job(&client, client.post("/api/jobs/autolabel", &body), wait, timeout_secs)
+                start_job(
+                    &client,
+                    client.post("/api/jobs/autolabel", &body),
+                    wait,
+                    timeout_secs,
+                )
             }
             LabelCommand::ImportGold { file } => from_client(client.post(
                 "/api/labels/gold/import",
@@ -2940,13 +3647,12 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                 }
                 from_client(client.post("/api/label-tasks/calibrate", &body))
             }
-            LabelCommand::Calibration => {
-                from_client(client.get("/api/label-tasks/calibration"))
-            }
+            LabelCommand::Calibration => from_client(client.get("/api/label-tasks/calibration")),
         },
         Command::Bundle { command } => match command {
             BundleCommand::Verify { dir } => {
-                let query: Vec<(&str, &str)> = match dir.as_deref().filter(|s| !s.trim().is_empty()) {
+                let query: Vec<(&str, &str)> = match dir.as_deref().filter(|s| !s.trim().is_empty())
+                {
                     Some(d) => vec![("dir", d)],
                     None => vec![],
                 };
@@ -2979,16 +3685,10 @@ fn execute(cli: Cli) -> (ExitClass, Value) {
                         );
                     }
                 }
-                let query: &[(&str, &str)] = if dry_run {
-                    &[("dry_run", "true")]
-                } else {
-                    &[]
-                };
+                let query: &[(&str, &str)] = if dry_run { &[("dry_run", "true")] } else { &[] };
                 from_client(client.put_with_query("/api/settings", query, &updated))
             }
-            SettingsCommand::Reset => {
-                from_client(client.post("/api/settings/reset", &json!({})))
-            }
+            SettingsCommand::Reset => from_client(client.post("/api/settings/reset", &json!({}))),
         },
         Command::Log { limit } => {
             let query_value = limit.map(|n| n.to_string());
@@ -3013,15 +3713,25 @@ pub(crate) fn execute_update_command(
     client: &Client,
     server_opt: Option<&str>,
     actor: &str,
+    global_data_dir: Option<&std::path::Path>,
 ) -> (ExitClass, Value) {
+    // Honor the global `--data-dir` for local/offline update cache and install paths.
+    // When an explicit data dir is set, do not use the connected server's cache (which
+    // may belong to a different session).
+    let server_first = global_data_dir.is_none();
+    let local_dir = |data_dir: Option<PathBuf>| -> PathBuf {
+        data_dir
+            .or_else(|| global_data_dir.map(std::path::Path::to_path_buf))
+            .unwrap_or_else(autostart::default_user_data_dir)
+    };
     match command.unwrap_or(UpdateCommand::Status { data_dir: None }) {
         UpdateCommand::Status { data_dir } => {
-            if data_dir.is_none()
+            if server_first && data_dir.is_none()
                 && let Ok(st) = client.get("/api/updates/status")
             {
                 return ok(st);
             }
-            let dir = data_dir.unwrap_or_else(autostart::default_user_data_dir);
+            let dir = local_dir(data_dir);
             let (status, _) = updater::get_cached_status(&dir);
             match serde_json::to_value(status) {
                 Ok(v) => ok(v),
@@ -3032,7 +3742,7 @@ pub(crate) fn execute_update_command(
             }
         }
         UpdateCommand::Check { force, data_dir } => {
-            if data_dir.is_none() {
+            if server_first && data_dir.is_none() {
                 match client.post("/api/updates/check", &json!({ "force": force })) {
                     Ok(v) => return ok(v),
                     Err(ref e) if e.exit_class() != ExitClass::Unreachable => {
@@ -3041,7 +3751,7 @@ pub(crate) fn execute_update_command(
                     Err(_) => {} // server offline -> fall back to local cache check
                 }
             }
-            let dir = data_dir.unwrap_or_else(autostart::default_user_data_dir);
+            let dir = local_dir(data_dir);
             let status = updater::check_for_updates(&dir, force);
             match serde_json::to_value(status) {
                 Ok(v) => ok(v),
@@ -3060,7 +3770,7 @@ pub(crate) fn execute_update_command(
             target_path,
             data_dir,
         } => {
-            let dir = data_dir.unwrap_or_else(autostart::default_user_data_dir);
+            let dir = local_dir(data_dir);
             let opts = updater::ApplyUpdateOptions {
                 target,
                 version,
@@ -3070,18 +3780,18 @@ pub(crate) fn execute_update_command(
             };
             match updater::apply_update(&dir, &opts, |_, _| {}, || false) {
                 Ok(mut res) => {
-                    if !res.dry_run
-                        && res.action_taken == "replaced_cli"
-                        && !no_restart
-                    {
+                    if !res.dry_run && res.action_taken == "replaced_cli" && !no_restart {
                         let resolved = resolve_server_target(server_opt, Some(&dir));
                         if autostart::is_workbench_healthy(&resolved.url) {
                             let (cls, _) = stop_running_server(&resolved.url, actor, false);
                             if cls == ExitClass::Success {
-                                let cfg = build_autostart_config(false, None, None, Some(dir.clone()));
+                                let cfg =
+                                    build_autostart_config(false, None, None, Some(dir.clone()));
                                 if autostart::ensure_default_server_running(8765, &cfg).is_ok() {
                                     res.restart_required = false;
-                                    res.next_step = "CLI updated and local motions server restarted cleanly.".to_string();
+                                    res.next_step =
+                                        "CLI updated and local motions server restarted cleanly."
+                                            .to_string();
                                 }
                             }
                         }
@@ -3106,7 +3816,7 @@ pub(crate) fn execute_update_command(
             clear_dismissed,
             data_dir,
         } => {
-            if data_dir.is_none() {
+            if server_first && data_dir.is_none() {
                 let mut body = Map::new();
                 if let Some(v) = auto_check {
                     body.insert("auto_check".to_string(), json!(v));
@@ -3125,7 +3835,7 @@ pub(crate) fn execute_update_command(
                     Err(_) => {}
                 }
             }
-            let dir = data_dir.unwrap_or_else(autostart::default_user_data_dir);
+            let dir = local_dir(data_dir);
             let dismissed_opt = if clear_dismissed {
                 Some(None)
             } else {
@@ -3174,15 +3884,25 @@ pub(crate) fn parse_json_or_at_file(raw: &str, label: &str) -> Result<Value, Str
     } else {
         trimmed.to_string()
     };
-    serde_json::from_str::<Value>(&text)
-        .map_err(|err| format!("invalid {label} JSON: {err}"))
+    serde_json::from_str::<Value>(&text).map_err(|err| format!("invalid {label} JSON: {err}"))
+}
+
+/// Parses an optional inline JSON (or `@file`) argument used by experiment-line scope/recipe.
+fn parse_optional_json_arg(raw: Option<String>, label: &str) -> Result<Option<Value>, String> {
+    match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => parse_json_or_at_file(r, label).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Parses a `joint_map` JSON object (or `@file`) mapping canonical joint names to source indices.
 pub(crate) fn parse_joint_map_arg(raw: &str) -> Result<Value, String> {
     let value = parse_json_or_at_file(raw, "joint_map")?;
     let Some(obj) = value.as_object() else {
-        return Err("joint_map must be a JSON object mapping joint name to source keypoint index".to_string());
+        return Err(
+            "joint_map must be a JSON object mapping joint name to source keypoint index"
+                .to_string(),
+        );
     };
     for (joint, index) in obj {
         if joint.trim().is_empty() {
@@ -3329,7 +4049,9 @@ fn body_exercise_id(body: &Value) -> Result<String, String> {
         .map(str::trim)
         .unwrap_or("");
     if id.is_empty() {
-        return Err("exercise profile JSON must include a non-empty 'exercise_id' string".to_string());
+        return Err(
+            "exercise profile JSON must include a non-empty 'exercise_id' string".to_string(),
+        );
     }
     Ok(id.to_string())
 }
@@ -3519,10 +4241,7 @@ pub(crate) fn run_labels_tag(
     } else {
         ExitClass::ApiError
     };
-    (
-        class,
-        json!({ "updated": updated, "errors": errors }),
-    )
+    (class, json!({ "updated": updated, "errors": errors }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3663,7 +4382,11 @@ pub(crate) fn run_testing_import(
     if !extract {
         return ok(entry);
     }
-    let vid = entry.get("video_id").and_then(Value::as_str).unwrap_or("").to_string();
+    let vid = entry
+        .get("video_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let ex_res = client.post(
         &format!("/api/testing/videos/{}/extract", encode_path_segment(&vid)),
         &json!({}),
@@ -3864,7 +4587,11 @@ pub(crate) fn run_local_shootout(
             && dims.len() == 4
             && dims[3] == 3
         {
-            (dims[1], dims[2], motions_inference::OneStageFormat::MoveNet17)
+            (
+                dims[1],
+                dims[2],
+                motions_inference::OneStageFormat::MoveNet17,
+            )
         } else if let Some(ref dims) = shape
             && dims.len() == 4
         {
@@ -4119,6 +4846,376 @@ fn execute_service_command(command: ServiceCommand) -> (ExitClass, Value) {
     }
 }
 
+fn execute_sessions_command(
+    client: &Client,
+    command: SessionsCommand,
+    session_data_dir: Option<&std::path::Path>,
+) -> (ExitClass, Value) {
+    match command {
+        SessionsCommand::List => from_client(client.get("/api/training-sessions")),
+        SessionsCommand::Create { title, notes } => {
+            let mut body = Map::new();
+            body.insert("title".to_string(), json!(title));
+            if let Some(n) = notes {
+                body.insert("notes".to_string(), json!(n));
+            }
+            from_client(client.post("/api/training-sessions", &Value::Object(body)))
+        }
+        SessionsCommand::Get { session_id } => from_client(client.get(&format!(
+            "/api/training-sessions/{}",
+            encode_path_segment(&session_id)
+        ))),
+        SessionsCommand::Context { session_id } => from_client(client.get(&format!(
+            "/api/training-sessions/{}/context",
+            encode_path_segment(&session_id)
+        ))),
+        SessionsCommand::Update {
+            session_id,
+            title,
+            status,
+            notes,
+        } => {
+            let mut body = Map::new();
+            if let Some(t) = title {
+                body.insert("title".to_string(), json!(t));
+            }
+            if let Some(s) = status {
+                body.insert("status".to_string(), json!(s));
+            }
+            if let Some(n) = notes {
+                body.insert("notes".to_string(), json!(n));
+            }
+            from_client(client.patch(
+                &format!(
+                    "/api/training-sessions/{}",
+                    encode_path_segment(&session_id)
+                ),
+                &Value::Object(body),
+            ))
+        }
+        SessionsCommand::Open { session_id } => {
+            run_sessions_open(client, &session_id, session_data_dir)
+        }
+    }
+}
+
+/// `motions sessions open <id>`: ask the connected engine for open-info, verify
+/// switching away is safe, and print launch/URL info. Never kills or restarts
+/// any engine — when the target session's server is not running we only return
+/// its `serve_cmd` (plus `data_dir`/`last_url` fallbacks) so the caller can
+/// start it explicitly. Safe and non-destructive by design.
+fn run_sessions_open(
+    client: &Client,
+    session_id: &str,
+    session_data_dir: Option<&std::path::Path>,
+) -> (ExitClass, Value) {
+    let id = session_id.trim();
+    if id.is_empty() {
+        return (
+            ExitClass::Usage,
+            json!({ "error": "sessions open requires a non-empty session id", "status": Value::Null }),
+        );
+    }
+    let info = match client.post(
+        &format!(
+            "/api/training-sessions/{}/open-info",
+            encode_path_segment(id)
+        ),
+        &json!({}),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            // No reachable engine: fall back to the local catalog (when `--session`
+            // targeted this id) and return a clear serve_cmd instead of a bare error.
+            if let Some(dir) = session_data_dir {
+                let serve_cmd = format!(
+                    "motions serve --data-dir \"{}\" --port-fallback",
+                    dir.display()
+                );
+                return ok(json!({
+                    "session_id": id,
+                    "title": Value::Null,
+                    "data_dir": dir.display().to_string(),
+                    "last_url": autostart::read_server_record(dir).map(|r| r.url),
+                    "serve_cmd": serve_cmd,
+                    "safe_to_switch_away": true,
+                    "safe_to_restart": true,
+                    "active_jobs": 0,
+                    "server_running": false,
+                    "note": format!("No reachable motions server for session '{id}' ({}). Start it detached with: {serve_cmd} (nothing was started automatically).", err.to_json().get("error").and_then(Value::as_str).unwrap_or("server unreachable")),
+                }));
+            }
+            return (err.exit_class(), err.to_json());
+        }
+    };
+    // POST /api/training-sessions/{id}/open-info returns
+    // {session, open_instructions: {title, data_dir, last_url, serve_cmd, cli_open_cmd, active_jobs, safe_to_restart, ...}, safe_to_switch_away}.
+    // Read the nested instructions so JSON output and --human rendering get the real values.
+    let instructions = info
+        .get("open_instructions")
+        .filter(|v| v.is_object())
+        .unwrap_or(&info);
+    let safe = info
+        .get("safe_to_switch_away")
+        .or_else(|| instructions.get("safe_to_restart"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let serve_cmd = instructions
+        .get("serve_cmd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            instructions
+                .get("data_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| format!("motions serve --data-dir \"{d}\" --port-fallback"))
+        })
+        .or_else(|| {
+            session_data_dir.map(|d| {
+                format!(
+                    "motions serve --data-dir \"{}\" --port-fallback",
+                    d.display()
+                )
+            })
+        });
+    let data_dir_str = instructions
+        .get("data_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| session_data_dir.map(|p| p.display().to_string()));
+    let last_url = instructions
+        .get("last_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let target_data_dir: Option<PathBuf> = instructions
+        .get("data_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| session_data_dir.map(std::path::Path::to_path_buf));
+    let running_now = target_data_dir.as_deref().is_some_and(|d| {
+        autostart::read_server_record(d)
+            .is_some_and(|rec| autostart::is_workbench_healthy(&rec.url))
+    });
+    let active_jobs = instructions
+        .get("active_jobs")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            info.get("connected_active_jobs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        });
+    let mut out = info.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("session_id".to_string(), json!(id));
+        obj.insert("safe_to_switch_away".to_string(), json!(safe));
+        obj.entry("safe_to_restart".to_string())
+            .or_insert_with(|| json!(instructions.get("safe_to_restart").cloned().unwrap_or(json!(safe))));
+        if let Some(title) = instructions.get("title") {
+            obj.entry("title".to_string()).or_insert_with(|| title.clone());
+        }
+        if let Some(cmd) = &serve_cmd {
+            obj.insert("serve_cmd".to_string(), json!(cmd));
+        }
+        if let Some(dd) = &data_dir_str {
+            obj.insert("data_dir".to_string(), json!(dd));
+        }
+        if let Some(url) = &last_url {
+            obj.insert("last_url".to_string(), json!(url));
+        }
+        obj.insert("active_jobs".to_string(), json!(active_jobs));
+        obj.insert("server_running".to_string(), json!(running_now));
+        let note = if !safe {
+            format!(
+                "Session '{id}' has {active_jobs} active job(s); do NOT kill or restart its engine. \
+                 Wait for jobs to finish, or leave the engine running and start this session's \
+                 server alongside it."
+            )
+        } else if running_now {
+            last_url
+                .as_deref()
+                .map(|u| format!("Session '{id}' server is already running at {u}. No server was started or stopped."))
+                .unwrap_or_else(|| format!("Session '{id}' server is already running. No server was started or stopped."))
+        } else {
+            serve_cmd
+                .as_deref()
+                .map(|cmd| format!("No server is running for session '{id}' yet. Start it detached with: {cmd} (nothing was started automatically)."))
+                .unwrap_or_else(|| format!("No server is running for session '{id}' yet. Start one with `motions serve --data-dir <session-data-dir> --port-fallback` (nothing was started automatically)."))
+        };
+        obj.insert("note".to_string(), json!(note));
+    }
+    (
+        if safe {
+            ExitClass::Success
+        } else {
+            ExitClass::ApiError
+        },
+        out,
+    )
+}
+
+fn execute_lines_command(client: &Client, command: LinesCommand) -> (ExitClass, Value) {
+    match command {
+        LinesCommand::List { status } => {
+            let query: Vec<(&str, &str)> =
+                match status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => vec![("status", s)],
+                    None => vec![],
+                };
+            from_client(client.get_with_query("/api/experiment-lines", &query))
+        }
+        LinesCommand::Create {
+            title,
+            goal,
+            base_run,
+            data_mode,
+            data_scope,
+            recipe,
+            working_brief,
+            next_action,
+            rationale,
+        } => {
+            let data_scope = match parse_optional_json_arg(data_scope, "data-scope") {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (ExitClass::Usage, json!({ "error": msg, "status": Value::Null }));
+                }
+            };
+            let recipe = match parse_optional_json_arg(recipe, "recipe") {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (ExitClass::Usage, json!({ "error": msg, "status": Value::Null }));
+                }
+            };
+            let mut body = Map::new();
+            body.insert("title".to_string(), json!(title));
+            if let Some(g) = goal {
+                body.insert("goal".to_string(), json!(g));
+            }
+            let bases: Vec<String> = base_run
+                .iter()
+                .flat_map(|raw| raw.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !bases.is_empty() {
+                body.insert("base_run_ids".to_string(), json!(bases));
+            }
+            if let Some(m) = data_mode {
+                body.insert("data_mode".to_string(), json!(m));
+            }
+            if let Some(v) = data_scope {
+                body.insert("data_scope".to_string(), v);
+            }
+            if let Some(v) = recipe {
+                body.insert("recipe".to_string(), v);
+            }
+            if let Some(w) = working_brief {
+                body.insert("working_brief".to_string(), json!(w));
+            }
+            if let Some(n) = next_action {
+                body.insert("next_action".to_string(), json!(n));
+            }
+            if let Some(r) = rationale {
+                body.insert("rationale".to_string(), json!(r));
+            }
+            from_client(client.post("/api/experiment-lines", &Value::Object(body)))
+        }
+        LinesCommand::Get { line_id } => from_client(client.get(&format!(
+            "/api/experiment-lines/{}",
+            encode_path_segment(&line_id)
+        ))),
+        LinesCommand::Context { line_id } => from_client(client.get(&format!(
+            "/api/experiment-lines/{}/context",
+            encode_path_segment(&line_id)
+        ))),
+        LinesCommand::Update {
+            line_id,
+            title,
+            goal,
+            status,
+            outcome,
+            clear_outcome,
+            working_brief,
+            next_action,
+            data_scope,
+            recipe,
+            rationale,
+            evidence_run,
+            strategy,
+        } => {
+            let data_scope = match parse_optional_json_arg(data_scope, "data-scope") {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (ExitClass::Usage, json!({ "error": msg, "status": Value::Null }));
+                }
+            };
+            let recipe = match parse_optional_json_arg(recipe, "recipe") {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (ExitClass::Usage, json!({ "error": msg, "status": Value::Null }));
+                }
+            };
+            let mut body = Map::new();
+            if let Some(t) = title {
+                body.insert("title".to_string(), json!(t));
+            }
+            if let Some(g) = goal {
+                body.insert("goal".to_string(), json!(g));
+            }
+            if let Some(s) = status {
+                body.insert("status".to_string(), json!(s));
+            }
+            if clear_outcome {
+                body.insert("clear_outcome".to_string(), json!(true));
+            } else if let Some(o) = outcome {
+                body.insert("outcome".to_string(), json!(o));
+            }
+            if let Some(w) = working_brief {
+                body.insert("working_brief".to_string(), json!(w));
+            }
+            if let Some(n) = next_action {
+                body.insert("next_action".to_string(), json!(n));
+            }
+            if let Some(v) = data_scope {
+                body.insert("data_scope".to_string(), v);
+            }
+            if let Some(v) = recipe {
+                body.insert("recipe".to_string(), v);
+            }
+            if let Some(r) = rationale {
+                body.insert("decision_rationale".to_string(), json!(r));
+            }
+            let evidence: Vec<String> = evidence_run
+                .iter()
+                .flat_map(|raw| raw.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !evidence.is_empty() {
+                body.insert("decision_evidence_run_ids".to_string(), json!(evidence));
+            }
+            if let Some(s) = strategy {
+                body.insert("decision_strategy".to_string(), json!(s));
+            }
+            from_client(client.patch(
+                &format!("/api/experiment-lines/{}", encode_path_segment(&line_id)),
+                &Value::Object(body),
+            ))
+        }
+        LinesCommand::Delete { line_id } => from_client(client.delete(&format!(
+            "/api/experiment-lines/{}",
+            encode_path_segment(&line_id)
+        ))),
+    }
+}
+
 pub(crate) fn start_job(
     client: &Client,
     started: Result<Value, ClientError>,
@@ -4192,7 +5289,8 @@ mod tests {
 
     #[test]
     fn set_dotted_key_updates_nested_and_top_level_values() {
-        let mut settings = serde_json::to_value(SettingsFixture::default()).expect("serialize settings");
+        let mut settings =
+            serde_json::to_value(SettingsFixture::default()).expect("serialize settings");
         set_dotted_key(&mut settings, "bridge.window.duration_ms", json!(6000))
             .expect("set nested key");
         set_dotted_key(&mut settings, "split_seed", json!(7)).expect("set top-level key");
@@ -4224,17 +5322,27 @@ mod tests {
         let err_int = set_dotted_key(&mut settings, "default_train_epochs", json!("twelve"))
             .unwrap_err()
             .to_string();
-        assert!(err_int.contains("default_train_epochs") && err_int.contains("integer"), "{err_int}");
+        assert!(
+            err_int.contains("default_train_epochs") && err_int.contains("integer"),
+            "{err_int}"
+        );
 
-        let err_float_in_int = set_dotted_key(&mut settings, "bridge.window.num_steps", json!(12.5))
-            .unwrap_err()
-            .to_string();
-        assert!(err_float_in_int.contains("bridge.window.num_steps"), "{err_float_in_int}");
+        let err_float_in_int =
+            set_dotted_key(&mut settings, "bridge.window.num_steps", json!(12.5))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_float_in_int.contains("bridge.window.num_steps"),
+            "{err_float_in_int}"
+        );
 
         let err_str = set_dotted_key(&mut settings, "default_judging_engine", json!(123))
             .unwrap_err()
             .to_string();
-        assert!(err_str.contains("default_judging_engine") && err_str.contains("string"), "{err_str}");
+        assert!(
+            err_str.contains("default_judging_engine") && err_str.contains("string"),
+            "{err_str}"
+        );
 
         let err_obj = set_dotted_key(&mut settings, "bridge.window", json!(1))
             .unwrap_err()
@@ -4259,14 +5367,8 @@ mod tests {
             parse_kv_pair("bridge.window.num_steps=60").unwrap().1,
             json!(60)
         );
-        assert_eq!(
-            parse_kv_pair("quoted=\"onnx\"").unwrap().1,
-            json!("onnx")
-        );
-        assert_eq!(
-            parse_kv_pair("arr=[1,2]").unwrap().1,
-            json!([1, 2])
-        );
+        assert_eq!(parse_kv_pair("quoted=\"onnx\"").unwrap().1, json!("onnx"));
+        assert_eq!(parse_kv_pair("arr=[1,2]").unwrap().1, json!([1, 2]));
         assert!(parse_kv_pair("no_equals_sign").is_err());
         assert!(parse_kv_pair("=5").is_err());
     }
@@ -4315,12 +5417,7 @@ mod tests {
         .expect("file args parse");
         match cli.command.expect("command") {
             Command::Reps {
-                command:
-                    RepsCommand::File {
-                        rep_id,
-                        name,
-                        out,
-                    },
+                command: RepsCommand::File { rep_id, name, out },
             } => {
                 assert_eq!(rep_id, "vid_1_r0");
                 assert_eq!(name, "grid.png");
@@ -4382,14 +5479,8 @@ mod tests {
                 && !stdin
         ));
 
-        let cli = Cli::try_parse_from([
-            "motions",
-            "label",
-            "submit",
-            "vid_1_r0",
-            "--stdin",
-        ])
-        .expect("label submit --stdin");
+        let cli = Cli::try_parse_from(["motions", "label", "submit", "vid_1_r0", "--stdin"])
+            .expect("label submit --stdin");
         assert!(matches!(
             cli.command,
             Some(Command::Label {
@@ -4424,40 +5515,50 @@ mod tests {
         ));
 
         // Missing --file/--stdin and invalid enum values are usage errors (exit code 2).
+        assert_eq!(run_from(["motions", "label", "submit", "vid_1_r0"]), 2);
         assert_eq!(
-            run_from(["motions", "label", "submit", "vid_1_r0"]),
-            2
-        );
-        assert_eq!(
-            run_from([
-                "motions",
-                "label",
-                "resolve",
-                "lbl_1",
-                "--overall",
-                "ok",
-            ]),
+            run_from(["motions", "label", "resolve", "lbl_1", "--overall", "ok",]),
             2
         );
     }
 
     #[test]
     fn step5_and_step6_cli_arguments_parse() {
-        let mcp_default = Cli::try_parse_from(["motions", "mcp", "--server", "http://127.0.0.1:9000", "--actor", "agent:custom"]).unwrap();
+        let mcp_default = Cli::try_parse_from([
+            "motions",
+            "mcp",
+            "--server",
+            "http://127.0.0.1:9000",
+            "--actor",
+            "agent:custom",
+        ])
+        .unwrap();
         assert!(!mcp_default.no_autostart);
         assert!(matches!(
             mcp_default.command,
             Some(Command::Mcp { action: None, .. })
         ));
-        let mcp_no_auto = Cli::try_parse_from(["motions", "mcp", "--no-autostart", "--data-dir", "/tmp/md"]).unwrap();
+        let mcp_no_auto =
+            Cli::try_parse_from(["motions", "mcp", "--no-autostart", "--data-dir", "/tmp/md"])
+                .unwrap();
         assert!(mcp_no_auto.no_autostart);
         assert!(matches!(
             mcp_no_auto.command,
-            Some(Command::Mcp { action: None, data_dir: Some(_), .. })
+            Some(Command::Mcp {
+                action: None,
+                data_dir: Some(_),
+                ..
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "serve", "--port", "9090", "--no-auto-path"]).unwrap().command,
-            Some(Command::Serve { port: 9090, no_auto_path: true, .. })
+            Cli::try_parse_from(["motions", "serve", "--port", "9090", "--no-auto-path"])
+                .unwrap()
+                .command,
+            Some(Command::Serve {
+                port: 9090,
+                no_auto_path: true,
+                ..
+            })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "ui", "--view", "training", "--no-browser"]).unwrap().command,
@@ -4465,74 +5566,164 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "open"]).unwrap().command,
-            Some(Command::Ui { view: None, browser: false, no_browser: false, .. })
+            Some(Command::Ui {
+                view: None,
+                browser: false,
+                no_browser: false,
+                ..
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "ui", "--browser"]).unwrap().command,
+            Cli::try_parse_from(["motions", "ui", "--browser"])
+                .unwrap()
+                .command,
             Some(Command::Ui { browser: true, .. })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "server", "status"]).unwrap().command,
-            Some(Command::Server { command: ServerCommand::Status { .. } })
+            Cli::try_parse_from(["motions", "server", "status"])
+                .unwrap()
+                .command,
+            Some(Command::Server {
+                command: ServerCommand::Status { .. }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "server", "start", "--port", "9001"]).unwrap().command,
-            Some(Command::Server { command: ServerCommand::Start { port: Some(9001), .. } })
+            Cli::try_parse_from(["motions", "server", "start", "--port", "9001"])
+                .unwrap()
+                .command,
+            Some(Command::Server {
+                command: ServerCommand::Start {
+                    port: Some(9001),
+                    ..
+                }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "server", "stop", "--force"]).unwrap().command,
-            Some(Command::Server { command: ServerCommand::Stop { force: true, .. } })
+            Cli::try_parse_from(["motions", "server", "stop", "--force"])
+                .unwrap()
+                .command,
+            Some(Command::Server {
+                command: ServerCommand::Stop { force: true, .. }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "server", "restart", "--port", "9002"]).unwrap().command,
-            Some(Command::Server { command: ServerCommand::Restart { port: Some(9002), .. } })
+            Cli::try_parse_from(["motions", "server", "restart", "--port", "9002"])
+                .unwrap()
+                .command,
+            Some(Command::Server {
+                command: ServerCommand::Restart {
+                    port: Some(9002),
+                    ..
+                }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "mcp", "status"]).unwrap().command,
-            Some(Command::Mcp { action: Some(McpCommand::Status), .. })
+            Cli::try_parse_from(["motions", "mcp", "status"])
+                .unwrap()
+                .command,
+            Some(Command::Mcp {
+                action: Some(McpCommand::Status),
+                ..
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "mcp", "config"]).unwrap().command,
-            Some(Command::Mcp { action: Some(McpCommand::Config), .. })
+            Cli::try_parse_from(["motions", "mcp", "config"])
+                .unwrap()
+                .command,
+            Some(Command::Mcp {
+                action: Some(McpCommand::Config),
+                ..
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "mcp", "install", "--clients", "antigravity,cursor", "--transport", "http", "--dry-run"]).unwrap().command,
-            Some(Command::Mcp { action: Some(McpCommand::Install { dry_run: true, .. }), .. })
+            Cli::try_parse_from([
+                "motions",
+                "mcp",
+                "install",
+                "--clients",
+                "antigravity,cursor",
+                "--transport",
+                "http",
+                "--dry-run"
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Mcp {
+                action: Some(McpCommand::Install { dry_run: true, .. }),
+                ..
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "service", "status"]).unwrap().command,
-            Some(Command::Service { command: ServiceCommand::Status { port: 8765 } })
+            Cli::try_parse_from(["motions", "service", "status"])
+                .unwrap()
+                .command,
+            Some(Command::Service {
+                command: ServiceCommand::Status { port: 8765 }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "service", "install", "--dry-run"]).unwrap().command,
-            Some(Command::Service { command: ServiceCommand::Install { dry_run: true, .. } })
+            Cli::try_parse_from(["motions", "service", "install", "--dry-run"])
+                .unwrap()
+                .command,
+            Some(Command::Service {
+                command: ServiceCommand::Install { dry_run: true, .. }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "path", "status"]).unwrap().command,
-            Some(Command::Path { command: PathCommand::Status })
+            Cli::try_parse_from(["motions", "path", "status"])
+                .unwrap()
+                .command,
+            Some(Command::Path {
+                command: PathCommand::Status
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "path", "install", "--dry-run", "--auto"]).unwrap().command,
-            Some(Command::Path { command: PathCommand::Install { dry_run: true, auto: true, .. } })
+            Cli::try_parse_from(["motions", "path", "install", "--dry-run", "--auto"])
+                .unwrap()
+                .command,
+            Some(Command::Path {
+                command: PathCommand::Install {
+                    dry_run: true,
+                    auto: true,
+                    ..
+                }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "path", "uninstall", "--dry-run"]).unwrap().command,
-            Some(Command::Path { command: PathCommand::Uninstall { dry_run: true } })
+            Cli::try_parse_from(["motions", "path", "uninstall", "--dry-run"])
+                .unwrap()
+                .command,
+            Some(Command::Path {
+                command: PathCommand::Uninstall { dry_run: true }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "splits", "lock"]).unwrap().command,
-            Some(Command::Splits { command: SplitsCommand::Lock })
+            Cli::try_parse_from(["motions", "splits", "lock"])
+                .unwrap()
+                .command,
+            Some(Command::Splits {
+                command: SplitsCommand::Lock
+            })
         ));
         let cli = Cli::try_parse_from([
-            "motions", "label", "autolabel",
-            "--provider", "gemini",
-            "--model", "gemini-2.5-flash",
-            "--api-key-env", "GEMINI_API_KEY",
-            "--base-url", "http://127.0.0.1:8080",
-            "--exercise-id", "squat",
-            "--max-tasks", "10",
+            "motions",
+            "label",
+            "autolabel",
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-2.5-flash",
+            "--api-key-env",
+            "GEMINI_API_KEY",
+            "--base-url",
+            "http://127.0.0.1:8080",
+            "--exercise-id",
+            "squat",
+            "--max-tasks",
+            "10",
             "--wait",
-        ]).unwrap();
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Label {
@@ -4540,17 +5731,34 @@ mod tests {
             }) if provider == "gemini" && model == "gemini-2.5-flash" && api_key_env == "GEMINI_API_KEY"
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "label", "import-gold", "--file", "/tmp/gold.json"]).unwrap().command,
-            Some(Command::Label { command: LabelCommand::ImportGold { .. } })
+            Cli::try_parse_from([
+                "motions",
+                "label",
+                "import-gold",
+                "--file",
+                "/tmp/gold.json"
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Label {
+                command: LabelCommand::ImportGold { .. }
+            })
         ));
         let cli = Cli::try_parse_from([
-            "motions", "label", "calibrate",
-            "--exercise-id", "squat",
-            "--kappa-threshold", "0.7",
-            "--min-samples", "3",
-            "--seed", "9",
+            "motions",
+            "label",
+            "calibrate",
+            "--exercise-id",
+            "squat",
+            "--kappa-threshold",
+            "0.7",
+            "--min-samples",
+            "3",
+            "--seed",
+            "9",
             "--apply",
-        ]).unwrap();
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Label {
@@ -4558,21 +5766,70 @@ mod tests {
             }) if (k - 0.7).abs() < 1e-6
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "label", "calibration"]).unwrap().command,
-            Some(Command::Label { command: LabelCommand::Calibration })
+            Cli::try_parse_from(["motions", "label", "calibration"])
+                .unwrap()
+                .command,
+            Some(Command::Label {
+                command: LabelCommand::Calibration
+            })
         ));
         // Invalid provider is a clap usage error (exit 2).
         assert_eq!(
-            run_from(["motions", "label", "autolabel", "--provider", "bad", "--model", "m", "--api-key-env", "E"]),
+            run_from([
+                "motions",
+                "label",
+                "autolabel",
+                "--provider",
+                "bad",
+                "--model",
+                "m",
+                "--api-key-env",
+                "E"
+            ]),
             2
         );
     }
 
     #[test]
+    fn adr038_cli_lines_data_scope_and_recipe_parse() {
+        let cli = Cli::try_parse_from([
+            "motions", "lines", "create", "--title", "Explore", "--data-scope",
+            "{\"exercise_id\":\"squat\"}", "--recipe", "{\"lr\":0.001}",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Lines { command: LinesCommand::Create { ref data_scope, ref recipe, .. } })
+                if data_scope.as_deref() == Some("{\"exercise_id\":\"squat\"}")
+                    && recipe.as_deref() == Some("{\"lr\":0.001}")
+        ));
+        let cli = Cli::try_parse_from([
+            "motions", "lines", "update", "line_0002", "--data-scope", "@scope.json",
+            "--recipe", "{}",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Lines { command: LinesCommand::Update { ref data_scope, ref recipe, .. } })
+                if data_scope.as_deref() == Some("@scope.json") && recipe.as_deref() == Some("{}")
+        ));
+        assert!(parse_optional_json_arg(Some("{bad".into()), "data-scope").is_err());
+    }
+
+    #[test]
     fn parity_flags_and_tui_cli_arguments_parse() {
         let cli = Cli::try_parse_from([
-            "motions", "--human", "videos", "list", "--split", "train", "--limit", "5", "--has-dots",
-        ]).unwrap();
+            "motions",
+            "--human",
+            "videos",
+            "list",
+            "--split",
+            "train",
+            "--limit",
+            "5",
+            "--has-dots",
+        ])
+        .unwrap();
         assert!(cli.human);
         assert!(matches!(
             cli.command,
@@ -4591,8 +5848,26 @@ mod tests {
             Some(Command::Extract { ref video_ids, skip_existing: true, .. }) if video_ids == &vec!["a".to_string(), "b".to_string()]
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "splits", "auto", "--train-ratio", "0.7", "--val-ratio", "0.15", "--seed", "9"]).unwrap().command,
-            Some(Command::Splits { command: SplitsCommand::Auto { train_ratio: Some(_), val_ratio: Some(_), seed: Some(9) } })
+            Cli::try_parse_from([
+                "motions",
+                "splits",
+                "auto",
+                "--train-ratio",
+                "0.7",
+                "--val-ratio",
+                "0.15",
+                "--seed",
+                "9"
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Splits {
+                command: SplitsCommand::Auto {
+                    train_ratio: Some(_),
+                    val_ratio: Some(_),
+                    seed: Some(9)
+                }
+            })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "jobs", "cancel", "job_1"]).unwrap().command,
@@ -4619,10 +5894,29 @@ mod tests {
             if v == "vid_1"
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "exercises", "save", "--json", "{}"]).unwrap().command,
-            Some(Command::Exercises { command: ExercisesCommand::Save { json: Some(_), file: None, stdin: false } })
+            Cli::try_parse_from(["motions", "exercises", "save", "--json", "{}"])
+                .unwrap()
+                .command,
+            Some(Command::Exercises {
+                command: ExercisesCommand::Save {
+                    json: Some(_),
+                    file: None,
+                    stdin: false
+                }
+            })
         ));
-        assert!(Cli::try_parse_from(["motions", "exercises", "save", "--file", "a.json", "--json", "{}"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "motions",
+                "exercises",
+                "save",
+                "--file",
+                "a.json",
+                "--json",
+                "{}"
+            ])
+            .is_err()
+        );
         assert!(matches!(
             Cli::try_parse_from(["motions", "testing", "eval", "testvid_1", "--engine", "baseline"]).unwrap().command,
             Some(Command::Testing { command: TestingCommand::Eval { ref id, engine: Some(ref e), .. } })
@@ -4633,15 +5927,32 @@ mod tests {
             Some(Command::Bundle { command: BundleCommand::Verify { dir: Some(ref d) } }) if d == "/tmp/b"
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "bundle", "bench", "--dir", "bundle", "--iters", "10"]).unwrap().command,
-            Some(Command::Bundle { command: BundleCommand::Bench { iters: 10, .. } })
+            Cli::try_parse_from([
+                "motions", "bundle", "bench", "--dir", "bundle", "--iters", "10"
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Bundle {
+                command: BundleCommand::Bench { iters: 10, .. }
+            })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "shootout", "--clips", "a.mp4", "--pose-model", "m.onnx"]).unwrap().command,
+            Cli::try_parse_from([
+                "motions",
+                "shootout",
+                "--clips",
+                "a.mp4",
+                "--pose-model",
+                "m.onnx"
+            ])
+            .unwrap()
+            .command,
             Some(Command::Shootout { .. })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "stress-test"]).unwrap().command,
+            Cli::try_parse_from(["motions", "stress-test"])
+                .unwrap()
+                .command,
             Some(Command::StressTest { .. })
         ));
         assert!(matches!(
@@ -4657,23 +5968,40 @@ mod tests {
             Some(Command::Update { command: None })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "update", "check", "--force"]).unwrap().command,
-            Some(Command::Update { command: Some(UpdateCommand::Check { force: true, .. }) })
+            Cli::try_parse_from(["motions", "update", "check", "--force"])
+                .unwrap()
+                .command,
+            Some(Command::Update {
+                command: Some(UpdateCommand::Check { force: true, .. })
+            })
         ));
         assert!(matches!(
             Cli::try_parse_from(["motions", "update", "install", "--target", "desktop", "--dry-run"]).unwrap().command,
             Some(Command::Update { command: Some(UpdateCommand::Install { ref target, dry_run: true, .. }) }) if target == "desktop"
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "update", "prefs", "--auto-check", "false"]).unwrap().command,
-            Some(Command::Update { command: Some(UpdateCommand::Prefs { auto_check: Some(false), .. }) })
+            Cli::try_parse_from(["motions", "update", "prefs", "--auto-check", "false"])
+                .unwrap()
+                .command,
+            Some(Command::Update {
+                command: Some(UpdateCommand::Prefs {
+                    auto_check: Some(false),
+                    ..
+                })
+            })
         ));
     }
 
     #[test]
     fn slice_1b_tags_extract_train_and_signals_cli_arguments_parse() {
         let cli = Cli::try_parse_from([
-            "motions", "labels", "tag", "lbl_1", "lbl_2", "--add", "side_view,clean",
+            "motions",
+            "labels",
+            "tag",
+            "lbl_1",
+            "lbl_2",
+            "--add",
+            "side_view,clean",
         ])
         .expect("labels tag parse");
         assert!(matches!(
@@ -4725,7 +6053,21 @@ mod tests {
                 if s == "accepted"
         ));
         assert_eq!(
-            run_from(["motions", "labels", "create", "--video-id", "v", "--start-ms", "0", "--end-ms", "10", "--quality", "good", "--status", "gold"]),
+            run_from([
+                "motions",
+                "labels",
+                "create",
+                "--video-id",
+                "v",
+                "--start-ms",
+                "0",
+                "--end-ms",
+                "10",
+                "--quality",
+                "good",
+                "--status",
+                "gold"
+            ]),
             2
         );
         assert!(matches!(
@@ -4734,8 +6076,13 @@ mod tests {
                 if id == "movenet_thunder"
         ));
         assert!(matches!(
-            Cli::try_parse_from(["motions", "train", "--allow-mixed-pose-models"]).unwrap().command,
-            Some(Command::Train { allow_mixed_pose_models: true, .. })
+            Cli::try_parse_from(["motions", "train", "--allow-mixed-pose-models"])
+                .unwrap()
+                .command,
+            Some(Command::Train {
+                allow_mixed_pose_models: true,
+                ..
+            })
         ));
         assert!(matches!(
             Cli::try_parse_from([
@@ -4750,8 +6097,12 @@ mod tests {
     #[test]
     fn slice_2_3_methods_evaluate_dots_and_joint_map_cli_arguments_parse() {
         assert!(matches!(
-            Cli::try_parse_from(["motions", "methods", "list"]).unwrap().command,
-            Some(Command::Methods { command: MethodsCommand::List })
+            Cli::try_parse_from(["motions", "methods", "list"])
+                .unwrap()
+                .command,
+            Some(Command::Methods {
+                command: MethodsCommand::List
+            })
         ));
         assert!(matches!(
             Cli::try_parse_from([
@@ -4837,10 +6188,7 @@ mod tests {
 
     #[test]
     fn usage_errors_map_to_exit_code_two() {
-        assert_eq!(
-            run_from(["motions", "settings", "set", "not_a_pair"]),
-            2
-        );
+        assert_eq!(run_from(["motions", "settings", "set", "not_a_pair"]), 2);
         assert_eq!(run_from(["motions", "unknown-command"]), 2);
     }
 
@@ -4868,20 +6216,37 @@ mod tests {
         let mut has_token = false;
         for ch in input.chars() {
             if in_single {
-                if ch == '\'' { in_single = false; } else { cur.push(ch); }
+                if ch == '\'' {
+                    in_single = false;
+                } else {
+                    cur.push(ch);
+                }
             } else if in_double {
-                if ch == '"' { in_double = false; } else { cur.push(ch); }
+                if ch == '"' {
+                    in_double = false;
+                } else {
+                    cur.push(ch);
+                }
             } else {
                 match ch {
-                    '\'' => { in_single = true; has_token = true; }
-                    '"' => { in_double = true; has_token = true; }
+                    '\'' => {
+                        in_single = true;
+                        has_token = true;
+                    }
+                    '"' => {
+                        in_double = true;
+                        has_token = true;
+                    }
                     c if c.is_whitespace() => {
                         if has_token || !cur.is_empty() {
                             out.push(std::mem::take(&mut cur));
                             has_token = false;
                         }
                     }
-                    _ => { cur.push(ch); has_token = true; }
+                    _ => {
+                        cur.push(ch);
+                        has_token = true;
+                    }
                 }
             }
         }
@@ -4905,7 +6270,11 @@ mod tests {
                 continue;
             }
             // Skip alternation (`list|import`) or optional-bracket notation (`[--human]`) or ellipsis (`...`).
-            if span.contains('|') || span.contains('[') || span.contains(']') || span.contains("...") {
+            if span.contains('|')
+                || span.contains('[')
+                || span.contains(']')
+                || span.contains("...")
+            {
                 continue;
             }
             // Replace <placeholder> tokens with a benign literal token.
@@ -4915,10 +6284,16 @@ mod tests {
                 if c == '<' {
                     let mut inner = String::new();
                     for c2 in chars.by_ref() {
-                        if c2 == '>' { break; }
+                        if c2 == '>' {
+                            break;
+                        }
                         inner.push(c2);
                     }
-                    cleaned.push_str(if inner.is_empty() { "demo" } else { "demo_value" });
+                    cleaned.push_str(if inner.is_empty() {
+                        "demo"
+                    } else {
+                        "demo_value"
+                    });
                 } else {
                     cleaned.push(c);
                 }
@@ -4926,20 +6301,31 @@ mod tests {
             let mut words = vec!["motions".to_string()];
             words.extend(split_shell_words(&cleaned[8..]));
             let res = Cli::try_parse_from(&words);
-            assert!(res.is_ok(), "guide command `{span}` failed clap parse: {:?}", res.err().map(|e| e.to_string()));
+            assert!(
+                res.is_ok(),
+                "guide command `{span}` failed clap parse: {:?}",
+                res.err().map(|e| e.to_string())
+            );
             checked += 1;
         }
-        assert!(checked >= 20, "expected to parse at least 20 literal CLI examples from guide, got {checked}");
+        assert!(
+            checked >= 20,
+            "expected to parse at least 20 literal CLI examples from guide, got {checked}"
+        );
     }
 
     #[test]
     fn label_next_without_model_exits_usage_two_without_network() {
+        assert_eq!(run_from(["motions", "--no-autostart", "label", "next"]), 2);
         assert_eq!(
-            run_from(["motions", "--no-autostart", "label", "next"]),
-            2
-        );
-        assert_eq!(
-            run_from(["motions", "--no-autostart", "label", "next", "--model", "  "]),
+            run_from([
+                "motions",
+                "--no-autostart",
+                "label",
+                "next",
+                "--model",
+                "  "
+            ]),
             2
         );
     }
@@ -4992,7 +6378,8 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
-        let defaults = Cli::try_parse_from(["motions", "setup", "python"]).expect("setup python defaults");
+        let defaults =
+            Cli::try_parse_from(["motions", "setup", "python"]).expect("setup python defaults");
         assert!(matches!(
             defaults.command,
             Some(Command::Setup {
@@ -5005,13 +6392,17 @@ mod tests {
                 }
             }) if cuda == "auto" && cuda_channel == "auto"
         ));
-        assert!(Cli::try_parse_from(["motions", "setup", "python", "--cuda-channel", "cu999"]).is_err());
+        assert!(
+            Cli::try_parse_from(["motions", "setup", "python", "--cuda-channel", "cu999"]).is_err()
+        );
         assert!(Cli::try_parse_from(["motions", "setup", "python", "--cuda", "mps"]).is_err());
 
         let check = Cli::try_parse_from(["motions", "setup", "check"]).expect("setup check parses");
         assert!(matches!(
             check.command,
-            Some(Command::Setup { command: SetupCommand::Check })
+            Some(Command::Setup {
+                command: SetupCommand::Check
+            })
         ));
     }
 
@@ -5049,7 +6440,10 @@ mod tests {
             "envSetupRecreate",
             "envSetupAllowDowngrade",
         ] {
-            assert!(js.contains(needle), "ui/app.js must read and send #{needle}");
+            assert!(
+                js.contains(needle),
+                "ui/app.js must read and send #{needle}"
+            );
         }
         assert!(
             js.contains("/api/environment/accelerator/check"),
@@ -5144,7 +6538,11 @@ mod tests {
         );
         assert!(props.get("allow_downgrade").is_some());
         let health = find_tool("server_health");
-        assert!(health["inputSchema"]["properties"].get("refresh_accelerator").is_some());
+        assert!(
+            health["inputSchema"]["properties"]
+                .get("refresh_accelerator")
+                .is_some()
+        );
 
         // TUI action registry and CLI previews.
         let actions = crate::tui::actions::all_actions();

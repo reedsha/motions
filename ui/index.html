@@ -33,6 +33,26 @@
         </button>
       </div>
 
+      <div class="adr-session-wrap" id="adrSessionWrap">
+        <button
+          type="button"
+          class="adr-session-btn"
+          id="adrSessionButton"
+          data-adr-pop-toggle="session"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          aria-controls="adrSessionPopover"
+          title="Connected Training session — independent Steps 1–8 workspace"
+        >
+          <span class="adr-session-btn-text">
+            <small>Training session</small>
+            <strong id="adrSessionButtonTitle">Main Training session</strong>
+          </span>
+          <span class="adr-session-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="adr-popover adr-session-popover hidden" id="adrSessionPopover" role="menu" aria-label="Training sessions"></div>
+      </div>
+
       <nav class="sidebar-nav" aria-label="motions-lab views">
         <button
           type="button"
@@ -170,6 +190,7 @@
           <div class="toolbar-left">
             <h1>Testing</h1>
             <span class="badge neutral" id="trainedModelPill">No trained model</span>
+            <span class="badge neutral mono" id="testingSessionPill" title="Connected Training session — the session whose champion model is loaded here">Session: …</span>
             <div class="session-pill" id="sessionPill">Idle</div>
           </div>
           <div class="toolbar-controls">
@@ -190,6 +211,7 @@
             </div>
             <input type="file" id="quickUploadInput" accept="video/*" class="hidden" />
             <input type="file" id="step3DotsImportInput" accept="application/json,.json" class="hidden" />
+            <input type="file" id="step6GoldImportInput" accept="application/json,.json" class="hidden" />
             <button type="button" id="btnQuickUploadVideo" class="btn btn-secondary btn-sm" title="Pick a local video file to test (Testing only — never added to Training)">
               <svg class="icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M8 10.5V3.5m0 0L5.2 6.3M8 3.5l2.8 2.8M3 11.5v1a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -481,6 +503,10 @@
                   <span class="tr-ps-kicker">Training Pipeline · 4 Stages · 8 Steps</span>
                   <span class="badge accent mono" id="trRunPill">Run 1</span>
                   <span class="badge neutral mono" id="trOverallPill">0 / 8 steps · Stage 1 active</span>
+                  <span class="adr-line-wrap" id="adrLineWrapOverview">
+                    <button type="button" class="adr-line-btn" id="adrLineButtonOverview" data-adr-pop-toggle="line-overview" aria-haspopup="menu" aria-expanded="false" aria-controls="adrLinePopoverOverview" title="Experiment line in this Training session (shared Steps 1–6)"><span class="adr-line-btn-caption">Line</span><strong class="adr-line-btn-title">Main</strong><span class="adr-line-btn-dot is-active" title="Active" aria-hidden="true"></span><span class="sr-only">Line status: Active</span><svg class="adr-line-btn-caret" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                    <div class="adr-popover adr-line-popover hidden" id="adrLinePopoverOverview" role="menu" aria-label="Experiment lines"></div>
+                  </span>
                 </div>
                 <span class="tr-ps-hint" id="trPipelineHint">Click any stage or numbered step below, or jump from the left sidebar</span>
               </div>
@@ -524,6 +550,7 @@
                   <div class="tr-preset-section">
                     <span class="tr-preset-label">Quick prompt presets</span>
                     <div class="tr-preset-grid" id="trPromptPresets" role="group" aria-label="Agent prompt presets">
+                      <button type="button" class="tr-preset-chip tr-preset-chip-wide" data-tr-preset="setup">First-time setup</button>
                       <button type="button" class="tr-preset-chip" data-tr-preset="import">Import dataset</button>
                       <button type="button" class="tr-preset-chip" data-tr-preset="prep">Prep dots &amp; splits</button>
                       <button type="button" class="tr-preset-chip" data-tr-preset="label">Label pending reps</button>
@@ -548,6 +575,10 @@
                   <div class="step-ws-title-block">
                     <div class="step-ws-eyebrow-row">
                       <span id="stageStepKicker" class="step-ws-kicker">STEP 1 OF 8 · 01 · INPUTS</span>
+                      <span class="adr-line-wrap" id="adrLineWrapStep">
+                        <button type="button" class="adr-line-btn" id="adrLineButtonStep" data-adr-pop-toggle="line-step" aria-haspopup="menu" aria-expanded="false" aria-controls="adrLinePopoverStep" title="Experiment line in this Training session (shared Steps 1–6)"><span class="adr-line-btn-caption">Line</span><strong class="adr-line-btn-title">Main</strong><span class="adr-line-btn-dot is-active" title="Active" aria-hidden="true"></span><span class="sr-only">Line status: Active</span><svg class="adr-line-btn-caret" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                        <div class="adr-popover adr-line-popover hidden" id="adrLinePopoverStep" role="menu" aria-label="Experiment lines"></div>
+                      </span>
                       <span id="outputNodePill" class="badge neutral">Not started</span>
                     </div>
                     <h2 id="outputNodeTitle">Choose a seeing model</h2>
@@ -560,10 +591,7 @@
                   <span id="wsStepStatusText" class="step-ws-status-text"></span>
                   <span id="wsPrereqJump" class="step-ws-prereq-jump"></span>
                 </div>
-                <div id="agentHandoffPanel" class="agent-handoff-panel hidden"></div>
               </header>
-
-              <div id="stepManualBox" class="step-takeover-panel hidden"></div>
 
               <div id="stepWorkspaceScroll" class="step-ws-scroll">
                 <div id="theaterBody" class="step-ws-body"></div>
@@ -924,6 +952,50 @@
             <div class="clip-inspector-footer hidden" id="clipInspectorFooter"></div>
           </aside>
 
+          <!-- Slide-over Experiment-line drawer (ADR-038 Slice 1B) -->
+          <aside class="studio-drawer studio-drawer-wide" id="experimentLineDrawer" aria-label="Experiment line management" aria-hidden="true">
+            <div class="studio-drawer-head">
+              <div class="monitor-title-group">
+                <h2>Experiment line</h2>
+                <span class="badge neutral" id="adrLineDrawerBadge">Main</span>
+              </div>
+              <button type="button" id="btnCloseExperimentLineDrawer" class="icon-btn" title="Close line drawer (Esc)" aria-label="Close experiment line drawer">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+              </button>
+            </div>
+            <div class="studio-drawer-scroll" id="experimentLineDrawerBody">
+              <p class="empty-inline padded-empty">Loading experiment line…</p>
+            </div>
+          </aside>
+
+          <!-- Slide-over Agent handoff drawer (opened from "Ask AI agent") -->
+          <aside class="studio-drawer studio-drawer-wide" id="agentHandoffDrawer" aria-label="Hand off to AI agent" aria-hidden="true">
+            <div class="studio-drawer-head">
+              <div class="monitor-title-group">
+                <h2 id="agentHandoffDrawerTitle">Hand off to AI agent</h2>
+                <span class="badge neutral">MCP prompt</span>
+              </div>
+              <button type="button" id="btnCloseAgentHandoffDrawer" class="icon-btn" title="Close agent handoff (Esc)" aria-label="Close agent handoff">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+              </button>
+            </div>
+            <div class="studio-drawer-scroll" id="agentHandoffDrawerBody"></div>
+          </aside>
+
+          <!-- Slide-over Step takeover drawer (opened from "Do this step myself" / "Manual controls") -->
+          <aside class="studio-drawer studio-drawer-wide" id="stepTakeoverDrawer" aria-label="Manual controls for this step" aria-hidden="true">
+            <div class="studio-drawer-head">
+              <div class="monitor-title-group">
+                <h2 id="stepTakeoverDrawerTitle">Manual controls</h2>
+                <span class="badge accent">Takeover</span>
+              </div>
+              <button type="button" id="btnCloseStepTakeoverDrawer" class="icon-btn" title="Close manual controls (Esc)" aria-label="Close manual controls">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+              </button>
+            </div>
+            <div class="studio-drawer-scroll" id="stepTakeoverDrawerBody"></div>
+          </aside>
+
           <!-- Step 6 Exercise Profile JSON viewer / editor modal -->
           <div class="ws-modal-backdrop hidden" id="exerciseProfileModal" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
             <div class="ws-modal">
@@ -1067,7 +1139,7 @@
                       <button type="button" id="btnMcpConnectSelected" class="btn btn-primary btn-sm">Connect Selected</button>
                     </div>
                   </div>
-                  <p class="panel-note">Detected AI agents are pre-checked below. Connecting adds <code>motions</code> safely to each agent's config (with a <code>.motions.bak</code> backup first) so asking any agent to use motions MCP gives it all 70 tools and guided onboarding prompts.</p>
+                  <p class="panel-note">Detected AI agents are pre-checked below. Connecting adds <code>motions</code> safely to each agent's config (with a <code>.motions.bak</code> backup first) so asking any agent to use motions MCP gives it all 80 tools and guided onboarding prompts.</p>
                   <div id="mcpInstallResult" class="inline-banner info hidden" role="status" aria-live="polite"></div>
                   <div id="mcpClientsList" class="mcp-clients-list" aria-live="polite">
                     <p class="panel-note">Checking installed AI agents…</p>
@@ -1495,6 +1567,26 @@
                         <input type="number" id="setSplitSeed" min="0" step="1" aria-describedby="help-setSplitSeed" required />
                       </div>
                     </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setMaxTestEvals">Locked-test evaluation budget</label>
+                        <p class="field-help" id="help-setMaxTestEvals">Max evaluations allowed against the locked test split before further runs require explicit acknowledgement (1–1000).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="number" id="setMaxTestEvals" min="1" max="1000" step="1" aria-describedby="help-setMaxTestEvals" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setAllowCustomMethods">Allow custom training methods</label>
+                        <p class="field-help" id="help-setAllowCustomMethods">Opt in to trusted local Python methods in your data folder's methods/ directory (loopback only, same as CLI/TUI/MCP).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="checkbox" id="setAllowCustomMethods" aria-describedby="help-setAllowCustomMethods" />
+                      </div>
+                    </div>
                   </div>
 
                   <h3 class="pref-subhead">Agent Labeling Queue</h3>
@@ -1506,6 +1598,16 @@
                       </div>
                       <div class="pref-control">
                         <input type="number" id="setConsensusMinVotes" min="1" max="5" step="1" aria-describedby="help-setConsensusMinVotes" required />
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-copy">
+                        <label for="setDistinctModels">Require distinct reviewer models</label>
+                        <p class="field-help" id="help-setDistinctModels">Only count votes from distinct model names toward consensus (same as CLI/TUI/MCP).</p>
+                      </div>
+                      <div class="pref-control">
+                        <input type="checkbox" id="setDistinctModels" aria-describedby="help-setDistinctModels" />
                       </div>
                     </div>
 

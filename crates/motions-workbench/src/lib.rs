@@ -9,6 +9,8 @@ pub mod embedded;
 pub mod evidence;
 pub mod guide;
 pub mod labeling;
+pub mod lineage;
+pub mod lines;
 pub mod mcp;
 pub mod mcp_install;
 pub mod methods;
@@ -18,6 +20,7 @@ pub mod python_env;
 pub mod routes;
 pub mod rubrics;
 pub mod service;
+pub mod sessions;
 pub mod state;
 pub mod updater;
 
@@ -34,9 +37,17 @@ pub use evidence::{
     build_cards_for_video,
 };
 pub use labeling::{
-    ApplyOutcome, ApplyParams, LabelFilterQuery, NextTaskQuery, ResolveLabelRequest, SubmitFaultAnswer,
-    SubmitLabelRequest, apply_submission_to_labels, compute_contradictions, lease_next_task,
-    resolve_consensus, validate_submission,
+    ApplyOutcome, ApplyParams, LabelFilterQuery, NextTaskQuery, ResolveLabelRequest,
+    SubmitFaultAnswer, SubmitLabelRequest, apply_submission_to_labels, compute_contradictions,
+    lease_next_task, resolve_consensus, validate_submission,
+};
+pub use lineage::{
+    CompatibilityReport, InferenceCostEstimate, LineageGuardError, ParentRunInfo, RunStrategy,
+};
+pub use lines::{
+    CreateLineRequest, ExperimentLineOutcome, ExperimentLineRecord, ExperimentLineStatus,
+    ExperimentLinesStore, LineDataMode, LineDecisionEntry, LineDriftSummary, LineGuardError,
+    LineWorkingBrief, UpdateLineRequest,
 };
 pub use profiles::{
     BodyRegion, ExerciseProfile, LegacyRubricMigrationReport, ProfileSource, SaveProfileOutcome,
@@ -53,6 +64,10 @@ pub use rubrics::{
     ReferenceDeviationRule, Rubric, RubricFault, compare_pose_profiles, evaluate_code_faults,
     evaluate_code_faults_full, evaluate_code_faults_with_signals, load_rubric,
     load_rubrics_from_dir,
+};
+pub use sessions::{
+    CreateSessionRequest, SessionCatalog, SessionGuardError, TrainingSessionRecord,
+    TrainingSessionStatus, TrainingSessionSummary, UpdateSessionRequest,
 };
 pub use state::{
     AppState, FaultDecider, FaultVerdict, GoldFaultVerdict, GoldReference, LabelSource, LabelStatus,
@@ -174,7 +189,10 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
         "embedded UI"
     };
     let record_data_dir = data_dir.clone();
+    // AppState::new auto-ensures the ADR-038 session catalog (`session_0001`) and the
+    // Main experiment line (`line_0001`) for this connected data dir.
     let mut state = AppState::new(repo_root, data_dir, ui_dir, bundle_dir)?;
+    let connected_session_id = state.session_id.clone();
     let shutdown_notify = state.shutdown_notify.clone();
 
     let addr = SocketAddr::new(opts.host, opts.port);
@@ -255,11 +273,11 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
 
     if bound.ip().is_loopback() {
         println!(
-            "motions workbench listening at http://{bound} (local-only, {ui_source}, MCP HTTP at http://{bound}/mcp)"
+            "motions workbench listening at http://{bound} (local-only, {ui_source}, session {connected_session_id}, MCP HTTP at http://{bound}/mcp)"
         );
     } else {
         println!(
-            "motions workbench listening at http://{bound} (LAN mode — trusted local network only, {ui_source}, MCP HTTP at http://{bound}/mcp)"
+            "motions workbench listening at http://{bound} (LAN mode — trusted local network only, {ui_source}, session {connected_session_id}, MCP HTTP at http://{bound}/mcp)"
         );
     }
     axum::serve(listener, app)

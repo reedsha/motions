@@ -34,7 +34,7 @@ fn build_server_instructions(client: &MotionsClient) -> String {
          Connected workbench: {} | Actor: {}\n\
          \n\
          ONBOARDING & WORKING WITH THE USER (follow this whenever a user asks to use motions):\n\
-         1) First call `server_health` AND `pipeline_status` before making assumptions. Check `environment` (`ffmpeg_available`, `python_training_ready`, `training_scripts_ready`, `motions_cli_on_path`), `active_pose_model_id`, `counts`, `bundle_loaded`, `configured_api_key_envs`, and `next_action`. Need the full manual, dataset manifest JSON schema, labeling loop, or troubleshooting? Call `motions_guide` (topics: `overview`, `quickstart`, `labeling`, `troubleshooting`, `all`) or read MCP resources `motions://guide/*`.\n\
+         1) First call `server_health` AND `pipeline_status` before making assumptions. Check `environment` (`ffmpeg_available`, `python_training_ready`, `training_scripts_ready`, `motions_cli_on_path`), `active_pose_model_id`, `counts`, `bundle_loaded`, `configured_api_key_envs`, and `next_action`. Then identify the connected Training session with `training_sessions_list` (the entry where `is_connected` is true) and inspect the relevant Experiment line with `experiment_lines_list` / `experiment_lines_get` (pass `line_id` to `pipeline_status`, `runs_list`, `train_start`, and `runs_combine` to scope work to that line). This MCP connection is bound to one connected Training session: creating a new session with `training_sessions_create` does NOT switch this connection, so always pass `session_id` / `line_id` explicitly and update the line's working brief and decisions (`experiment_lines_update`) as you learn. Session and line context is also available as MCP resources `motions://training-sessions/{{id}}/context` and `motions://training-sessions/{{id}}/lines/{{line_id}}/context`; never load every run report into context up front. Need the full manual, dataset manifest JSON schema, labeling loop, or troubleshooting? Call `motions_guide` (topics: `overview`, `quickstart`, `labeling`, `troubleshooting`, `all`) or read MCP resources `motions://guide/*`.\n\
          2) Explain in plain, everyday English what `motions` does (trains a local movement-judging model in 8 steps: Seeing Model -> Videos -> Body Dots -> Person Splits -> Rep Cards -> Labels -> Train -> Verified Bundle), what is already ready on this machine, and if anything is missing (e.g., `ffmpeg` or Python training venv — call `environment_setup_python` if `python_training_ready` is false).\n\
          3) Ask the user concise, helpful questions before downloading models, importing data, or launching long jobs:\n\
             - What do you want to do right now (start a new training run, import videos, review/label reps, inspect/roll back training runs, or check an exported bundle)?\n\
@@ -55,80 +55,292 @@ fn build_server_instructions(client: &MotionsClient) -> String {
     )
 }
 
+const PROMPT_CONTEXT_MAX_CHARS: usize = 1400;
+
+fn prompt_arg(name: &str, description: &str) -> Value {
+    json!({ "name": name, "description": description, "required": false })
+}
+
+fn with_prompt_context_args(mut args: Vec<Value>) -> Vec<Value> {
+    args.push(prompt_arg(
+        "session_id",
+        "Optional Training session ID for the compact context (defaults to the connected session; a different session requires reconnecting before live work)",
+    ));
+    args.push(prompt_arg(
+        "line_id",
+        "Optional Experiment line ID used to scope status and context (defaults to Main; pass explicitly for non-Main work)",
+    ));
+    args
+}
+
 /// Returns the guided MCP prompts exposed by `prompts/list`.
 pub fn prompt_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "motions_get_started",
-            "description": "Inspect local readiness and pipeline status, explain motions in plain language, and ask the user the right questions on how to proceed.",
-            "arguments": [
-                {
-                    "name": "user_goal",
-                    "description": "Optional goal stated by the user (e.g., train a squat model, label reps, check readiness)",
-                    "required": false
-                }
-            ]
+            "description": "Inspect compact local readiness and pipeline context, explain motions in plain language, and ask before any setup changes.",
+            "arguments": with_prompt_context_args(vec![prompt_arg(
+                "user_goal",
+                "Optional goal stated by the user (e.g., train a squat model, label reps, check readiness)"
+            )])
         }),
         json!({
             "name": "motions_run_training_pipeline",
-            "description": "Step-by-step playbook to run the full 8-step local motions training pipeline with checkpoints and licence/split guardrails.",
-            "arguments": [
-                {
-                    "name": "exercise_id",
-                    "description": "Optional target exercise ID (e.g., squat, glute_bridge, bird_dog)",
-                    "required": false
-                },
-                {
-                    "name": "dataset_path",
-                    "description": "Optional path to a local dataset manifest JSON or folder of videos",
-                    "required": false
-                }
-            ]
+            "description": "Step-by-step playbook with compact session/line/next-action context, checkpoints, and licence/split guardrails; detailed reports stay on demand.",
+            "arguments": with_prompt_context_args(vec![
+                prompt_arg(
+                    "exercise_id",
+                    "Optional target exercise ID (e.g., squat, glute_bridge, bird_dog)"
+                ),
+                prompt_arg(
+                    "dataset_path",
+                    "Optional path to a local dataset manifest JSON or folder of videos"
+                ),
+            ])
         }),
         json!({
             "name": "motions_label_reps",
-            "description": "Guided vision-labeling workflow using leased task cards, exercise rubrics, JPEG payload optimization, and consensus checks.",
-            "arguments": [
-                {
-                    "name": "model",
-                    "description": "Optional model identifier for independent vote tracking",
-                    "required": false
-                },
-                {
-                    "name": "exercise_id",
-                    "description": "Optional exercise filter (e.g., squat, glute_bridge, bird_dog)",
-                    "required": false
-                }
-            ]
+            "description": "Guided vision labeling with compact queue/session/line context, leased task cards, JPEG optimization, and consensus checks.",
+            "arguments": with_prompt_context_args(vec![
+                prompt_arg(
+                    "model",
+                    "Optional reviewer identifier for independent vote tracking (defaults to the connected MCP actor)"
+                ),
+                prompt_arg(
+                    "exercise_id",
+                    "Optional exercise filter (e.g., squat, glute_bridge, bird_dog)"
+                ),
+            ])
         }),
     ]
 }
 
-fn get_prompt_messages(name: &str, args: &Value) -> Result<Value, (i64, String)> {
-    let arg_str = |key: &str| -> Option<String> {
-        args.get(key)
+fn prompt_arg_string(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn truncate_prompt_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let mut truncated: String = value
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    truncated.push('…');
+    truncated
+}
+
+fn compact_prompt_text(value: &str, max_chars: usize) -> String {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_prompt_chars(&normalized, max_chars)
+}
+
+fn compact_prompt_json(value: &Value, max_chars: usize) -> String {
+    compact_prompt_text(&compact_json(value), max_chars)
+}
+
+fn cap_prompt_context(essential: Vec<String>, optional: Vec<String>) -> String {
+    let mut block = essential.join("\n");
+    for line in optional {
+        let candidate = format!("{block}\n{line}");
+        if candidate.chars().count() <= PROMPT_CONTEXT_MAX_CHARS {
+            block = candidate;
+        }
+    }
+    truncate_prompt_chars(&block, PROMPT_CONTEXT_MAX_CHARS)
+}
+
+/// Builds a small live snapshot for `prompts/get`. Full session/line contexts and
+/// run reports are deliberately read only by the agent when a task needs them.
+fn build_compact_prompt_context(client: &MotionsClient, name: &str, args: &Value) -> String {
+    let (connected_session_id, connected_line_id) = connected_session_and_main_line(client)
+        .unwrap_or_else(|| {
+            (
+                FALLBACK_CONNECTED_SESSION_ID.to_string(),
+                FALLBACK_MAIN_LINE_ID.to_string(),
+            )
+        });
+    let session_id = prompt_arg_string(args, "session_id").unwrap_or(connected_session_id.clone());
+    let line_id = prompt_arg_string(args, "line_id").unwrap_or(connected_line_id);
+    let safe_session_id = compact_prompt_text(&session_id, 80);
+    let safe_line_id = compact_prompt_text(&line_id, 80);
+    let mut essential = vec![
+        "[Compact context — live snapshot when available; refresh only if stale]".to_string(),
+        format!("Context: session_id=\"{safe_session_id}\" · line_id=\"{safe_line_id}\"."),
+        format!(
+            "Scope: training_sessions_get(session_id=\"{safe_session_id}\"); experiment_lines_get(line_id=\"{safe_line_id}\"); pass line_id to line-scoped tools."
+        ),
+    ];
+
+    if session_id != connected_session_id {
+        essential.push(format!(
+            "Session mismatch: this MCP connection is bound to \"{connected_session_id}\". Reconnect/open \"{safe_session_id}\" before live work; no live status was injected."
+        ));
+        essential.push(
+            "Details on demand: after reconnecting, read only the task-specific session/line context; never dump all runs/reports."
+                .to_string(),
+        );
+        return cap_prompt_context(essential, Vec::new());
+    }
+
+    let status = client
+        .get_with_query("/api/pipeline/status", &[("line_id", line_id.as_str())])
+        .ok();
+    let status_matches = status.as_ref().is_some_and(|snapshot| {
+        let snapshot_session = snapshot
+            .get("session_id")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
+            .unwrap_or(connected_session_id.as_str());
+        let snapshot_line = snapshot
+            .get("line_id")
+            .and_then(Value::as_str)
+            .unwrap_or(line_id.as_str());
+        snapshot_session == session_id && snapshot_line == line_id
+    });
+    if status_matches {
+        if let Some(next) = status
+            .as_ref()
+            .and_then(|snapshot| snapshot.get("next_action"))
+        {
+            let explanation = compact_prompt_text(
+                next.get("explanation").and_then(Value::as_str).unwrap_or(""),
+                160,
+            );
+            let step_id = compact_prompt_text(
+                next.get("step_id").and_then(Value::as_str).unwrap_or(""),
+                40,
+            );
+            let tool = compact_prompt_text(
+                next.get("mcp_tool").and_then(Value::as_str).unwrap_or(""),
+                80,
+            );
+            let tool_args = compact_prompt_json(next.get("mcp_args").unwrap_or(&Value::Null), 120);
+            let command = compact_prompt_text(
+                next.get("command").and_then(Value::as_str).unwrap_or(""),
+                120,
+            );
+            essential.push(format!(
+                "Pipeline next: {explanation} [{step_id}]. Tool: `{tool}` args `{tool_args}`; CLI: `{command}`."
+            ));
+        }
+    } else {
+        essential.push(format!(
+            "Pipeline: live scoped status unavailable; call `pipeline_status(line_id=\"{safe_line_id}\")` before acting."
+        ));
+    }
+    essential.push(format!(
+        "Details on demand: {} · {}. Fetch only task-specific details; never dump all runs/reports.",
+        training_session_resource_uri(&session_id),
+        experiment_line_resource_uri(&session_id, &line_id)
+    ));
+
+    let mut optional = Vec::new();
+    if status_matches
+        && let Some(snapshot) = status.as_ref()
+    {
+        match name {
+            "motions_run_training_pipeline" => {
+                let facts = json!({
+                    "labels": snapshot.get("label_counts").cloned().unwrap_or(Value::Null),
+                    "test_split_locked": snapshot.get("test_split_locked").cloned().unwrap_or(Value::Null),
+                    "test_budget": snapshot.get("test_budget").cloned().unwrap_or(Value::Null),
+                    "completed_runs": snapshot.pointer("/run/completed_runs").cloned().unwrap_or(json!(0)),
+                });
+                optional.push(format!("Snapshot: `{}`.", compact_prompt_json(&facts, 260)));
+            }
+            "motions_label_reps" => {
+                let facts = snapshot.get("label_counts").cloned().unwrap_or(json!({}));
+                optional.push(format!("Queue snapshot: `{}`.", compact_prompt_json(&facts, 260)));
+            }
+            _ => {}
+        }
+    }
+
+    if name == "motions_get_started" {
+        if let Ok(health) = client.get("/api/health") {
+            let environment = health.get("environment").cloned().unwrap_or(json!({}));
+            let facts = json!({
+                "ffmpeg": environment.get("ffmpeg_available").cloned().unwrap_or(Value::Null),
+                "python_training_ready": environment.get("python_training_ready").cloned().unwrap_or(Value::Null),
+                "active_pose_model_id": health.get("active_pose_model_id").cloned().unwrap_or(Value::Null),
+                "videos": health.pointer("/counts/videos").cloned().unwrap_or(Value::Null),
+                "labels": health.pointer("/counts/labels").cloned().unwrap_or(Value::Null),
+                "runs": health.pointer("/counts/runs").cloned().unwrap_or(Value::Null),
+                "bundle_loaded": health.get("bundle_loaded").cloned().unwrap_or(Value::Null),
+            });
+            optional.push(format!("Readiness: `{}`.", compact_prompt_json(&facts, 300)));
+        }
+    } else if let Ok(line_context) = client.get(&format!(
+        "/api/experiment-lines/{}/context",
+        encode_path_segment(&line_id)
+    )) {
+        let title = line_context
+            .pointer("/experiment_line/title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let brief = line_context
+            .pointer("/working_brief/summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let next = line_context
+            .pointer("/working_brief/next_action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !title.trim().is_empty() {
+            optional.push(format!("Line: \"{}\".", compact_prompt_text(title, 80)));
+        }
+        let brief_parts = [
+            (!brief.trim().is_empty()).then(|| format!("brief: {}", compact_prompt_text(brief, 140))),
+            (!next.trim().is_empty()).then(|| format!("next: {}", compact_prompt_text(next, 140))),
+        ];
+        let brief_text = brief_parts
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !brief_text.is_empty() {
+            optional.push(format!("Line {}", compact_prompt_text(&brief_text, 280)));
+        }
+    }
+
+    cap_prompt_context(essential, optional)
+}
+
+fn get_prompt_messages(
+    client: &MotionsClient,
+    name: &str,
+    args: &Value,
+) -> Result<Value, (i64, String)> {
+    if !matches!(
+        name,
+        "motions_get_started" | "motions_run_training_pipeline" | "motions_label_reps"
+    ) {
+        return Err((-32602, format!("Unknown MCP prompt '{name}'")));
+    }
+    let context = build_compact_prompt_context(client, name, args);
     match name {
         "motions_get_started" => {
-            let goal = arg_str("user_goal")
-                .map(|g| format!("The user mentioned this goal: \"{g}\".\n"))
+            let goal = prompt_arg_string(args, "user_goal")
+                .map(|g| format!("The user mentioned this goal: \"{}\".\n", compact_prompt_text(&g, 160)))
                 .unwrap_or_default();
             Ok(json!({
-                "description": "Onboard the user to motions, verify local readiness, and ask clear next-step questions.",
+                "description": "Onboard the user with compact readiness context and ask clear next-step questions before changes.",
                 "messages": [
                     {
                         "role": "user",
                         "content": {
                             "type": "text",
                             "text": format!(
-                                "{goal}Please help me get started with the `motions` MCP workbench:\n\
-                                 1. Call `server_health` and `pipeline_status` right now.\n\
-                                 2. Summarize in plain, everyday English what `motions` does, what is already set up on my machine (including `ffmpeg`, Python training environment, active seeing model, imported videos, labels, and loaded bundle), and what is still missing.\n\
-                                 3. Do NOT start downloads, imports, or training yet — instead ask me the right 3–4 short questions so we agree on how to proceed (target exercise(s), where my local videos/dataset live and their licence, preferred labeling method, and whether I want to run step-by-step or end-to-end)."
+                                "{context}\n\n{goal}Please help me get started with the `motions` MCP workbench:\n\
+                                 1. Use the compact readiness context above; refresh `server_health` and scoped `pipeline_status` only for stale or missing facts.\n\
+                                 2. Summarize in plain, everyday English what `motions` does, what is ready (ffmpeg, Python training, active seeing model, videos, labels, loaded bundle), and what is missing.\n\
+                                 3. Ask my goal, target exercise(s), video/dataset location and licence, preferred labeling method, and whether to proceed step-by-step or end-to-end. Ask whether clinician gold labels exist.\n\
+                                 4. Stop after a short plan. Do NOT start downloads, imports, splits, training, or promotion without my confirmation."
                             )
                         }
                     }
@@ -136,24 +348,26 @@ fn get_prompt_messages(name: &str, args: &Value) -> Result<Value, (i64, String)>
             }))
         }
         "motions_run_training_pipeline" => {
-            let ex = arg_str("exercise_id").unwrap_or_else(|| "squat / glute_bridge / bird_dog".to_string());
-            let ds = arg_str("dataset_path")
-                .map(|p| format!("Dataset path provided: `{p}`.\n"))
+            let ex = prompt_arg_string(args, "exercise_id")
+                .map(|value| compact_prompt_text(&value, 80))
+                .unwrap_or_else(|| "squat / glute_bridge / bird_dog".to_string());
+            let ds = prompt_arg_string(args, "dataset_path")
+                .map(|p| format!("Dataset path provided: `{}`.\n", compact_prompt_text(&p, 240)))
                 .unwrap_or_default();
             Ok(json!({
-                "description": "Guided 8-step motions training pipeline execution.",
+                "description": "Guided 8-step execution from compact session/line/next-action context.",
                 "messages": [
                     {
                         "role": "user",
                         "content": {
                             "type": "text",
                             "text": format!(
-                                "{ds}Guide me through the `motions` 8-step training pipeline for exercise(s): {ex}.\n\
-                                 1. Call `server_health` and `pipeline_status` to find the exact current step.\n\
-                                 2. Check dataset licence compliance (`commercial_ok`) and strict person-level splits before locking the test split.\n\
-                                 3. Run background jobs with `wait: false` and track them with `jobs_wait`.\n\
-                                 4. Pause to confirm with me before irreversible steps (`splits_lock`, `train_start`, `runs_promote`).\n\
-                                 5. After training finishes, compare the new run against previous runs (`runs_list`) and verify the exported bundle (`bundle_verify`)."
+                                "{context}\n\n{ds}Guide me through the `motions` 8-step training pipeline for exercise(s): {ex}.\n\
+                                 1. Start from the compact next action above. Explain what is done/next and ask only for missing inputs; refresh status only if stale.\n\
+                                 2. Fetch only task-specific details. Enforce `commercial_ok` and strict person-level splits; select on val/internal holdout, never locked test.\n\
+                                 3. Use `wait: false` + `jobs_wait`. Confirm before `splits_lock`, `train_start`, `runs_combine`, `runs_promote`, or destructive actions.\n\
+                                 4. Ask visual labeling (`label_next_task`/`label_submit`) versus `label_autolabel` (server API key); calibrate only with expert gold labels.\n\
+                                 5. Compare `benchmark_get` and line-scoped `runs_list`, fetching finalist `runs_get` reports only as needed. Verify with `bundle_verify`; ask before `bundle_load` or promotion."
                             )
                         }
                     }
@@ -161,23 +375,25 @@ fn get_prompt_messages(name: &str, args: &Value) -> Result<Value, (i64, String)>
             }))
         }
         "motions_label_reps" => {
-            let model = arg_str("model").unwrap_or_else(|| "<your-model-name>".to_string());
-            let ex = arg_str("exercise_id")
-                .map(|e| format!(" filtered to exercise `{e}`"))
+            let model = prompt_arg_string(args, "model")
+                .map(|value| compact_prompt_text(&value, 80))
+                .unwrap_or_else(|| client.actor().to_string());
+            let ex = prompt_arg_string(args, "exercise_id")
+                .map(|e| format!(" filtered to exercise `{}`", compact_prompt_text(&e, 80)))
                 .unwrap_or_default();
             Ok(json!({
-                "description": "Guided rep vision-labeling session.",
+                "description": "Guided rep vision labeling from compact queue and session/line context.",
                 "messages": [
                     {
                         "role": "user",
                         "content": {
                             "type": "text",
                             "text": format!(
-                                "Start a rep labeling session{ex} using reviewer model `{model}`:\n\
-                                 1. Call `label_summary` and `rubrics_list` first to see queue counts and active rubric faults.\n\
-                                 2. Pull tasks with `label_next_task(model=\"{model}\", image_format=\"jpeg\")`. After viewing an exercise's `reference.png` once, pass `include_reference: false` to keep context lean.\n\
-                                 3. Inspect `grid.png`, `chart.png`, and `metrics.json`, answer every active LLM fault (`yes`, `no`, or `cant_tell`) with frame evidence, and call `label_submit`.\n\
-                                 4. If a session stops early, call `label_release` on any unfinished lease. Report consensus counts and any disputed reps (`label_disputed`) at the end."
+                                "{context}\n\nStart a rep labeling session{ex} using reviewer model `{model}`:\n\
+                                 1. Use the compact queue snapshot; call `label_summary` only if stale. Call `rubrics_list` for active faults.\n\
+                                 2. Pull one task with `label_next_task(model=\"{model}\", image_format=\"jpeg\")`. After viewing an exercise reference once, pass `include_reference: false`.\n\
+                                 3. Inspect only the current card's `grid.png`, `chart.png`, and `metrics.json`; answer every active LLM fault (`yes`, `no`, or `cant_tell`) with frame evidence, then call `label_submit`.\n\
+                                 4. Call `label_release` for unfinished leases. Report concise consensus counts and disputed reps (`label_disputed`), not full label history."
                             )
                         }
                     }
@@ -367,7 +583,7 @@ fn tool_destructive(name: &str, description: &str, input_schema: Value, idempote
     tool_with_hints(name, description, input_schema, false, true, idempotent, false)
 }
 
-/// Returns the 70 MCP tool definitions exposed by `tools/list`.
+/// Returns the 80 MCP tool definitions exposed by `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_ro(
@@ -382,8 +598,54 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_ro(
             "pipeline_status",
-            "Show Training pipeline readiness steps (each with run_state: pending|working|reused|done), active run iteration context (run.current_number, run.current_id, run.phase), and the exact next action (both CLI command and mcp_tool/mcp_args) via GET /api/pipeline/status.",
+            "Show Training pipeline readiness steps (each with run_state: pending|working|reused|done), active run iteration context (run.current_number, run.current_id, run.phase), and the exact next action (both CLI command and mcp_tool/mcp_args) via GET /api/pipeline/status. Pass optional `line_id` to scope readiness and the next action to one Experiment line (?line_id=...).",
+            schema(
+                json!({
+                    "line_id": prop_str("Optional Experiment line ID (e.g. line_0001 for the Main line) to scope pipeline readiness to that line")
+                }),
+                &[],
+            ),
+        ),
+        tool_ro(
+            "training_sessions_list",
+            "List all Training sessions (independent Steps 1-8 workspaces) in the catalog with titles, status, and live summary facts for the connected session (GET /api/training-sessions). The connected session is the entry with is_connected=true; this MCP connection is bound to that one session.",
             schema(json!({}), &[]),
+        ),
+        tool_rw(
+            "training_sessions_create",
+            "Create a genuinely empty independent Training session (a brand-new Steps 1-8 workspace) via POST /api/training-sessions. IMPORTANT: this does NOT switch this MCP connection — the connection stays bound to the currently connected session, so inspect or use the new session explicitly via training_sessions_get with its session_id. To work inside it in a separate process, start its own engine with the `serve_cmd` printed by its open instructions (`motions serve --data-dir <session-data-dir> --port-fallback`) or use the browser session switcher; `motions sessions open <id>` only prints that info and never starts a server.",
+            schema(
+                json!({
+                    "title": prop_str("New Training session title (required)"),
+                    "notes": prop_str("Optional session notes")
+                }),
+                &["title"],
+            ),
+            false,
+        ),
+        tool_ro(
+            "training_sessions_get",
+            "Get one Training session's full context (steps, counts, split lock, test budget, experiment lines, runs, jobs, champion) via GET /api/training-sessions/{session_id}/context. Live facts are trusted only for the connected session; other sessions report catalog facts.",
+            schema(
+                json!({
+                    "session_id": prop_str("Training session ID (e.g. session_0001)")
+                }),
+                &["session_id"],
+            ),
+        ),
+        tool_rw(
+            "training_sessions_update",
+            "Rename, archive/unarchive, or annotate a Training session via PATCH /api/training-sessions/{session_id}.",
+            schema(
+                json!({
+                    "session_id": prop_str("Training session ID (e.g. session_0001)"),
+                    "title": prop_str("Optional new session title"),
+                    "status": { "type": "string", "enum": ["active", "archived"], "description": "Optional lifecycle status: 'active' or 'archived'" },
+                    "notes": prop_str("Optional session notes (full replacement when provided)")
+                }),
+                &["session_id"],
+            ),
+            true,
         ),
         tool_ro(
             "videos_list",
@@ -393,7 +655,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "split": { "type": "string", "enum": ["train", "val", "test"], "description": "Optional split filter" },
                     "exercise_id": prop_str("Optional exercise_id filter"),
                     "person_id": prop_str("Optional person_id filter"),
-                    "has_dots": prop_bool("Optional filter: true for videos with extracted dot tables, false for those without", false),
+                    "has_dots": { "type": "boolean", "description": "Optional filter: true for videos with extracted dot tables, false for those without (omit to return all)" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional AND-match tag filter: only videos carrying every listed tag" },
                     "limit": prop_int_range("Max videos to return (default 100, max 500)", Some(1), Some(500)),
                     "offset": prop_int_range("Pagination offset (default 0)", Some(0), None)
@@ -413,7 +675,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "camera_view": { "type": "string", "enum": ["side", "front", "other"], "description": "Optional camera view tag" },
                     "dataset": prop_str("Optional source dataset name"),
                     "licence": prop_str("Optional dataset licence string (e.g. CC-BY-4.0)"),
-                    "commercial_ok": prop_bool("Optional commercial-use licence flag", false),
+                    "commercial_ok": { "type": "boolean", "description": "Optional commercial-use licence flag (unset when omitted)" },
                     "skip_existing": prop_bool("If true, skip and return existing entry when this file path is already imported (default false)", false)
                 }),
                 &["path", "person_id", "exercise_id"],
@@ -429,11 +691,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     "person_id": prop_str("Updated person_id"),
                     "exercise_id": prop_str("Updated exercise_id"),
                     "split": { "type": "string", "enum": ["train", "val", "test"], "description": "Updated split assignment (blocked for test once split is locked)" },
-                    "is_reference": prop_bool("Mark or unmark as a good-form reference video", false),
+                    "is_reference": { "type": "boolean", "description": "Mark or unmark as a good-form reference video (omit to leave unchanged)" },
                     "camera_view": { "type": "string", "enum": ["side", "front", "other"], "description": "Updated camera view tag" },
                     "dataset": prop_str("Updated dataset name"),
                     "licence": prop_str("Updated licence string"),
-                    "commercial_ok": prop_bool("Updated commercial-use licence flag", false),
+                    "commercial_ok": { "type": "boolean", "description": "Updated commercial-use licence flag (omit to leave unchanged)" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional full replacement list of tags (normalized lowercase, deduped, validated against profile tag_fields; pass [] to clear)" }
                 }),
                 &["video_id"],
@@ -679,8 +941,13 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_ro(
             "rubrics_list",
-            "List all merged exercise profiles / versioned rubrics including segmentation, signals, tag_fields, phase_labels, and source (builtin or project) (GET /api/rubrics).",
-            schema(json!({}), &[]),
+            "List all merged exercise profiles / versioned rubrics including segmentation, signals, tag_fields, phase_labels, and source (builtin or project) (GET /api/rubrics). Pass include_exercise_catalog=true to also include the live exercise catalog from GET /api/exercises (detection_supported, clip_count, has_rubric, rubric_errors).",
+            schema(
+                json!({
+                    "include_exercise_catalog": prop_bool("Also return the live exercise catalog from GET /api/exercises under exercise_catalog", false)
+                }),
+                &[],
+            ),
         ),
         tool_ro(
             "rubrics_get",
@@ -771,7 +1038,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional AND-match tag filter on video (or existing label) tags: only lease cards carrying every listed tag" },
                     "include_images": prop_bool("Download and attach card images as MCP image blocks", true),
                     "include_reference": prop_bool("Include reference image when present on the card (default true; pass false after seeing reference once)", true),
-                    "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Encoding for grid/reference images (default png; jpeg shrinks payload 5-10x)" }
+                    "image_format": { "type": "string", "enum": ["png", "jpeg"], "description": "Encoding for grid/reference images (default jpeg; png for lossless; jpeg shrinks payload 5-10x)" }
                 }),
                 &["model"],
             ),
@@ -820,7 +1087,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "prompt_version": prop_str("Prompt version (defaults to v1)"),
                     "boundaries_ok": prop_bool("Whether rep boundaries cleanly capture one rep", true),
                     "notes": prop_str("Optional notes"),
-                    "raw_response": { "type": "string", "description": "Optional raw text response preserved for provenance" }
+                    "raw_response": { "description": "Optional raw response preserved for provenance (string or arbitrary JSON, matching POST /api/label-tasks/{rep_id}/submit)" }
                 }),
                 &["rep_id"],
             ),
@@ -1035,8 +1302,13 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_ro(
             "methods_list",
-            "List saved custom training methods with method_contract, method_sha256, description, packages, and updated_at_ms (GET /api/methods). Built-in method is named 'builtin' and is not listed here.",
-            schema(json!({}), &[]),
+            "List saved custom training methods with method_contract, method_sha256, description, packages, and updated_at_ms (GET /api/methods). Pass `name` to read back one method's full train.py/export.py source via GET /api/methods/{name}. Built-in method is named 'builtin' and is not listed here.",
+            schema(
+                json!({
+                    "name": prop_str("Optional method name to read back full scripts via GET /api/methods/{name}")
+                }),
+                &[],
+            ),
         ),
         tool_rw(
             "methods_save",
@@ -1069,6 +1341,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     "config": { "type": "object", "additionalProperties": true, "description": "Optional method configuration JSON object written to method_config.json (default {})" },
                     "acknowledge_test_reuse": prop_bool("Explicitly allow training when locked-test evaluation budget is exhausted (default false; stamps run test_adaptive_reuse metadata; otherwise fails pre-lock with reason_code='test_budget_exhausted')", false),
                     "device": { "type": "string", "enum": ["auto", "cpu", "cuda", "mps"], "default": "auto", "description": "Training device (default auto: uses self-test-verified CUDA/MPS else CPU with gpu_warning recorded in job stats when an accelerator is detected but not usable; explicit cuda/mps fail pre-lock with reason_code='accelerator_not_usable' and suggested_tools when not usable)" },
+                    "line_id": prop_str("Optional Experiment line ID this run belongs to (defaults to the session's active/Main line)"),
+                    "strategy": { "type": "string", "enum": ["from_scratch", "continue"], "default": "from_scratch", "description": "Run lineage strategy for plain training: 'from_scratch' (default; clean initialization, no parents) or 'continue' (initialize from exactly one parent run in parent_run_ids). Use runs_combine for ensemble / weight_average / distill." },
+                    "parent_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional parent run IDs for lineage (exactly one compatible parent for strategy='continue'; empty for 'from_scratch')" },
+                    "rationale": prop_str("Optional human/agent rationale recorded on the run's lineage/decision metadata"),
                     "wait": prop_bool("Wait for background job to finish (default false; prefer jobs_wait/jobs_get)", false),
                     "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
                 }),
@@ -1078,14 +1354,111 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_ro(
             "runs_list",
-            "List saved versioned training runs newest-first with locked-test scores, promotion status, git_commit, and active_run_id (GET /api/runs).",
+            "List saved versioned training runs newest-first with locked-test scores, promotion status, git_commit, and active_run_id (GET /api/runs). Optional `line_id` and `strategy` filters are forwarded as query params.",
             schema(
                 json!({
+                    "line_id": prop_str("Optional Experiment line ID filter (e.g. line_0001 for the Main line)"),
+                    "strategy": prop_str("Optional run strategy filter (e.g. from_scratch, continue, ensemble, weight_average, distill)"),
                     "limit": prop_int_range("Max runs to return (default 50, max 200)", Some(1), Some(200)),
                     "offset": prop_int_range("Pagination offset (default 0)", Some(0), None)
                 }),
                 &[],
             ),
+        ),
+        tool_ro(
+            "experiment_lines_list",
+            "List Experiment lines in the connected Training session (branches forked from run lineage that share the session's Steps 1-6 data, test lock, and champion), optionally filtered by status (GET /api/experiment-lines). The migration Main line is line_0001.",
+            schema(
+                json!({
+                    "status": { "type": "string", "enum": ["active", "paused", "completed", "archived"], "description": "Optional lifecycle status filter" }
+                }),
+                &[],
+            ),
+        ),
+        tool_rw(
+            "experiment_lines_create",
+            "Create a new Experiment line under the connected Training session via POST /api/experiment-lines. A line is a branch forked from run lineage (base_run_ids are its starting point) that shares the session's Steps 1-6 data (unless data_mode='pinned' freezes a snapshot), test-split lock, and live champion — unlike a Training session, it is not a separate data workspace.",
+            schema(
+                json!({
+                    "title": prop_str("New Experiment line title (required)"),
+                    "goal": prop_str("Optional line goal/hypothesis"),
+                    "base_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional parent run IDs this line forks from (its immutable starting point; may be namespaced '<session_id>:<run_id>' when forking from another session's run in the same catalog)" },
+                    "data_mode": { "type": "string", "enum": ["follow_session", "pinned"], "description": "Optional data mode: 'follow_session' (default; newly matching session videos/labels contribute, drift reported) or 'pinned' (contributing IDs/hashes frozen at creation)" },
+                    "data_scope": { "type": "object", "description": "Optional data-scope JSON object (default {}; e.g. video_ids / label_ids / exercise filters for this line)" },
+                    "recipe": { "type": "object", "description": "Optional recipe JSON object (default {}; planned method/config for this line)" },
+                    "working_brief": prop_str("Optional initial working-brief summary for this line"),
+                    "next_action": prop_str("Optional initial next-action note for the working brief"),
+                    "rationale": prop_str("Optional rationale recorded as the line's initial decision-log entry")
+                }),
+                &["title"],
+            ),
+            false,
+        ),
+        tool_ro(
+            "experiment_lines_get",
+            "Get one Experiment line's two-level agent context (session summary, starting point, working brief, lineage, evidence, constraints, recent decisions) via GET /api/experiment-lines/{line_id}/context. Lines live inside the connected Training session.",
+            schema(
+                json!({
+                    "line_id": prop_str("Experiment line ID (e.g. line_0001 for the Main line); call experiment_lines_list for the connected session's lines")
+                }),
+                &["line_id"],
+            ),
+        ),
+        tool_rw(
+            "experiment_lines_update",
+            "Update an Experiment line's title, goal, status, outcome, data scope/recipe, or working brief, and append a decision-log entry, via PATCH /api/experiment-lines/{line_id}. Lineage (base_run_ids, data_mode, session) is immutable and never edited here. Pass clear_outcome=true to reset a recorded outcome; otherwise pass outcome plus decision_rationale / decision_evidence_run_ids / decision_strategy to record a decision.",
+            schema(
+                json!({
+                    "line_id": prop_str("Experiment line ID (e.g. line_0001 for the Main line)"),
+                    "title": prop_str("Optional new line title"),
+                    "goal": prop_str("Optional updated line goal/hypothesis"),
+                    "status": { "type": "string", "enum": ["active", "paused", "completed", "archived"], "description": "Optional lifecycle status" },
+                    "outcome": { "type": "string", "enum": ["promoted", "rejected", "inconclusive", "superseded"], "description": "Optional final outcome recorded for the line" },
+                    "clear_outcome": prop_bool("Clear any recorded outcome (default false; overrides outcome when true)", false),
+                    "data_scope": { "type": "object", "description": "Optional replacement data-scope JSON object" },
+                    "recipe": { "type": "object", "description": "Optional replacement recipe JSON object" },
+                    "working_brief": prop_str("Optional updated working-brief summary"),
+                    "next_action": prop_str("Optional updated next-action note for the working brief"),
+                    "decision_rationale": prop_str("Optional rationale appended to the line's decision log"),
+                    "decision_evidence_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional run IDs cited as evidence in the appended decision entry" },
+                    "decision_strategy": prop_str("Optional strategy name recorded on the appended decision entry (e.g. from_scratch, continue, ensemble, weight_average, distill)")
+                }),
+                &["line_id"],
+            ),
+            true,
+        ),
+        tool_destructive(
+            "experiment_lines_delete",
+            "Delete an empty non-Main Experiment line from the connected Training session (DELETE /api/experiment-lines/{line_id}). Refuses to delete Main line_0001 or any line that still has runs (archive those instead with experiment_lines_update status='archived'). Removes only the line record (brief/decisions/lineage); session data, runs and the live champion are untouched.",
+            schema(
+                json!({
+                    "line_id": prop_str("Experiment line ID to delete (must not be Main and must have zero runs)")
+                }),
+                &["line_id"],
+            ),
+            false,
+        ),
+        tool_rw(
+            "runs_combine",
+            "Combine 1+ (typically 2+) existing parent runs into a new run under one Experiment line via POST /api/jobs/combine-runs: strategy 'ensemble' keeps parent models live and combines calibrated predictions, 'weight_average' averages compatible parent weights (model soup), and 'distill' trains one student from labels plus teacher predictions. Parents must belong to the connected Training session; lineage compatibility and untouched-val guardrails are enforced server-side before locking test. Prefer wait=false (default) and poll jobs_wait/jobs_get; when wait=true, MCP defaults to timeout_secs=120 like train_start.",
+            schema(
+                json!({
+                    "parent_run_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Parent run IDs to combine (2+ for ensemble/weight_average, 1+ teachers for distill; all in the connected Training session)" },
+                    "strategy": { "type": "string", "enum": ["ensemble", "weight_average", "distill"], "description": "Combine strategy: 'ensemble', 'weight_average', or 'distill'" },
+                    "line_id": prop_str("Optional Experiment line ID the combined run belongs to (defaults to the active/Main line)"),
+                    "config": { "type": "object", "additionalProperties": true, "description": "Optional strategy configuration JSON object written to the run snapshot (default {})" },
+                    "epochs": prop_int_range("Optional training epochs override for distill student training (ignored/validated server-side for ensemble and weight_average)", Some(1), Some(200)),
+                    "seed": prop_int_range("Optional deterministic seed override (>= 0)", Some(0), None),
+                    "device": { "type": "string", "enum": ["auto", "cpu", "cuda", "mps"], "default": "auto", "description": "Training device (default auto; same accelerator pre-flight semantics as train_start)" },
+                    "rationale": prop_str("Optional human/agent rationale recorded on the combined run's lineage/decision metadata"),
+                    "force_promote": prop_bool("Promote to live bundle/ even if the locked-test score is lower than the current champion (default false)", false),
+                    "acknowledge_test_reuse": prop_bool("Explicitly allow when locked-test evaluation budget is exhausted (default false; stamps run test_adaptive_reuse metadata)", false),
+                    "wait": prop_bool("Wait for background job to finish (default false; prefer jobs_wait/jobs_get)", false),
+                    "timeout_secs": prop_int_range("Maximum seconds to wait when wait=true (default 120)", Some(1), None)
+                }),
+                &["parent_run_ids", "strategy"],
+            ),
+            false,
         ),
         tool_ro(
             "runs_get",
@@ -1391,7 +1764,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Update software update preferences (PUT /api/updates/prefs): enable/disable automatic startup update checks (`auto_check`), dismiss a specific version (`dismissed_version`), or clear the dismissal (`clear_dismissed=true`).",
             schema(
                 json!({
-                    "auto_check": prop_bool("Enable or disable automatic update checks on startup", true),
+                    "auto_check": { "type": "boolean", "description": "Enable or disable automatic update checks on startup (omit to leave unchanged)" },
                     "dismissed_version": prop_str("Release tag/version to hide from update prompts (e.g. 'v0.0.7-prototype')"),
                     "clear_dismissed": prop_bool("Clear any dismissed version so update notifications show again (overrides dismissed_version when true)", false)
                 }),
@@ -2522,7 +2895,62 @@ fn dispatch_tool(
                 from_api(client.get("/api/health"))
             }
         }
-        "pipeline_status" => from_api(client.get("/api/pipeline/status")),
+        "pipeline_status" => {
+            let query: Vec<(&str, &str)> = match non_empty_str(args, "line_id") {
+                Some(l) => vec![("line_id", l)],
+                None => vec![],
+            };
+            from_api(client.get_with_query("/api/pipeline/status", &query))
+        }
+        "training_sessions_list" => from_api(client.get("/api/training-sessions")),
+        "training_sessions_create" => {
+            let Some(title) = non_empty_str(args, "title") else {
+                return Ok(fail_msg(
+                    "training_sessions_create requires a non-empty 'title' (creating a session does not switch this MCP connection!)",
+                ));
+            };
+            let mut body = json!({ "title": title });
+            if let Some(n) = non_empty_str(args, "notes") {
+                body["notes"] = json!(n);
+            }
+            from_api(client.post("/api/training-sessions", &body))
+        }
+        "training_sessions_get" => {
+            let Some(session_id) = non_empty_str(args, "session_id") else {
+                return Ok(fail_msg("training_sessions_get requires a non-empty 'session_id'"));
+            };
+            from_api(client.get(&format!(
+                "/api/training-sessions/{}/context",
+                encode_path_segment(session_id)
+            )))
+        }
+        "training_sessions_update" => {
+            let Some(session_id) = non_empty_str(args, "session_id") else {
+                return Ok(fail_msg("training_sessions_update requires a non-empty 'session_id'"));
+            };
+            let mut body = Map::new();
+            if let Some(t) = non_empty_str(args, "title") {
+                body.insert("title".to_string(), json!(t));
+            }
+            if let Some(s) = non_empty_str(args, "status") {
+                body.insert("status".to_string(), json!(s));
+            }
+            if let Some(n) = args.get("notes").filter(|v| !v.is_null()) {
+                body.insert("notes".to_string(), n.clone());
+            }
+            if body.is_empty() {
+                return Ok(fail_msg(
+                    "training_sessions_update requires at least one field to update (title, status, or notes)",
+                ));
+            }
+            from_api(client.patch(
+                &format!(
+                    "/api/training-sessions/{}",
+                    encode_path_segment(session_id)
+                ),
+                &Value::Object(body),
+            ))
+        }
         "videos_list" => {
             let mut owned: Vec<(&str, String)> = Vec::new();
             if let Some(s) = non_empty_str(args, "split") {
@@ -2774,7 +3202,21 @@ fn dispatch_tool(
             from_api(client.get_with_query("/api/reps", &query))
         }
         "reps_inspect" => reps_inspect_tool(client, args),
-        "rubrics_list" => from_api(client.get("/api/rubrics")),
+        "rubrics_list" => {
+            let base = client.get("/api/rubrics");
+            if args.get("include_exercise_catalog").and_then(Value::as_bool) == Some(true) {
+                match (base, client.get("/api/exercises")) {
+                    (Ok(rubrics), Ok(catalog)) => ok_json(&json!({
+                        "rubrics": rubrics,
+                        "exercise_catalog": catalog
+                    })),
+                    (Err(e), _) => err_json(&e),
+                    (_, Err(e)) => err_json(&e),
+                }
+            } else {
+                from_api(base)
+            }
+        }
         "rubrics_get" => {
             let Some(ex) = non_empty_str(args, "exercise_id") else {
                 return Ok(fail_msg("rubrics_get requires 'exercise_id'"));
@@ -3041,7 +3483,16 @@ fn dispatch_tool(
             from_api(client.post("/api/label-tasks/calibrate", &Value::Object(body)))
         }
         "label_calibration_get" => from_api(client.get("/api/label-tasks/calibration")),
-        "methods_list" => from_api(client.get("/api/methods")),
+        "methods_list" => {
+            if let Some(name) = non_empty_str(args, "name") {
+                from_api(client.get(&format!(
+                    "/api/methods/{}",
+                    encode_path_segment(name)
+                )))
+            } else {
+                from_api(client.get("/api/methods"))
+            }
+        }
         "methods_save" => {
             let Some(name) = non_empty_str(args, "name") else {
                 return Ok(fail_msg("methods_save requires a non-empty 'name'"));
@@ -3082,6 +3533,18 @@ fn dispatch_tool(
             if let Some(d) = non_empty_str(args, "device") {
                 body.insert("device".to_string(), json!(d));
             }
+            if let Some(lid) = non_empty_str(args, "line_id") {
+                body.insert("line_id".to_string(), json!(lid));
+            }
+            if let Some(s) = non_empty_str(args, "strategy") {
+                body.insert("strategy".to_string(), json!(s));
+            }
+            if let Some(pr) = args.get("parent_run_ids").filter(|v| !v.is_null()) {
+                body.insert("parent_run_ids".to_string(), pr.clone());
+            }
+            if let Some(r) = non_empty_str(args, "rationale") {
+                body.insert("rationale".to_string(), json!(r));
+            }
             let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
             start_or_wait_job(
                 client,
@@ -3093,6 +3556,12 @@ fn dispatch_tool(
         }
         "runs_list" => {
             let mut owned: Vec<(&str, String)> = Vec::new();
+            if let Some(lid) = non_empty_str(args, "line_id") {
+                owned.push(("line_id", lid.to_string()));
+            }
+            if let Some(s) = non_empty_str(args, "strategy") {
+                owned.push(("strategy", s.to_string()));
+            }
             if let Some(l) = args.get("limit").and_then(Value::as_u64) {
                 owned.push(("limit", l.to_string()));
             }
@@ -3101,6 +3570,154 @@ fn dispatch_tool(
             }
             let query: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             from_api(client.get_with_query("/api/runs", &query))
+        }
+        "experiment_lines_list" => {
+            let query: Vec<(&str, &str)> = match non_empty_str(args, "status") {
+                Some(s) => vec![("status", s)],
+                None => vec![],
+            };
+            from_api(client.get_with_query("/api/experiment-lines", &query))
+        }
+        "experiment_lines_create" => {
+            let Some(title) = non_empty_str(args, "title") else {
+                return Ok(fail_msg("experiment_lines_create requires a non-empty 'title'"));
+            };
+            let mut body = Map::new();
+            body.insert("title".to_string(), json!(title));
+            if let Some(g) = non_empty_str(args, "goal") {
+                body.insert("goal".to_string(), json!(g));
+            }
+            if let Some(br) = args.get("base_run_ids").filter(|v| !v.is_null()) {
+                body.insert("base_run_ids".to_string(), br.clone());
+            }
+            if let Some(dm) = non_empty_str(args, "data_mode") {
+                body.insert("data_mode".to_string(), json!(dm));
+            }
+            for k in ["data_scope", "recipe"] {
+                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                    body.insert(k.to_string(), v.clone());
+                }
+            }
+            if let Some(wb) = non_empty_str(args, "working_brief") {
+                body.insert("working_brief".to_string(), json!(wb));
+            }
+            if let Some(na) = non_empty_str(args, "next_action") {
+                body.insert("next_action".to_string(), json!(na));
+            }
+            if let Some(r) = non_empty_str(args, "rationale") {
+                body.insert("rationale".to_string(), json!(r));
+            }
+            from_api(client.post("/api/experiment-lines", &Value::Object(body)))
+        }
+        "experiment_lines_get" => {
+            let Some(line_id) = non_empty_str(args, "line_id") else {
+                return Ok(fail_msg("experiment_lines_get requires a non-empty 'line_id'"));
+            };
+            from_api(client.get(&format!(
+                "/api/experiment-lines/{}/context",
+                encode_path_segment(line_id)
+            )))
+        }
+        "experiment_lines_update" => {
+            let Some(line_id) = non_empty_str(args, "line_id") else {
+                return Ok(fail_msg("experiment_lines_update requires a non-empty 'line_id'"));
+            };
+            let mut body = Map::new();
+            for k in ["title", "goal", "status", "outcome", "working_brief", "next_action", "decision_rationale", "decision_strategy"] {
+                // Empty strings are accepted by PATCH /api/experiment-lines/{id} to clear
+                // optional text fields (goal, working_brief, next_action); forward them
+                // instead of silently dropping them like non_empty_str would.
+                if let Some(v) = args.get(k).and_then(Value::as_str) {
+                    body.insert(k.to_string(), json!(v));
+                }
+            }
+            if args.get("clear_outcome").and_then(Value::as_bool) == Some(true) {
+                body.insert("clear_outcome".to_string(), json!(true));
+            }
+            for k in ["data_scope", "recipe", "decision_evidence_run_ids"] {
+                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                    body.insert(k.to_string(), v.clone());
+                }
+            }
+            if body.is_empty() {
+                return Ok(fail_msg(
+                    "experiment_lines_update requires at least one field to update (title, goal, status, outcome, clear_outcome, data_scope, recipe, working_brief, next_action, decision_rationale, decision_evidence_run_ids, or decision_strategy)",
+                ));
+            }
+            from_api(client.patch(
+                &format!(
+                    "/api/experiment-lines/{}",
+                    encode_path_segment(line_id)
+                ),
+                &Value::Object(body),
+            ))
+        }
+        "experiment_lines_delete" => {
+            let Some(line_id) = non_empty_str(args, "line_id") else {
+                return Ok(fail_msg("experiment_lines_delete requires a non-empty 'line_id'"));
+            };
+            from_api(client.delete(&format!(
+                "/api/experiment-lines/{}",
+                encode_path_segment(line_id)
+            )))
+        }
+        "runs_combine" => {
+            let parent_run_ids = args
+                .get("parent_run_ids")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if parent_run_ids.is_empty()
+                || parent_run_ids
+                    .iter()
+                    .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Ok(fail_msg(
+                    "runs_combine requires a non-empty 'parent_run_ids' array of non-empty run ID strings",
+                ));
+            }
+            let Some(strategy) = non_empty_str(args, "strategy") else {
+                return Ok(fail_msg(
+                    "runs_combine requires 'strategy' ('ensemble', 'weight_average', or 'distill')",
+                ));
+            };
+            let mut body = json!({
+                "parent_run_ids": parent_run_ids,
+                "strategy": strategy,
+            });
+            if let Some(obj) = body.as_object_mut() {
+                if let Some(cfg) = args.get("config").filter(|v| !v.is_null()) {
+                    obj.insert("config".to_string(), cfg.clone());
+                }
+                for k in ["epochs", "seed"] {
+                    if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                        obj.insert(k.to_string(), v.clone());
+                    }
+                }
+                if let Some(lid) = non_empty_str(args, "line_id") {
+                    obj.insert("line_id".to_string(), json!(lid));
+                }
+                if let Some(d) = non_empty_str(args, "device") {
+                    obj.insert("device".to_string(), json!(d));
+                }
+                if let Some(r) = non_empty_str(args, "rationale") {
+                    obj.insert("rationale".to_string(), json!(r));
+                }
+                if let Some(fp) = args.get("force_promote").and_then(Value::as_bool) {
+                    obj.insert("force_promote".to_string(), json!(fp));
+                }
+                if let Some(atr) = args.get("acknowledge_test_reuse").and_then(Value::as_bool) {
+                    obj.insert("acknowledge_test_reuse".to_string(), json!(atr));
+                }
+            }
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            start_or_wait_job(
+                client,
+                client.post("/api/jobs/combine-runs", &body),
+                wait,
+                timeout_arg(args),
+                on_progress,
+            )
         }
         "runs_get" => {
             let Some(id) = non_empty_str(args, "run_id") else {
@@ -3449,6 +4066,70 @@ fn negotiate_protocol_version(params: &Value) -> &'static str {
     }
 }
 
+/// ADR-038 v2 guidance defaults used when the live catalog cannot be fetched
+/// (for example in offline/unit contexts): the migration Main Training session
+/// and Main Experiment line.
+const FALLBACK_CONNECTED_SESSION_ID: &str = "session_0001";
+const FALLBACK_MAIN_LINE_ID: &str = "line_0001";
+
+fn training_session_resource_uri(session_id: &str) -> String {
+    format!("motions://training-sessions/{session_id}/context")
+}
+
+fn experiment_line_resource_uri(session_id: &str, line_id: &str) -> String {
+    format!("motions://training-sessions/{session_id}/lines/{line_id}/context")
+}
+
+/// Best-effort lookup of (connected session_id, Main line_id) from the live
+/// session catalog. Returns `None` when the catalog is unreachable or shaped
+/// unexpectedly so callers can fall back to the ADR-038 guidance defaults.
+fn connected_session_and_main_line(client: &MotionsClient) -> Option<(String, String)> {
+    let catalog = client.get("/api/training-sessions").ok()?;
+    // The catalog `sessions` array is the source of truth; tolerate a nested
+    // `catalog.sessions` envelope if the route wraps the catalog.
+    let sessions = catalog
+        .get("sessions")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            catalog
+                .get("catalog")
+                .and_then(|c| c.get("sessions"))
+                .and_then(Value::as_array)
+        })?;
+    let connected = sessions
+        .iter()
+        .find(|s| s.get("is_connected").and_then(Value::as_bool) == Some(true))
+        .or_else(|| sessions.first())?;
+    let session_id = connected
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let mut line_id = FALLBACK_MAIN_LINE_ID.to_string();
+    if let Some(lines) = connected.get("experiment_lines").and_then(Value::as_array)
+        && let Some(main) = lines
+            .iter()
+            .find(|l| l.get("line_id").and_then(Value::as_str) == Some(FALLBACK_MAIN_LINE_ID))
+            .or_else(|| lines.first())
+        && let Some(id) = main
+            .get("line_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        line_id = id.to_string();
+    }
+    Some((session_id, line_id))
+}
+
+fn session_line_resource_error(
+    code: i64,
+    message: impl Into<String>,
+) -> Result<Value, (i64, String)> {
+    Err((code, message.into()))
+}
+
 fn handle_request(
     client: &MotionsClient,
     method: &str,
@@ -3472,7 +4153,7 @@ fn handle_request(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "resources/list" => {
-            let resources: Vec<Value> = crate::guide::list_topics()
+            let mut resources: Vec<Value> = crate::guide::list_topics()
                 .iter()
                 .map(|t| {
                     json!({
@@ -3483,7 +4164,46 @@ fn handle_request(
                     })
                 })
                 .collect();
-            Ok(json!({ "resources": resources }))
+            // ADR-038 v2: connected Training session + Main line context URIs
+            // (live catalog lookup with guidance defaults when unreachable), plus
+            // static templates so clients can discover the URI shapes without
+            // loading every session/line into context.
+            let (connected_session_id, main_line_id) = connected_session_and_main_line(client)
+                .unwrap_or_else(|| {
+                    (
+                        FALLBACK_CONNECTED_SESSION_ID.to_string(),
+                        FALLBACK_MAIN_LINE_ID.to_string(),
+                    )
+                });
+            resources.push(json!({
+                "uri": training_session_resource_uri(&connected_session_id),
+                "name": "Connected Training session context",
+                "description": "Full context JSON for the Training session this MCP connection is bound to (steps, counts, split lock, test budget, experiment lines, runs, jobs, champion). Use training_sessions_get with any session_id for other sessions.",
+                "mimeType": "application/json",
+            }));
+            resources.push(json!({
+                "uri": experiment_line_resource_uri(&connected_session_id, &main_line_id),
+                "name": "Main Experiment line context",
+                "description": "Two-level agent context JSON for the Main Experiment line in the connected Training session (starting point, working brief, lineage, evidence, constraints, recent decisions). Use experiment_lines_get for other lines.",
+                "mimeType": "application/json",
+            }));
+            Ok(json!({
+                "resources": resources,
+                "resourceTemplates": [
+                    {
+                        "uriTemplate": "motions://training-sessions/{id}/context",
+                        "name": "Training session context",
+                        "description": "Full context JSON for any Training session by session_id (GET /api/training-sessions/{id}/context).",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uriTemplate": "motions://training-sessions/{id}/lines/{line_id}/context",
+                        "name": "Experiment line context",
+                        "description": "Two-level agent context JSON for an Experiment line by line_id within a Training session (GET /api/experiment-lines/{line_id}/context when the session matches the connected session; otherwise this MCP connection is bound to one session — use experiment_lines_get or reconnect to that session).",
+                        "mimeType": "application/json",
+                    }
+                ],
+            }))
         }
         "resources/read" => {
             let uri = params
@@ -3494,22 +4214,115 @@ fn handle_request(
             if uri.is_empty() {
                 return Err((-32602, "resources/read params must include non-empty 'uri'".to_string()));
             }
-            let Some(topic) = crate::guide::get_topic_by_uri(uri) else {
-                let valid: Vec<&str> = crate::guide::list_topics().iter().map(|t| t.uri).collect();
-                return Err((
-                    -32002,
-                    format!("Unknown resource URI '{uri}' (available: {})", valid.join(", ")),
-                ));
-            };
-            Ok(json!({
-                "contents": [
-                    {
-                        "uri": topic.uri,
-                        "mimeType": "text/markdown",
-                        "text": topic.markdown,
-                    }
-                ]
-            }))
+            if let Some(topic) = crate::guide::get_topic_by_uri(uri) {
+                return Ok(json!({
+                    "contents": [
+                        {
+                            "uri": topic.uri,
+                            "mimeType": "text/markdown",
+                            "text": topic.markdown,
+                        }
+                    ]
+                }));
+            }
+            // ADR-038 v2 session/line context resources (dynamic URIs).
+            if let Some(rest) = uri.strip_prefix("motions://training-sessions/") {
+                let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+                let is_line_uri = parts.len() == 4 && parts[1] == "lines" && parts[3] == "context";
+                let is_session_uri = parts.len() == 2 && parts[1] == "context";
+                if !is_line_uri && !is_session_uri {
+                    return session_line_resource_error(
+                        -32002,
+                        format!(
+                            "Unknown resource URI '{uri}' (expected motions://training-sessions/{{id}}/context or motions://training-sessions/{{id}}/lines/{{line_id}}/context, or a motions://guide/* topic)"
+                        ),
+                    );
+                }
+                let session_id = parts[0].trim();
+                if session_id.is_empty() || session_id.contains('{') || session_id.contains('}') {
+                    return session_line_resource_error(
+                        -32602,
+                        format!(
+                            "Resource '{uri}' must name a concrete session id — substitute a real session_id (for example session_0001) for {{id}}"
+                        ),
+                    );
+                }
+                if is_session_uri {
+                    return match client.get(&format!(
+                        "/api/training-sessions/{}/context",
+                        encode_path_segment(session_id)
+                    )) {
+                        Ok(v) => Ok(json!({
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": compact_json(&v),
+                                }
+                            ]
+                        })),
+                        Err(e) => session_line_resource_error(
+                            -32002,
+                            format!(
+                                "Training session context for '{session_id}' could not be read: {}",
+                                e.to_json()
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("read failed")
+                            ),
+                        ),
+                    };
+                }
+                let line_id = parts[2].trim();
+                if line_id.is_empty() || line_id.contains('{') || line_id.contains('}') {
+                    return session_line_resource_error(
+                        -32602,
+                        format!(
+                            "Resource '{uri}' must name a concrete line id — substitute a real line_id (for example line_0001) for {{line_id}}"
+                        ),
+                    );
+                }
+                let connected_session_id = connected_session_and_main_line(client)
+                    .map(|(sid, _)| sid)
+                    .unwrap_or_else(|| FALLBACK_CONNECTED_SESSION_ID.to_string());
+                if session_id != connected_session_id {
+                    return session_line_resource_error(
+                        -32002,
+                        format!(
+                            "Experiment line context for '{line_id}' cannot be read through this MCP connection: it is bound to Training session '{connected_session_id}', not '{session_id}'. Use experiment_lines_get(line_id=\"{line_id}\") for the connected session's line context, or reconnect/open session '{session_id}' in a new connection and retry."
+                        ),
+                    );
+                }
+                return match client.get(&format!(
+                    "/api/experiment-lines/{}/context",
+                    encode_path_segment(line_id)
+                )) {
+                    Ok(v) => Ok(json!({
+                        "contents": [
+                            {
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": compact_json(&v),
+                            }
+                        ]
+                    })),
+                    Err(e) => session_line_resource_error(
+                        -32002,
+                        format!(
+                            "Experiment line context for '{line_id}' could not be read: {}",
+                            e.to_json()
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("read failed")
+                        ),
+                    ),
+                };
+            }
+            let valid: Vec<&str> = crate::guide::list_topics().iter().map(|t| t.uri).collect();
+            Err((
+                -32002,
+                format!("Unknown resource URI '{uri}' (available: {}, motions://training-sessions/{{id}}/context, motions://training-sessions/{{id}}/lines/{{line_id}}/context)", valid.join(", ")),
+            ))
         }
         "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
         "prompts/get" => {
@@ -3529,7 +4342,7 @@ fn handle_request(
                     return Err((-32602, "prompts/get 'arguments' must be a JSON object".to_string()));
                 }
             };
-            get_prompt_messages(name, args)
+            get_prompt_messages(client, name, args)
         }
         "tools/call" => {
             let name = params
@@ -3683,9 +4496,9 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn tool_list_has_all_70_tools_with_valid_schemas_and_annotations() {
+    fn tool_list_has_all_80_tools_with_valid_schemas_and_annotations() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 70);
+        assert_eq!(tools.len(), 80);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "server_health",
@@ -3757,6 +4570,16 @@ mod tests {
             "updates_prefs",
             "motions_guide",
             "environment_setup_python",
+            "training_sessions_list",
+            "training_sessions_create",
+            "training_sessions_get",
+            "training_sessions_update",
+            "experiment_lines_list",
+            "experiment_lines_create",
+            "experiment_lines_get",
+            "experiment_lines_update",
+            "experiment_lines_delete",
+            "runs_combine",
         ] {
             assert!(names.contains(&expected), "missing MCP tool '{expected}'");
         }
@@ -3876,6 +4699,46 @@ mod tests {
         assert_eq!(di_props["frames"]["items"]["additionalProperties"], json!(false));
         assert_eq!(di_props["source"]["required"], json!(["model_id", "model_version", "licence", "source_skeleton_name"]));
         assert_eq!(di_props["source"]["additionalProperties"], json!(false));
+
+        // Slice 1A/1B/3 (ADR-038 v2) + ADR-039 MCP parity: 70 -> 80 tools (Training sessions, Experiment lines incl. delete, runs_combine; pipeline_status/runs_list/train_start line_id/strategy extensions).
+        assert_eq!(by_name("training_sessions_list")["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(by_name("training_sessions_create")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(by_name("training_sessions_create")["inputSchema"]["required"], json!(["title"]));
+        assert!(
+            by_name("training_sessions_create")["description"]
+                .as_str()
+                .unwrap()
+                .contains("does NOT switch this MCP connection")
+        );
+        assert_eq!(by_name("training_sessions_get")["inputSchema"]["required"], json!(["session_id"]));
+        assert_eq!(by_name("training_sessions_update")["inputSchema"]["required"], json!(["session_id"]));
+        assert_eq!(
+            by_name("training_sessions_update")["inputSchema"]["properties"]["status"]["enum"],
+            json!(["active", "archived"])
+        );
+        assert_eq!(by_name("experiment_lines_list")["inputSchema"]["properties"]["status"]["enum"], json!(["active", "paused", "completed", "archived"]));
+        assert_eq!(by_name("experiment_lines_create")["inputSchema"]["required"], json!(["title"]));
+        assert_eq!(by_name("experiment_lines_create")["inputSchema"]["properties"]["data_mode"]["enum"], json!(["follow_session", "pinned"]));
+        assert_eq!(by_name("experiment_lines_get")["inputSchema"]["required"], json!(["line_id"]));
+        assert_eq!(by_name("experiment_lines_update")["inputSchema"]["required"], json!(["line_id"]));
+        assert_eq!(
+            by_name("experiment_lines_update")["inputSchema"]["properties"]["outcome"]["enum"],
+            json!(["promoted", "rejected", "inconclusive", "superseded"])
+        );
+        assert_eq!(by_name("experiment_lines_delete")["inputSchema"]["required"], json!(["line_id"]));
+        assert_eq!(by_name("experiment_lines_delete")["annotations"]["destructiveHint"], json!(true));
+        assert_eq!(by_name("experiment_lines_delete")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(by_name("runs_combine")["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(by_name("runs_combine")["inputSchema"]["required"], json!(["parent_run_ids", "strategy"]));
+        assert_eq!(by_name("runs_combine")["inputSchema"]["properties"]["strategy"]["enum"], json!(["ensemble", "weight_average", "distill"]));
+        assert_eq!(by_name("runs_combine")["inputSchema"]["properties"]["parent_run_ids"]["minItems"], json!(1));
+        assert!(by_name("pipeline_status")["inputSchema"]["properties"]["line_id"].is_object());
+        assert!(by_name("runs_list")["inputSchema"]["properties"]["line_id"].is_object());
+        assert!(by_name("runs_list")["inputSchema"]["properties"]["strategy"].is_object());
+        assert!(by_name("train_start")["inputSchema"]["properties"]["line_id"].is_object());
+        assert_eq!(by_name("train_start")["inputSchema"]["properties"]["strategy"]["enum"], json!(["from_scratch", "continue"]));
+        assert_eq!(by_name("train_start")["inputSchema"]["properties"]["parent_run_ids"]["type"], json!("array"));
+        assert!(by_name("train_start")["inputSchema"]["properties"]["rationale"].is_object());
     }
 
     #[test]
@@ -4061,7 +4924,7 @@ mod tests {
         );
         assert_eq!(lines[1]["result"]["protocolVersion"], json!("2025-03-26"));
         assert_eq!(lines[2], json!({ "jsonrpc": "2.0", "id": 2, "result": {} }));
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 70);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 80);
         assert_eq!(lines[4]["error"]["code"], json!(-32601));
         assert_eq!(lines[5]["error"]["code"], json!(-32602));
         assert_eq!(lines[6]["error"]["code"], json!(-32600)); // id: null rejected
@@ -4164,7 +5027,25 @@ mod tests {
             &json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}),
         )
         .expect("resources/list returns response");
-        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 6);
+        let res_uris: Vec<&str> = res_list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert!(
+            res_uris.contains(&"motions://training-sessions/session_0001/context"),
+            "connected session context advertised (fallback defaults offline): {res_uris:?}"
+        );
+        assert!(
+            res_uris.contains(&"motions://training-sessions/session_0001/lines/line_0001/context"),
+            "Main line context advertised (fallback defaults offline): {res_uris:?}"
+        );
+        let templates = res_list["result"]["resourceTemplates"].as_array().unwrap();
+        assert_eq!(templates.len(), 2);
+        assert_eq!(templates[0]["uriTemplate"], json!("motions://training-sessions/{id}/context"));
+        assert_eq!(templates[1]["uriTemplate"], json!("motions://training-sessions/{id}/lines/{line_id}/context"));
 
         let res_read = handle_jsonrpc_message(
             &client,
@@ -4203,9 +5084,76 @@ mod tests {
     }
 
     #[test]
+    fn guided_prompts_have_lean_scoped_context_and_arguments() {
+        let client = MotionsClient::new("http://127.0.0.1:9", "agent:mcp-http");
+        let definitions = prompt_definitions();
+        assert_eq!(definitions.len(), 3);
+        for definition in &definitions {
+            let args = definition["arguments"].as_array().unwrap();
+            for context_arg in ["session_id", "line_id"] {
+                let arg = args
+                    .iter()
+                    .find(|arg| arg["name"].as_str() == Some(context_arg))
+                    .expect("guided prompt context argument");
+                assert_eq!(arg["required"], json!(false));
+            }
+        }
+
+        for (name, args) in [
+            (
+                "motions_get_started",
+                json!({"user_goal": "train squats", "session_id": "session_0001", "line_id": "line_0002"}),
+            ),
+            (
+                "motions_run_training_pipeline",
+                json!({"exercise_id": "squat", "dataset_path": "/data/squats", "session_id": "session_0001", "line_id": "line_0002"}),
+            ),
+            (
+                "motions_label_reps",
+                json!({"exercise_id": "squat", "session_id": "session_0001", "line_id": "line_0002"}),
+            ),
+        ] {
+            let response = get_prompt_messages(&client, name, &args).expect("guided prompt");
+            let text = response["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap();
+            assert!(text.starts_with("[Compact context"), "{name}: {text}");
+            assert!(text.contains("session_0001"), "{name}: {text}");
+            assert!(text.contains("line_0002"), "{name}: {text}");
+            assert!(!text.contains("recent_decisions"), "{name}: full line context leaked");
+            assert!(!text.contains("parent_comparisons"), "{name}: run evidence leaked");
+            let context = text.split("\n\n").next().unwrap();
+            assert!(
+                context.chars().count() <= PROMPT_CONTEXT_MAX_CHARS,
+                "{name}: context has {} chars",
+                context.chars().count()
+            );
+            if name == "motions_get_started" {
+                assert!(text.contains("train squats"));
+            }
+            if name == "motions_run_training_pipeline" {
+                assert!(text.contains("squat"));
+                assert!(text.contains("/data/squats"));
+            }
+            if name == "motions_label_reps" {
+                assert!(text.contains("agent:mcp-http"));
+                assert!(!text.contains("<your-model-name>"));
+            }
+        }
+
+        let mismatch = build_compact_prompt_context(
+            &client,
+            "motions_get_started",
+            &json!({"session_id": "session_0002", "line_id": "line_0001"}),
+        );
+        assert!(mismatch.contains("Session mismatch"));
+        assert!(mismatch.contains("no live status was injected"));
+    }
+
+    #[test]
     fn ui_copy_tool_count_matches_mcp_definitions() {
         let n = tool_definitions().len();
-        assert_eq!(n, 70);
+        assert_eq!(n, 80);
         let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -4215,10 +5163,34 @@ mod tests {
         let expected = format!("{n} tools");
         assert!(html.contains(&format!("all {expected}")), "ui/index.html missing '{expected}'");
         assert!(js.contains(&format!("all {expected}")), "ui/app.js missing '{expected}'");
-        for stale in ["all 51 tools", "all 56 tools", "all 58 tools", "all 59 tools", "all 60 tools", "all 61 tools", "all 63 tools", "all 65 tools", "all 66 tools", "all 69 tools"] {
+        for stale in ["all 51 tools", "all 56 tools", "all 58 tools", "all 59 tools", "all 60 tools", "all 61 tools", "all 63 tools", "all 65 tools", "all 66 tools", "all 69 tools", "all 70 tools", "all 79 tools"] {
             assert!(!html.contains(stale), "stale '{stale}' in ui/index.html");
             assert!(!js.contains(stale), "stale '{stale}' in ui/app.js");
         }
+    }
+
+    #[test]
+    fn ui_prompts_have_first_time_setup_and_shared_lean_context() {
+        let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("ui");
+        let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read ui/index.html");
+        let js = std::fs::read_to_string(ui_dir.join("app.js")).expect("read ui/app.js");
+        assert_eq!(html.matches("data-tr-preset=").count(), 5);
+        for preset in ["setup", "import", "prep", "label", "train"] {
+            assert!(
+                html.contains(&format!("data-tr-preset=\"{preset}\"")),
+                "missing Overview preset {preset}"
+            );
+        }
+        assert!(js.contains("function buildFirstTimeSetupPrompt()"));
+        assert!(js.contains("const ADR_HANDOFF_CONTEXT_MAX_CHARS = 1400"));
+        assert!(js.contains("if (presetKey === \"setup\") return adrWithHandoffContext"));
+        assert!(js.contains("if (presetKey === \"prep\") {\n      return adrWithHandoffContext("));
+        assert!(js.contains("/api/pipeline/status?line_id="));
+        assert!(js.contains("if (requestedLineId !== adrSelectedLineId()) return;"));
+        assert!(!js.contains("Verified MCP tools for this context"));
     }
 
     #[test]
@@ -4233,7 +5205,8 @@ mod tests {
             "server_", "pipeline_", "videos_", "dataset_", "extract_", "splits_",
             "reps_", "rubrics_", "exercises_", "signals_", "label_", "labels_", "train_", "runs_", "jobs_",
             "bundle_", "benchmark_", "models_", "settings_", "agent_", "testing_videos_",
-            "updates_", "environment_setup_",
+            "updates_", "environment_setup_", "training_sessions_", "experiment_lines_",
+            "methods_", "dots_",
         ];
         let mut checked = 0usize;
         let mut rest = md.as_str();
@@ -4254,7 +5227,136 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 20, "expected to verify many guide tool references, got {checked}");
+        assert!(checked >= 40, "expected to verify many guide tool references, got {checked}");
+    }
+
+    #[test]
+    fn backend_suggested_tools_all_exist_in_mcp_definitions() {
+        let defs = tool_definitions();
+        let names: std::collections::BTreeSet<&str> = defs
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0usize;
+        let mut rest = String::new();
+        for file in ["routes.rs", "sessions.rs", "lines.rs", "lineage.rs", "guide.rs"] {
+            rest.push_str(&std::fs::read_to_string(src_dir.join(file)).expect("read backend source"));
+            rest.push('\n');
+        }
+        let mut scanner = rest.as_str();
+        while let Some(pos) = scanner.find("\"tool\": \"") {
+            let after = &scanner[pos + 9..];
+            let Some(end) = after.find('"') else { break };
+            let tool = &after[..end];
+            assert!(names.contains(tool), "suggested_tools references unknown MCP tool '{tool}'");
+            checked += 1;
+            scanner = &after[end + 1..];
+        }
+        assert!(checked >= 8, "expected to check suggested tool hints, got {checked}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn experiment_lines_update_forwards_empty_strings_to_clear_fields() {
+        use axum::{body::Bytes, extract::Path, routing::any, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let captured: Arc<Mutex<Value>> = Arc::new(Mutex::new(Value::Null));
+        let cap = captured.clone();
+        let app = Router::new().route(
+            "/api/experiment-lines/{id}",
+            any(move |Path(id): Path<String>, body: Bytes| {
+                let cap = cap.clone();
+                async move {
+                    *cap.lock().unwrap() = json!({
+                        "id": id,
+                        "body": serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null)
+                    });
+                    Json(json!({ "line_id": id }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = MotionsClient::new(&format!("http://{addr}"), "agent:mcp");
+        let res = handle_jsonrpc_message(
+            &client,
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "experiment_lines_update", "arguments": {
+                    "line_id": "line_0002", "goal": "", "working_brief": "", "next_action": ""
+                }}
+            }),
+        )
+        .expect("response");
+        assert_eq!(res["result"]["isError"], json!(false), "{res}");
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen["id"], json!("line_0002"));
+        assert_eq!(seen["body"]["goal"], json!(""));
+        assert_eq!(seen["body"]["working_brief"], json!(""));
+        assert_eq!(seen["body"]["next_action"], json!(""));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn methods_list_and_rubrics_list_reach_http_readback_endpoints() {
+        use axum::{body::Bytes, http::Method, routing::any, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = seen.clone();
+        let app = Router::new().route(
+            "/api/{*tail}",
+            any(move |method: Method, axum::extract::Path(tail): axum::extract::Path<String>, _body: Bytes| {
+                let cap = cap.clone();
+                async move {
+                    cap.lock().unwrap().push(format!("{} /api/{tail}", method.as_str()));
+                    Json(json!({ "ok": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = MotionsClient::new(&format!("http://{addr}"), "agent:mcp");
+        for (tool, args) in [
+            ("methods_list", json!({ "name": "my_method" })),
+            ("rubrics_list", json!({ "include_exercise_catalog": true })),
+        ] {
+            let res = handle_jsonrpc_message(&client, &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }))
+            .expect("response");
+            assert_eq!(res["result"]["isError"], json!(false), "{tool}: {res}");
+        }
+        let paths = seen.lock().unwrap().clone();
+        assert!(paths.contains(&"GET /api/methods/my_method".to_string()), "{paths:?}");
+        assert!(paths.contains(&"GET /api/rubrics".to_string()), "{paths:?}");
+        assert!(paths.contains(&"GET /api/exercises".to_string()), "{paths:?}");
+    }
+
+    #[test]
+    fn mcp_label_submit_accepts_structured_raw_response() {
+        let defs = tool_definitions();
+        let schema = defs
+            .iter()
+            .find(|t| t["name"] == "label_submit")
+            .map(|t| &t["inputSchema"])
+            .expect("label_submit tool");
+        let validate = |args: &Value| validate_tool_args("label_submit", schema, args);
+        assert!(
+            validate(&json!({
+                "rep_id": "rep_1", "raw_response": {"model": "vision", "votes": [1, 2]}
+            }))
+            .is_ok()
+        );
+        assert!(
+            validate(&json!({
+                "rep_id": "rep_1", "raw_response": "plain text"
+            }))
+            .is_ok()
+        );
     }
 
     #[test]
@@ -4530,7 +5632,7 @@ mod tests {
     #[test]
     fn adr_036_accelerator_and_device_schemas_validate_locally() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 70, "MCP tool count must stay 70");
+        assert_eq!(defs.len(), 80, "MCP tool count must stay 80");
         let schema_for = |name: &str| {
             defs.iter()
                 .find(|t| t["name"] == json!(name))

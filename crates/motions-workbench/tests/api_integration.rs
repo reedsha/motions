@@ -964,7 +964,7 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
     .await;
     assert!(notif.starts_with("HTTP/1.1 202"), "notif={notif}");
 
-    // 7. POST /mcp tools/list returns all 70 tools, prompts/list returns 3 prompts & resources/list returns 4 guide topics
+    // 7. POST /mcp tools/list returns all 80 tools, prompts/list returns 3 prompts & resources/list returns 4 guide topics + 2 ADR-038 session/line context URIs
     let tools = json_body(
         &raw_http(
             addr,
@@ -975,7 +975,7 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
         )
         .await,
     );
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 70);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 80);
 
     let resources = json_body(
         &raw_http(
@@ -987,7 +987,10 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
         )
         .await,
     );
-    assert_eq!(resources["result"]["resources"].as_array().unwrap().len(), 4);
+    assert_eq!(resources["result"]["resources"].as_array().unwrap().len(), 6);
+    let res_uris: Vec<&str> = resources["result"]["resources"].as_array().unwrap().iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert!(res_uris.contains(&"motions://training-sessions/session_0001/context"), "{res_uris:?}");
+    assert!(res_uris.contains(&"motions://training-sessions/session_0001/lines/line_0001/context"), "{res_uris:?}");
 
     let prompts = json_body(
         &raw_http(
@@ -1001,7 +1004,43 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
     );
     assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 3);
 
-    // 8. POST /mcp tools/call server_health works end-to-end against this server
+    // 8. prompts/get returns fresh but capped session/line/readiness context, not full reports.
+    let guided = json_body(
+        &raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            "",
+            Some(&json!({
+                "jsonrpc":"2.0",
+                "id":30,
+                "method":"prompts/get",
+                "params": {
+                    "name":"motions_get_started",
+                    "arguments": {
+                        "user_goal":"train squats",
+                        "session_id":"session_0001",
+                        "line_id":"line_0001"
+                    }
+                }
+            })),
+        )
+        .await,
+    );
+    let guided_text = guided["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(guided_text.starts_with("[Compact context"), "{guided_text}");
+    assert!(guided_text.contains("session_0001"), "{guided_text}");
+    assert!(guided_text.contains("line_0001"), "{guided_text}");
+    assert!(guided_text.contains("Pipeline next:"), "{guided_text}");
+    assert!(guided_text.contains("Readiness:"), "{guided_text}");
+    assert!(guided_text.contains("train squats"), "{guided_text}");
+    assert!(!guided_text.contains("recent_decisions"), "{guided_text}");
+    let guided_context = guided_text.split("\n\n").next().unwrap();
+    assert!(guided_context.chars().count() <= 1400, "{guided_context}");
+
+    // 9. POST /mcp tools/call server_health works end-to-end against this server
     let call = json_body(
         &raw_http(
             addr,
@@ -1023,7 +1062,7 @@ async fn streamable_http_mcp_and_client_service_endpoints_work() {
     assert_eq!(parsed_health["ok"], json!(true));
     assert!(parsed_health["environment"]["ffmpeg_available"].is_boolean());
 
-    // 9. DELETE /mcp closes session cleanly with 204
+    // 10. DELETE /mcp closes session cleanly with 204
     let del = raw_http(addr, "DELETE", "/mcp", "Mcp-Session-Id: motions-test\r\n", None).await;
     assert!(del.starts_with("HTTP/1.1 204"), "del={del}");
 
@@ -2192,13 +2231,13 @@ async fn slice_1a_custom_exercises_signals_cards_intervals_and_mcp_e2e() {
     assert_eq!(mcp_eval_bad["isError"], json!(true));
     assert!(mcp_text_json(&mcp_eval_bad)["error"].as_str().unwrap_or("").contains("Angle Rules"));
 
-    // --- 9. MCP /mcp tools/list returns 70 tools ---
+    // --- 9. MCP /mcp tools/list returns 80 tools ---
     let (code, tools_resp) = post_json(addr, "/mcp", &json!({
         "jsonrpc": "2.0", "id": 99, "method": "tools/list"
     })).await;
     assert_eq!(code, 200);
     let tool_list = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tool_list.len(), 70);
+    assert_eq!(tool_list.len(), 80);
     assert!(tool_list.iter().any(|t| t["name"] == json!("signals_compute")));
     assert!(tool_list.iter().any(|t| t["name"] == json!("exercises_save")));
     assert!(tool_list.iter().any(|t| t["name"] == json!("labels_tag")));
@@ -2358,14 +2397,14 @@ async fn slice_1b_tags_reference_rule_p1_p4_and_mcp_tools_e2e() {
     }
 
     // =====================================================================
-    // 0. /mcp tools/list returns 70 tools and labels_tag schema is exposed
+    // 0. /mcp tools/list returns 80 tools and labels_tag schema is exposed
     // =====================================================================
     let (code, tools_resp) = req_json(addr, "POST", "/mcp", None, Some(&json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/list"
     }))).await;
     assert_eq!(code, 200);
     let tool_list = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tool_list.len(), 70, "ADR-035 Slice 3 must expose 70 MCP tools");
+    assert_eq!(tool_list.len(), 80, "ADR-038 must expose 79 MCP tools");
     let lt_def = tool_list.iter().find(|t| t["name"] == json!("labels_tag")).expect("labels_tag in tools/list");
     assert_eq!(lt_def["inputSchema"]["required"], json!(["label_ids"]));
     assert_eq!(lt_def["inputSchema"]["properties"]["label_ids"]["minItems"], json!(1));
@@ -3046,7 +3085,7 @@ async fn slice_1b_tags_reference_rule_p1_p4_and_mcp_tools_e2e() {
 
 // ============================================================================
 // ADR-035 Slice 2 + Slice 3 Wave 3 integration tests (methods, runs_evaluate,
-// models_register joint_map, dots_import & 70 MCP tools).
+// models_register joint_map, dots_import & 79 MCP tools).
 // ============================================================================
 
 fn s23_work_dir(label: &str) -> PathBuf {
@@ -3179,6 +3218,7 @@ fn s23_run_fixture(run_id: &str, run_dir: &std::path::Path, external_dots_only: 
         selected_per_tag: None,
         device: None,
         accelerator: None,
+        ..Default::default()
     }
 }
 
@@ -3204,13 +3244,13 @@ async fn slice_2_methods_save_list_and_train_start_gates_e2e() {
         let _ = axum::serve(listener, app).await;
     });
 
-    // 0. /mcp tools/list exposes exactly 70 tools including the 4 new Slice 2/3 tools.
+    // 0. /mcp tools/list exposes exactly 80 tools including the 4 new Slice 2/3 tools.
     let (code, tools_resp) = s23_http(addr, "POST", "/mcp", Some(&json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/list"
     }))).await;
     assert_eq!(code, 200);
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 70, "Slice 3 must expose exactly 70 MCP tools");
+    assert_eq!(tools.len(), 80, "ADR-038 must expose exactly 80 MCP tools");
     for name in ["methods_save", "methods_list", "runs_evaluate", "dots_import"] {
         let def = tools.iter().find(|t| t["name"] == json!(name)).unwrap_or_else(|| panic!("{name} missing from tools/list"));
         assert_eq!(def["inputSchema"]["additionalProperties"], json!(false), "{name} must enforce additionalProperties:false");
@@ -4865,4 +4905,593 @@ async fn v011_rubric_target_joints_roundtrip_migration_and_card_split_freshness(
 
     server.abort();
     let _ = fs::remove_dir_all(&work);
+}
+
+// ============================================================================
+// ADR-038 E2E integration test (Training sessions, Experiment lines, lineage
+// guards, and the 79-tool Streamable HTTP `/mcp` surface).
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adr038_sessions_lines_lineage_and_combine_e2e() {
+    use motions_core::{CoordinateSpace, DotTable, DotTableFrame, DotTableHeader, Keypoint, Split};
+    use motions_inference::write_dot_table;
+    use motions_workbench::state::{
+        LabelStatus, ModelEntry, RepLabel, TrainingRunEntry, TrainingRunMetrics, VideoEntry,
+    };
+    use motions_workbench::{RunPromotionStatus, TrainingSessionStatus};
+
+    let work = std::env::temp_dir().join(format!(
+        "motions_adr038_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let fake_root = s23_fake_root(&work);
+    let data_dir = work.join("data");
+    let state = AppState::new(
+        fake_root.clone(),
+        data_dir.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    assert_eq!(state.session_id, "session_0001");
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // ADR-038-adapted http+MCP helpers (s23_http cannot DELETE, and this test
+    // is long-lived above the s23 helpers without disturbing them).
+    async fn req(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let path = path.to_string();
+        let method = method.to_string();
+        let body = body.cloned();
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new_with_config(
+                ureq::Agent::config_builder().http_status_as_error(false).build(),
+            );
+            let url = format!("http://{addr}{path}");
+            let payload = body.map(|b| b.to_string()).unwrap_or_else(|| "{}".to_string());
+            let mut resp = match method.as_str() {
+                "GET" => agent.get(&url).header("Content-Type", "application/json").call(),
+                "POST" => agent.post(&url).header("Content-Type", "application/json").send(payload.as_bytes()),
+                "PUT" => agent.put(&url).header("Content-Type", "application/json").send(payload.as_bytes()),
+                "PATCH" => agent.patch(&url).header("Content-Type", "application/json").send(payload.as_bytes()),
+                "DELETE" => agent.delete(&url).header("Content-Type", "application/json").call(),
+                other => panic!("unsupported test method {other}"),
+            }
+            .unwrap_or_else(|e| panic!("request {method} {url} failed: {e}"));
+            let code = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            (code, serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text)))
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn mcp(
+        addr: std::net::SocketAddr,
+        id: i64,
+        name: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let (code, resp) = req(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            })),
+        )
+        .await;
+        assert_eq!(code, 200, "MCP HTTP status {code} for {name}: {resp}");
+        resp["result"].clone()
+    }
+
+    fn mcp_json(res: &serde_json::Value) -> serde_json::Value {
+        let txt = res["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("MCP result missing text content: {res}"));
+        serde_json::from_str(txt).unwrap_or_else(|e| panic!("MCP text not JSON ({e}): {txt}"))
+    }
+
+    // Seed a minimal trainable project so /api/jobs/train pre-flight reaches
+    // the ADR-038 lineage guards: person-disjoint train/val/test videos with
+    // existing dot tables, accepted labels in train and test, and an active
+    // registered pose model whose SHA matches every contributing dot table.
+    let pose_path = work.join("adr038_pose.onnx");
+    std::fs::write(&pose_path, b"adr038 synthetic pose model bytes").unwrap();
+    let pose_sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(std::fs::read(&pose_path).unwrap()))
+    };
+    let kp = Keypoint { x: 80.0, y: 60.0, score: 0.9 };
+    let make_dot = |path: &std::path::Path, video_id: &str, person_id: &str| {
+        let frames: Vec<DotTableFrame> = (0..5)
+            .map(|i| DotTableFrame {
+                frame_index: i as u64,
+                timestamp_ms: i as u64 * 100,
+                person_bbox: None,
+                keypoints: vec![kp; 17],
+            })
+            .collect();
+        let table = DotTable {
+            header: DotTableHeader {
+                video_id: video_id.to_string(),
+                person_id: person_id.to_string(),
+                source_fps: 10.0,
+                width: 160,
+                height: 120,
+                duration_ms: 500,
+                skeleton_id: motions_core::SkeletonId::Coco17,
+                joint_names: motions_core::SkeletonId::Coco17
+                    .joint_names()
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                coordinate_space: CoordinateSpace::Pixels,
+                pose_model_id: "adr038_pose".to_string(),
+                pose_model_version: "1.0.0".to_string(),
+                pose_model_sha256: pose_sha.clone(),
+                detector_model_id: None,
+                detector_model_sha256: None,
+                source_joint_map: None,
+                source_landmarks_sha256: None,
+            },
+            frames,
+        };
+        write_dot_table(path, &table).unwrap();
+    };
+    {
+        let dots_dir = data_dir.join("dots");
+        std::fs::create_dir_all(&dots_dir).unwrap();
+        let mk_video = |video_id: &str, person_id: &str, split: Split| VideoEntry {
+            video_id: video_id.to_string(),
+            filename: format!("{video_id}.mp4"),
+            local_path: data_dir.join(format!("videos/{video_id}.mp4")).display().to_string(),
+            person_id: person_id.to_string(),
+            exercise_id: "squat".to_string(),
+            split,
+            is_reference: false,
+            width: 160,
+            height: 120,
+            fps: 10.0,
+            duration_ms: 500,
+            dot_table_path: Some(dots_dir.join(format!("{video_id}.json")).display().to_string()),
+            imported_at_ms: 1_700_000_000_000,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: None,
+            reps_proposed: false,
+            tags: Vec::new(),
+        };
+        let mut idx = state.index.write().await;
+        idx.videos = vec![
+            mk_video("vid_train", "person_train", Split::Train),
+            mk_video("vid_val", "person_val", Split::Val),
+            mk_video("vid_test", "person_test", Split::Test),
+        ];
+        idx.labels = vec![
+            RepLabel {
+                label_id: "label_train".to_string(),
+                video_id: "vid_train".to_string(),
+                person_id: "person_train".to_string(),
+                exercise_id: "squat".to_string(),
+                start_ms: 0,
+                end_ms: 400,
+                quality: "good".to_string(),
+                fault_joints: Vec::new(),
+                notes: "adr038 fixture".to_string(),
+                created_at_ms: 1_700_000_000_000,
+                rep_id: None,
+                status: LabelStatus::Accepted,
+                ..Default::default()
+            },
+            RepLabel {
+                label_id: "label_val".to_string(),
+                video_id: "vid_val".to_string(),
+                person_id: "person_val".to_string(),
+                exercise_id: "squat".to_string(),
+                start_ms: 0,
+                end_ms: 400,
+                quality: "good".to_string(),
+                fault_joints: Vec::new(),
+                notes: "adr038 fixture".to_string(),
+                created_at_ms: 1_700_000_000_000,
+                rep_id: None,
+                status: LabelStatus::Accepted,
+                ..Default::default()
+            },
+            RepLabel {
+                label_id: "label_test".to_string(),
+                video_id: "vid_test".to_string(),
+                person_id: "person_test".to_string(),
+                exercise_id: "squat".to_string(),
+                start_ms: 0,
+                end_ms: 400,
+                quality: "good".to_string(),
+                fault_joints: Vec::new(),
+                notes: "adr038 fixture".to_string(),
+                created_at_ms: 1_700_000_000_000,
+                rep_id: None,
+                status: LabelStatus::Accepted,
+                ..Default::default()
+            },
+        ];
+        idx.models = vec![ModelEntry {
+            model_id: "adr038_pose".to_string(),
+            name: "ADR-038 Test Pose".to_string(),
+            architecture: "1-stage".to_string(),
+            skeleton_id: motions_core::SkeletonId::Coco17,
+            licence: "Apache-2.0".to_string(),
+            commercial_ok: true,
+            status: "registered".to_string(),
+            local_path: Some(pose_path.display().to_string()),
+            sha256: Some(pose_sha.clone()),
+            input_size: vec![1, 192, 192, 3],
+            output_format: motions_inference::OneStageFormat::SimpleKeypoints,
+            joint_map: None,
+            source_keypoint_count: None,
+            notes: "adr038 e2e fixture".to_string(),
+        }];
+        idx.active_pose_model_id = Some("adr038_pose".to_string());
+        idx.test_split_locked = false;
+        idx.runs = vec![TrainingRunEntry {
+            run_id: "run_0001".to_string(),
+            created_at_ms: 1_700_000_000_000,
+            epochs: 1,
+            selected_model: "supervised_tcn".to_string(),
+            metrics: TrainingRunMetrics {
+                phase_accuracy: 0.8,
+                rep_count_mae: 0.2,
+                quality_f1: 0.7,
+                fault_f1: 0.6,
+                combined_score: 2.1,
+                val_combined_score: Some(2.0),
+            },
+            videos_total: 3,
+            train_videos: 1,
+            test_videos: 1,
+            unique_people: 3,
+            labels_used: 3,
+            pose_model_id: "adr038_pose".to_string(),
+            git_commit: None,
+            run_dir: data_dir.join("runs/run_0001").display().to_string(),
+            bundle_dir: data_dir.join("runs/run_0001/bundle").display().to_string(),
+            status: RunPromotionStatus::KeptAsArchive,
+            promotion_note: "adr038 fixture".to_string(),
+            method: "builtin".to_string(),
+            session_id: Some("session_0001".to_string()),
+            line_id: "line_0001".to_string(),
+            ..Default::default()
+        }];
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+    for (vid, person) in [
+        ("vid_train", "person_train"),
+        ("vid_val", "person_val"),
+        ("vid_test", "person_test"),
+    ] {
+        make_dot(&data_dir.join("dots").join(format!("{vid}.json")), vid, person);
+    }
+    // Untouched-val guard input: the seeded parent has no run-report
+    // train-person evidence, so inherited people are empty and the val
+    // person passes; bundle manifest carries the current pose SHA etc.
+    {
+        let bundle_dir = data_dir.join("runs/run_0001/bundle");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(
+            bundle_dir.join("manifest.json"),
+            json!({
+                "bundle_version": "0.1.0",
+                "bridge_version": motions_core::BRIDGE_VERSION,
+                "skeleton_id": "coco17",
+                "pose_model_sha256": pose_sha,
+                "output_spec": {"output_spec_version": 1},
+                "models": {"judging": {"path": "movement_encoder.onnx"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // 1. GET /api/health exposes the connected session + Main line facts.
+    let (code, health) = req(addr, "GET", "/api/health", None).await;
+    assert_eq!(code, 200, "{health}");
+    assert_eq!(health["session_id"], json!("session_0001"), "{health}");
+    assert!(health["session_title"].as_str().is_some_and(|s| !s.is_empty()), "{health}");
+    assert!(health["shared_models_dir"].as_str().is_some_and(|s| !s.is_empty()), "{health}");
+    assert!(health["catalog_root"].as_str().is_some_and(|s| !s.is_empty()), "{health}");
+    assert!(
+        health["experiment_lines_count"].as_u64().is_some_and(|n| n >= 1),
+        "{health}"
+    );
+
+    // 2. POST /api/training-sessions creates a genuinely empty session_0002
+    //    without switching the connected session_0001.
+    let (code, created) = req(addr, "POST", "/api/training-sessions", Some(&json!({"title": "Fresh Pilates"}))).await;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(created["session"]["session_id"], json!("session_0002"), "{created}");
+    assert_eq!(created["session"]["title"], json!("Fresh Pilates"), "{created}");
+    assert!(created["open_instructions"].is_object(), "{created}");
+    assert_eq!(
+        created["open_instructions"]["session_id"],
+        json!("session_0002"),
+        "{created}"
+    );
+    let (_, sessions) = req(addr, "GET", "/api/training-sessions", None).await;
+    assert_eq!(sessions["connected_session_id"], json!("session_0001"), "{sessions}");
+    let s2 = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == json!("session_0002"))
+        .expect("session_0002 listed")
+        .clone();
+    assert_eq!(s2["is_empty"], json!(true), "{s2}");
+    assert_eq!(s2["videos_total"], json!(0), "{s2}");
+    assert_eq!(s2["labels_total"], json!(0), "{s2}");
+    assert_eq!(s2["completed_runs"], json!(0), "{s2}");
+    assert_eq!(s2["test_split_locked"], json!(false), "{s2}");
+    assert_eq!(s2["is_connected"], json!(false), "{s2}");
+
+    // 3. Session context (11 ADR-038 keys), PATCH rename + archive/restore,
+    //    and open-info safe_to_switch_away.
+    let (code, ctx1) = req(addr, "GET", "/api/training-sessions/session_0001/context", None).await;
+    assert_eq!(code, 200, "{ctx1}");
+    let ctx1_keys: std::collections::BTreeSet<&str> = ctx1.as_object().unwrap().keys().map(String::as_str).collect();
+    let expected_session_keys: std::collections::BTreeSet<&str> = [
+        "training_session",
+        "catalog",
+        "steps",
+        "data_counts",
+        "split_lock",
+        "test_budget",
+        "experiment_lines",
+        "runs",
+        "jobs",
+        "champion",
+        "suggested_tools",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(ctx1_keys, expected_session_keys, "{ctx1}");
+    assert_eq!(ctx1["training_session"]["session_id"], json!("session_0001"), "{ctx1}");
+
+    let (code, renamed) = req(addr, "PATCH", "/api/training-sessions/session_0002", Some(&json!({"title": "Pilates Renamed"}))).await;
+    assert_eq!(code, 200, "{renamed}");
+    assert_eq!(renamed["session"]["title"], json!("Pilates Renamed"), "{renamed}");
+    let (code, archived) = req(addr, "PATCH", "/api/training-sessions/session_0002", Some(&json!({"status": "archived"}))).await;
+    assert_eq!(code, 200, "{archived}");
+    assert_eq!(archived["session"]["status"], json!(TrainingSessionStatus::Archived.as_str()), "{archived}");
+    let (code, restored) = req(addr, "PATCH", "/api/training-sessions/session_0002", Some(&json!({"status": "active"}))).await;
+    assert_eq!(code, 200, "{restored}");
+    assert_eq!(restored["session"]["status"], json!(TrainingSessionStatus::Active.as_str()), "{restored}");
+
+    let (code, open_info) = req(addr, "POST", "/api/training-sessions/session_0002/open-info", Some(&json!({}))).await;
+    assert_eq!(code, 200, "{open_info}");
+    assert_eq!(open_info["safe_to_switch_away"], json!(true), "{open_info}");
+    assert_eq!(
+        open_info["open_instructions"]["safe_to_switch_away"],
+        json!(true),
+        "{open_info}"
+    );
+    let (code, open_current) = req(addr, "POST", "/api/training-sessions/session_0001/open", Some(&json!({}))).await;
+    assert_eq!(code, 200, "{open_current}");
+    assert_eq!(open_current["current"], json!(true), "{open_current}");
+    assert_eq!(open_current["started"], json!(false), "{open_current}");
+
+    // 4. Experiment lines: Main exists, blank create, wrong-session parent
+    //    rejection, PATCH brief/outcome, decision append, 9-key context,
+    //    and the two DELETE guards.
+    let (code, lines) = req(addr, "GET", "/api/experiment-lines", None).await;
+    assert_eq!(code, 200, "{lines}");
+    let main_line = lines["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["line_id"] == json!("line_0001"))
+        .expect("line_0001 Main listed")
+        .clone();
+    assert_eq!(main_line["title"], json!("Main"), "{lines}");
+    assert_eq!(main_line["session_id"], json!("session_0001"), "{lines}");
+
+    let (code, blank) = req(addr, "POST", "/api/experiment-lines", Some(&json!({"title": "Branch B"}))).await;
+    assert_eq!(code, 201, "{blank}");
+    assert_eq!(blank["line"]["line_id"], json!("line_0002"), "{blank}");
+    assert_eq!(blank["line"]["title"], json!("Branch B"), "{blank}");
+    assert_eq!(blank["line"]["base_run_ids"], json!([]), "{blank}");
+    assert_eq!(blank["line"]["session_id"], json!("session_0001"), "{blank}");
+
+    let (code, wrong_parent) = req(addr, "POST", "/api/experiment-lines", Some(&json!({
+        "title": "Cross Session",
+        "base_run_ids": ["session_0002:run_0001"]
+    }))).await;
+    assert_eq!(code, 400, "{wrong_parent}");
+    assert_eq!(wrong_parent["reason_code"], json!("wrong_session_parent"), "{wrong_parent}");
+
+    let (code, patched) = req(addr, "PATCH", "/api/experiment-lines/line_0002", Some(&json!({
+        "working_brief": "Branch B brief summary",
+        "next_action": "Run val evaluation",
+        "goal": "Beat champion on val",
+        "outcome": "inconclusive"
+    }))).await;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(patched["line"]["working_brief"]["summary"], json!("Branch B brief summary"), "{patched}");
+    assert_eq!(patched["line"]["working_brief"]["next_action"], json!("Run val evaluation"), "{patched}");
+    assert_eq!(patched["line"]["goal"], json!("Beat champion on val"), "{patched}");
+    assert_eq!(patched["line"]["outcome"], json!("inconclusive"), "{patched}");
+    // Lineage stays immutable through PATCH.
+    assert_eq!(patched["line"]["base_run_ids"], json!([]), "{patched}");
+
+    let (code, decision) = req(addr, "POST", "/api/experiment-lines/line_0002/decisions", Some(&json!({
+        "rationale": "Keep branch pinned to val evidence",
+        "evidence_run_ids": ["run_0001"],
+        "strategy": "from_scratch"
+    }))).await;
+    assert_eq!(code, 200, "{decision}");
+    assert_eq!(decision["decision"]["rationale"], json!("Keep branch pinned to val evidence"), "{decision}");
+    assert_eq!(decision["decision"]["evidence_run_ids"], json!(["run_0001"]), "{decision}");
+
+    let (code, line_ctx) = req(addr, "GET", "/api/experiment-lines/line_0002/context", None).await;
+    assert_eq!(code, 200, "{line_ctx}");
+    let line_ctx_keys: std::collections::BTreeSet<&str> = line_ctx.as_object().unwrap().keys().map(String::as_str).collect();
+    let expected_line_keys: std::collections::BTreeSet<&str> = [
+        "training_session",
+        "experiment_line",
+        "starting_point",
+        "working_brief",
+        "lineage",
+        "evidence",
+        "constraints",
+        "recent_decisions",
+        "suggested_tools",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(line_ctx_keys, expected_line_keys, "{line_ctx}");
+    assert_eq!(line_ctx["experiment_line"]["line_id"], json!("line_0002"), "{line_ctx}");
+    assert_eq!(line_ctx["working_brief"]["summary"], json!("Branch B brief summary"), "{line_ctx}");
+    assert_eq!(line_ctx["recent_decisions"].as_array().unwrap().len(), 1, "{line_ctx}");
+    assert_eq!(
+        line_ctx["recent_decisions"][0]["rationale"],
+        json!("Keep branch pinned to val evidence"),
+        "{line_ctx}"
+    );
+
+    let (code, del_main) = req(addr, "DELETE", "/api/experiment-lines/line_0001", None).await;
+    assert_eq!(code, 409, "{del_main}");
+    assert_eq!(del_main["reason_code"], json!("cannot_delete_main_line"), "{del_main}");
+    let (code, del_line) = req(addr, "DELETE", "/api/experiment-lines/line_0002", None).await;
+    assert_eq!(code, 200, "{del_line}");
+    assert_eq!(del_line["deleted"]["line_id"], json!("line_0002"), "{del_line}");
+    let (code, lines_after) = req(addr, "GET", "/api/experiment-lines", None).await;
+    assert_eq!(code, 200);
+    assert!(
+        !lines_after["lines"].as_array().unwrap().iter().any(|l| l["line_id"] == json!("line_0002")),
+        "line_0002 must be deleted: {lines_after}"
+    );
+
+    // 5. Lineage cardinalities, unknown-parent classification, and zero
+    //    test-budget consumption (test split stays unlocked, budget stays 0).
+    //    NOTE: on /api/jobs/train the ADR-038 lineage guards run after the
+    //    data/split/pose pre-flight, so a trainable fixture is required here.
+    let (code, cont_zero) = req(addr, "POST", "/api/jobs/train", Some(&json!({
+        "strategy": "continue",
+        "parent_run_ids": []
+    }))).await;
+    assert_eq!(code, 400, "{cont_zero}");
+    assert_eq!(cont_zero["reason_code"], json!("invalid_parent_cardinality"), "{cont_zero}");
+
+    let (code, ens_one) = req(addr, "POST", "/api/jobs/combine-runs", Some(&json!({
+        "strategy": "ensemble",
+        "parent_run_ids": ["run_0001"]
+    }))).await;
+    assert_eq!(code, 400, "{ens_one}");
+    assert_eq!(ens_one["reason_code"], json!("invalid_parent_cardinality"), "{ens_one}");
+
+    let (code, distill_unknown) = req(addr, "POST", "/api/jobs/combine-runs", Some(&json!({
+        "strategy": "distill",
+        "parent_run_ids": ["run_does_not_exist_adr038"]
+    }))).await;
+    assert_eq!(code, 400, "{distill_unknown}");
+    assert_eq!(distill_unknown["reason_code"], json!("unknown_parent_run"), "{distill_unknown}");
+    assert_ne!(distill_unknown["reason_code"], json!("invalid_parent_cardinality"), "{distill_unknown}");
+
+    {
+        let idx = state.index.read().await;
+        assert!(!idx.test_split_locked, "lineage refusals must not lock the test split");
+        assert!(idx.test_eval_counts.values().all(|&n| n == 0), "lineage refusals use zero test budget");
+    }
+    let (code, pipe) = req(addr, "GET", "/api/pipeline/status?line_id=line_0001", None).await;
+    assert_eq!(code, 200, "{pipe}");
+    assert_eq!(pipe["test_budget"]["used"], json!(0), "{pipe}");
+    assert_eq!(pipe["session_id"], json!("session_0001"), "{pipe}");
+    assert_eq!(pipe["line_id"], json!("line_0001"), "{pipe}");
+    assert_eq!(pipe["experiment_line"]["line_id"], json!("line_0001"), "{pipe}");
+    assert_eq!(pipe["experiment_line"]["title"], json!("Main"), "{pipe}");
+
+    // 7. Streamable HTTP /mcp: 80 tools, ADR-038 tools present, and JSON
+    //    context resources for the connected session + Main line.
+    let (code, tools_resp) = req(addr, "POST", "/mcp", Some(&json!({
+        "jsonrpc": "2.0", "id": 100, "method": "tools/list"
+    }))).await;
+    assert_eq!(code, 200, "{tools_resp}");
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 80, "ADR-038 must expose exactly 80 MCP tools");
+    for name in [
+        "training_sessions_list",
+        "training_sessions_create",
+        "training_sessions_get",
+        "training_sessions_update",
+        "experiment_lines_list",
+        "experiment_lines_create",
+        "experiment_lines_get",
+        "experiment_lines_update",
+        "experiment_lines_delete",
+        "runs_combine",
+    ] {
+        assert!(tools.iter().any(|t| t["name"] == json!(name)), "{name} missing from tools/list");
+    }
+
+    // MCP mirrors of the HTTP session/line surface (same server, 80 tools).
+    let mcp_sessions = mcp(addr, 101, "training_sessions_list", json!({})).await;
+    assert_eq!(mcp_sessions["isError"], json!(false), "{mcp_sessions}");
+    assert_eq!(mcp_json(&mcp_sessions)["connected_session_id"], json!("session_0001"));
+    let mcp_sess_ctx = mcp(addr, 102, "training_sessions_get", json!({"session_id": "session_0001"})).await;
+    assert_eq!(mcp_sess_ctx["isError"], json!(false), "{mcp_sess_ctx}");
+    assert_eq!(mcp_json(&mcp_sess_ctx)["training_session"]["session_id"], json!("session_0001"));
+    let mcp_lines = mcp(addr, 103, "experiment_lines_list", json!({})).await;
+    assert_eq!(mcp_lines["isError"], json!(false), "{mcp_lines}");
+    assert!(mcp_json(&mcp_lines)["lines"].as_array().unwrap().iter().any(|l| l["line_id"] == json!("line_0001")));
+    let mcp_line_ctx = mcp(addr, 104, "experiment_lines_get", json!({"line_id": "line_0001"})).await;
+    assert_eq!(mcp_line_ctx["isError"], json!(false), "{mcp_line_ctx}");
+    assert_eq!(mcp_json(&mcp_line_ctx)["experiment_line"]["line_id"], json!("line_0001"));
+    let mcp_line_created = mcp(addr, 105, "experiment_lines_create", json!({"title": "MCP temp line"})).await;
+    assert_eq!(mcp_line_created["isError"], json!(false), "{mcp_line_created}");
+    let temp_line_id = mcp_json(&mcp_line_created)["line"]["line_id"].as_str().expect("created line id").to_string();
+    let mcp_line_deleted = mcp(addr, 106, "experiment_lines_delete", json!({"line_id": temp_line_id})).await;
+    assert_eq!(mcp_line_deleted["isError"], json!(false), "{mcp_line_deleted}");
+    assert_eq!(mcp_json(&mcp_line_deleted)["deleted"]["line_id"], json!(temp_line_id));
+    let mcp_delete_main = mcp(addr, 107, "experiment_lines_delete", json!({"line_id": "line_0001"})).await;
+    assert_eq!(mcp_delete_main["isError"], json!(true), "{mcp_delete_main}");
+
+    for (id, uri, must_contain) in [
+        (110i64, "motions://training-sessions/session_0001/context", "session_0001"),
+        (111i64, "motions://training-sessions/session_0001/lines/line_0001/context", "line_0001"),
+    ] {
+        let (code, read_resp) = req(addr, "POST", "/mcp", Some(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "resources/read",
+            "params": { "uri": uri }
+        }))).await;
+        assert_eq!(code, 200, "{uri}: {read_resp}");
+        assert!(read_resp["error"].is_null(), "{uri}: {read_resp}");
+        let contents = read_resp["result"]["contents"].as_array().expect("contents array");
+        assert_eq!(contents.len(), 1, "{uri}: {read_resp}");
+        assert_eq!(contents[0]["uri"], json!(uri), "{read_resp}");
+        assert_eq!(contents[0]["mimeType"], json!("application/json"), "{read_resp}");
+        let text = contents[0]["text"].as_str().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(text).expect("resource text is JSON");
+        assert!(parsed.is_object(), "{uri} context must be a JSON object: {parsed}");
+        assert!(text.contains(must_contain), "{uri} context must mention {must_contain}: {text}");
+    }
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
 }

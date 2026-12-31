@@ -53,6 +53,7 @@
     step7BenchByRunId: {},
     step7OpenRunId: null,
     step7GuideOpen: false,
+    step7StageTab: "benchmark",
     downloadableModels: [],
     downloadingModelId: null,
     settings: null,
@@ -115,6 +116,7 @@
     step2ImportOpen: null,
     step6AutolabelOpen: false,
     agentHandoffOpen: false,
+    stepTakeoverDrawerOpen: false,
     environment: {},
     configuredApiKeyEnvs: [],
     stepFeedback: {},
@@ -160,6 +162,32 @@
     step5SignalResult: null,
     step5SignalError: null,
     profileModal: { open: false, exerciseId: null, savedJson: "" },
+    // ADR-038 (Wave 3C): connected Training session + locally-selected Experiment line.
+    // `selectedLineId` is browser-local only — never a global server selection.
+    trainingSessions: [],
+    connectedSession: null,
+    sessionCatalogError: "",
+    selectedLineId: "line_0001",
+    experimentLines: [],
+    experimentLinesError: "",
+    lineContextById: {},
+    lineSearchQuery: "",
+    sessionPopoverOpen: false,
+    linePopoverOpen: null,
+    lineDrawerOpen: false,
+    lineDrawerLineId: null,
+    lineDrawerError: "",
+    lineConfirmDeleteKey: null,
+    step7DraftByLine: {},
+    step7RunLineFilter: "all",
+    step7GuardrailError: null,
+    adrNewSessionOpen: false,
+    adrNewSessionTitle: "",
+    adrSessionRenameId: null,
+    adrSwitchingSessionId: null,
+    adrNewLineOpen: false,
+    adrNewLineDraft: { title: "", goal: "", baseRunIds: [], dataMode: "follow_session", rationale: "" },
+    adrLineManageId: null,
   };
 
   const STARTER_EXERCISES = ["squat", "glute_bridge", "bird_dog"];
@@ -491,6 +519,1114 @@
       }
     });
   });
+
+  // ==================== ADR-038: SESSIONS, LINES & STATE HELPERS ====================
+  const ADR_LINE_STORAGE_KEY = "motions-selected-line-id";
+  const ADR_MAIN_LINE_ID = "line_0001";
+
+  function readStoredSelectedLineId() {
+    try {
+      const v = localStorage.getItem(ADR_LINE_STORAGE_KEY);
+      return v && v.trim() ? v.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function persistSelectedLineId(lineId) {
+    try {
+      if (lineId) localStorage.setItem(ADR_LINE_STORAGE_KEY, lineId);
+      else localStorage.removeItem(ADR_LINE_STORAGE_KEY);
+    } catch {
+      // Ignore storage failures (private mode or disabled storage).
+    }
+  }
+
+  {
+    const storedLine = readStoredSelectedLineId();
+    if (storedLine) state.selectedLineId = storedLine;
+  }
+
+  function adrConnectedSessionId() {
+    const s = state.connectedSession || null;
+    if (s && typeof s === "object") {
+      const id = String(s.session_id || s.id || "").trim();
+      if (id) return id;
+    }
+    const fromSessions = (state.trainingSessions || []).find((x) => x && x.is_connected);
+    if (fromSessions) return String(fromSessions.session_id || fromSessions.id || "").trim();
+    const fromRuns = (state.trainingRuns || []).find((r) => r && r.session_id);
+    if (fromRuns) return String(fromRuns.session_id);
+    const fromHealth = state.environment?.session_id || state.bundleInfo?.session_id || "";
+    if (fromHealth) return String(fromHealth);
+    return "session_0001";
+  }
+
+  function adrConnectedSessionTitle() {
+    const s = state.connectedSession || null;
+    if (s && typeof s === "object" && (s.title || s.name)) return String(s.title || s.name);
+    const fromSessions = (state.trainingSessions || []).find((x) => x && x.is_connected);
+    if (fromSessions && (fromSessions.title || fromSessions.name)) return String(fromSessions.title || fromSessions.name);
+    return "Main Training session";
+  }
+
+  function adrSessionContextUri(sessionId) {
+    return `motions://training-sessions/${encodeURIComponent(sessionId || adrConnectedSessionId())}/context`;
+  }
+
+  function adrLineContextUri(sessionId, lineId) {
+    return `motions://training-sessions/${encodeURIComponent(sessionId || adrConnectedSessionId())}/lines/${encodeURIComponent(lineId || adrSelectedLineId())}/context`;
+  }
+
+  function adrSelectedLineId() {
+    return String(state.selectedLineId || ADR_MAIN_LINE_ID);
+  }
+
+  function adrLineById(lineId) {
+    const id = lineId || adrSelectedLineId();
+    return (state.experimentLines || []).find((l) => l && String(l.line_id || l.id || "") === String(id)) || null;
+  }
+
+  function adrSelectedLine() {
+    return adrLineById(adrSelectedLineId());
+  }
+
+  function adrLineTitle(lineOrId) {
+    if (lineOrId && typeof lineOrId === "object") return String(lineOrId.title || lineOrId.name || lineOrId.line_id || "Main");
+    const line = adrLineById(lineOrId);
+    if (line) return String(line.title || line.name || line.line_id || "Main");
+    return String(lineOrId || "Main");
+  }
+
+  function adrRunLineId(run) {
+    if (!run || typeof run !== "object") return ADR_MAIN_LINE_ID;
+    const v = run.line_id || run.experiment_line_id || "";
+    return v ? String(v) : ADR_MAIN_LINE_ID;
+  }
+
+  function adrRunsInLine(lineId) {
+    const id = lineId || adrSelectedLineId();
+    return (state.trainingRuns || []).filter((r) => adrRunLineId(r) === String(id));
+  }
+
+  function adrLineRunCount(lineId) {
+    const line = adrLineById(lineId);
+    if (line && (line.run_count != null || line.runs_count != null || line.completed_runs != null)) {
+      return Number(line.run_count ?? line.runs_count ?? line.completed_runs ?? 0) || 0;
+    }
+    return adrRunsInLine(lineId).length;
+  }
+
+  function adrStep7Draft(lineId) {
+    const key = String(lineId || adrSelectedLineId());
+    if (!state.step7DraftByLine || typeof state.step7DraftByLine !== "object") state.step7DraftByLine = {};
+    if (!state.step7DraftByLine[key]) {
+      state.step7DraftByLine[key] = {
+        strategy: "from_scratch",
+        epochs: "",
+        device: "",
+        forcePromote: false,
+        acknowledgeTestReuse: false,
+        parentRunId: "",
+        parentRunIds: [],
+        combineStrategy: "distill",
+        rationale: "",
+        method: "",
+        methodConfig: "",
+      };
+    }
+    return state.step7DraftByLine[key];
+  }
+
+  function adrSaveStep7DraftFromDom() {
+    const draft = adrStep7Draft();
+    const ep = $("wsTrainEpochs");
+    if (ep && document.body.contains(ep)) draft.epochs = ep.value;
+    const dev = $("wsTrainDevice");
+    if (dev && document.body.contains(dev)) draft.device = dev.value;
+    const force = $("wsTrainForcePromote");
+    if (force && document.body.contains(force)) draft.forcePromote = Boolean(force.checked);
+    const ack = $("ws7AckTestReuse");
+    if (ack && document.body.contains(ack)) draft.acknowledgeTestReuse = Boolean(ack.checked);
+    const parent = $("ws7ParentRun");
+    if (parent && document.body.contains(parent)) draft.parentRunId = parent.value || "";
+    const combineSel = $("ws7CombineStrategy");
+    if (combineSel && document.body.contains(combineSel)) draft.combineStrategy = combineSel.value || "distill";
+    const rat = $("ws7Rationale");
+    if (rat && document.body.contains(rat)) draft.rationale = rat.value || "";
+    else {
+      const rat2 = $("ws7Rationale2");
+      if (rat2 && document.body.contains(rat2)) draft.rationale = rat2.value || "";
+    }
+    const methodSel = $("ws7TrainMethod");
+    if (methodSel && document.body.contains(methodSel)) draft.method = methodSel.value || "builtin";
+    const methodCfg = $("ws7MethodConfig");
+    if (methodCfg && document.body.contains(methodCfg)) draft.methodConfig = methodCfg.value || "";
+    const checked = document.querySelectorAll("#wsTrainOptionsForm input[name='ws7ParentRuns']:checked");
+    if (checked.length || document.querySelector("#ws7CombineFields")) {
+      draft.parentRunIds = [...checked].map((el) => el.value).filter(Boolean);
+    }
+    return draft;
+  }
+
+  // Shared by the Train/Combine button and Enter in #wsTrainOptionsForm so both
+  // paths send the same method, config, device and acknowledgement fields.
+  function adrStep7TrainCommon() {
+    adrSaveStep7DraftFromDom();
+    const draft = adrStep7Draft();
+    const errorEl = $("ws7MethodConfigError");
+    const rawConfig = ($("ws7MethodConfig")?.value || state.step7MethodConfig || "").trim();
+    let config = null;
+    state.step7MethodConfigError = "";
+    if (rawConfig) {
+      try {
+        config = JSON.parse(rawConfig);
+        if (!config || typeof config !== "object" || Array.isArray(config)) {
+          throw new Error("Config must be a JSON object.");
+        }
+      } catch (err) {
+        state.step7MethodConfigError = `Invalid config JSON: ${err.message}`;
+        if (errorEl) {
+          errorEl.textContent = state.step7MethodConfigError;
+          errorEl.classList.remove("hidden");
+        }
+        setStepFeedback("trained", state.step7MethodConfigError, "error");
+        return null;
+      }
+    }
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    return {
+      strategy: draft.strategy || "from_scratch",
+      epochs: $("wsTrainEpochs")?.value || draft.epochs || state.settings?.default_train_epochs || 12,
+      forcePromote: Boolean($("wsTrainForcePromote")?.checked),
+      method: $("ws7TrainMethod")?.value || state.step7Method || "builtin",
+      config,
+      device: $("wsTrainDevice")?.value || state.step7Device || "auto",
+      acknowledgeTestReuse: Boolean($("ws7AckTestReuse")?.checked || state.step7AckTestReuse),
+      lineId: adrSelectedLineId(),
+      rationale: $("ws7Rationale")?.value || $("ws7Rationale2")?.value || draft.rationale || "",
+    };
+  }
+
+  const ADR_HANDOFF_CONTEXT_MAX_CHARS = 1400;
+
+  function adrHandoffText(value, maxChars = 180) {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    const limit = Math.max(1, Number(maxChars) || 180);
+    return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+  }
+
+  function adrHandoffBool(value) {
+    return value == null ? "unknown" : (value ? "yes" : "no");
+  }
+
+  function adrHandoffFacts(contextKey, status) {
+    if (!status && ["splits", "labels", "label", "trained", "train", "bundle", "pipeline"].includes(contextKey)) return "";
+    const videos = state.index?.videos || [];
+    const people = new Set(videos.map((v) => v?.person_id).filter(Boolean)).size;
+    const withDots = videos.filter((v) => Boolean(v?.dot_table_path)).length;
+    const cards = state.repCards || [];
+    const labels = status?.label_counts || {};
+    const run = status?.run || {};
+    const budget = status?.test_budget || {};
+    const env = state.environment || {};
+    const activeModel = state.index?.active_pose_model_id || "none";
+    const acceptedTrain = Number(labels.accepted_train || 0);
+    const acceptedTest = Number(labels.accepted_test || 0);
+    const testBudget = `${Number(budget.used || 0)}/${Number(budget.limit || 0)}`;
+    switch (contextKey) {
+      case "setup":
+        return `ffmpeg ${adrHandoffBool(env.ffmpeg_available)}; Python ${adrHandoffBool(env.python_training_ready)}; seeing model ${activeModel}; videos ${videos.length}; bundle ${adrHandoffBool(state.bundleLoaded)}`;
+      case "seeing_model":
+        return `active seeing model ${activeModel}; installed models ${(state.index?.models || []).length}`;
+      case "videos":
+      case "import":
+        return `videos ${videos.length}; unique people ${people}; active seeing model ${activeModel}`;
+      case "dots":
+      case "prep":
+        return `videos ${videos.length}; with dots ${withDots}; rep cards ${cards.length}; split health ${adrHandoffBool(status?.split_health?.ok)}`;
+      case "splits": {
+        const recs = status?.split_health?.summary?.recordings_per_split || {};
+        return `split health ${adrHandoffBool(status?.split_health?.ok)}; clips train/val/test ${Number(recs.train || 0)}/${Number(recs.val || 0)}/${Number(recs.test || 0)}; test locked ${adrHandoffBool(status?.test_split_locked)}`;
+      }
+      case "reps":
+        return `videos with dots ${withDots}; rep cards ${cards.length}`;
+      case "labels":
+      case "label":
+        return `labels total/proposed/accepted/disputed/gold ${Number(labels.total || 0)}/${Number(labels.proposed || 0)}/${Number(labels.accepted || 0)}/${Number(labels.disputed || 0)}/${Number(labels.gold || 0)}; accepted train/test ${acceptedTrain}/${acceptedTest}`;
+      case "trained":
+      case "train":
+        return `accepted train/test ${acceptedTrain}/${acceptedTest}; test locked ${adrHandoffBool(status?.test_split_locked)}; test budget ${testBudget}; completed runs ${Number(run.completed_runs || 0)}`;
+      case "bundle":
+        return `bundle loaded ${adrHandoffBool(state.bundleLoaded)}; active run ${run.active_run_id || state.activeRunId || "none"}; completed runs ${Number(run.completed_runs || 0)}`;
+      case "pipeline":
+        return `accepted train/test ${acceptedTrain}/${acceptedTest}; completed runs ${Number(run.completed_runs || 0)}; test budget ${testBudget}`;
+      default:
+        return "";
+    }
+  }
+
+  function adrHandoffContextLines(contextKey = "", lineIdOverride = "") {
+    const sessionId = adrConnectedSessionId();
+    const sessionTitle = adrConnectedSessionTitle();
+    const lineId = String(lineIdOverride || adrSelectedLineId());
+    const line = adrLineById(lineId);
+    const lineTitle = line ? adrLineTitle(line) : (lineId === ADR_MAIN_LINE_ID ? "Main" : lineId);
+    const status = state.pipelineStatus || null;
+    const statusMatches = status
+      && String(status.session_id || sessionId) === String(sessionId)
+      && String(status.line_id || lineId) === String(lineId);
+    const safeSessionId = adrHandoffText(sessionId, 80);
+    const safeLineId = adrHandoffText(lineId, 80);
+    const essential = [
+      `Context: session "${adrHandoffText(sessionTitle, 80)}" (${safeSessionId}) · line "${adrHandoffText(lineTitle, 80)}" (${safeLineId}).`,
+      `Scope: training_sessions_get(session_id="${safeSessionId}"); experiment_lines_get(line_id="${safeLineId}"); pass line_id to line-scoped tools.`,
+    ];
+    const next = statusMatches ? status?.next_action : null;
+    if (next) {
+      const nextArgs = adrHandoffText(JSON.stringify(next.mcp_args ?? {}), 120);
+      essential.push(`Pipeline next: ${adrHandoffText(next.explanation, 160)} [${adrHandoffText(next.step_id, 40)}]. Tool: \`${adrHandoffText(next.mcp_tool, 80)}\` args \`${nextArgs}\`; CLI: \`${adrHandoffText(next.command, 120)}\`.`);
+    } else {
+      essential.push(`Pipeline: call \`pipeline_status(line_id="${safeLineId}")\` for a fresh scoped snapshot.`);
+    }
+    essential.push(`Details on demand: ${adrSessionContextUri(sessionId)} · ${adrLineContextUri(sessionId, lineId)}. Use this snapshot; refresh only stale/missing facts and fetch only task-specific details—never dump all runs/reports.`);
+
+    const optional = [];
+    const facts = adrHandoffFacts(contextKey, statusMatches ? status : null);
+    if (facts) optional.push(`Snapshot: ${adrHandoffText(facts, 260)}.`);
+    if (contextKey === "line") {
+      optional.push(`Snapshot: line status ${adrHandoffText(line?.status || "unknown", 40)}; runs ${adrLineRunCount(lineId)}.`);
+    }
+    const brief = line?.working_brief?.summary || line?.working_brief_summary || line?.summary || "";
+    const lineNext = line?.working_brief?.next_action || line?.next_action || "";
+    const briefParts = [
+      brief ? `brief: ${adrHandoffText(brief, 150)}` : "",
+      lineNext ? `next: ${adrHandoffText(lineNext, 150)}` : "",
+    ].filter(Boolean);
+    if (briefParts.length) optional.push(`Line ${adrHandoffText(briefParts.join("; "), 280)}.`);
+
+    let block = essential.join("\n");
+    for (const candidate of optional) {
+      if (`${block}\n${candidate}`.length <= ADR_HANDOFF_CONTEXT_MAX_CHARS) block += `\n${candidate}`;
+    }
+    return block.length > ADR_HANDOFF_CONTEXT_MAX_CHARS
+      ? `${block.slice(0, ADR_HANDOFF_CONTEXT_MAX_CHARS - 1).trimEnd()}…`
+      : block;
+  }
+
+  function adrWithHandoffContext(text, contextKey = "", lineIdOverride = "") {
+    const base = String(text || "");
+    const block = adrHandoffContextLines(contextKey, lineIdOverride);
+    if (base.includes("Details on demand: motions://training-sessions/")) return base;
+    return `${block}\n\n${base}`;
+  }
+
+  function adrNormalizeSessions(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (payload && Array.isArray(payload.sessions)) return payload.sessions;
+    if (payload && payload.training_session) return [payload.training_session];
+    if (payload && payload.connected_session_id) return [{ session_id: payload.connected_session_id, title: payload.connected_session_title || "Main Training session", is_connected: true }];
+    return [];
+  }
+
+  function adrNormalizeLines(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (payload && Array.isArray(payload.lines)) return payload.lines;
+    if (payload && payload.experiment_line) return [payload.experiment_line];
+    return [];
+  }
+
+  function adrApplyConnectedSession(session) {
+    if (!session || typeof session !== "object") return;
+    state.connectedSession = session;
+    const id = adrConnectedSessionId();
+    const titleEl = $("adrSessionButtonTitle");
+    if (titleEl) titleEl.textContent = adrConnectedSessionTitle();
+    const pill = $("testingSessionPill");
+    if (pill) {
+      pill.textContent = `Session: ${adrConnectedSessionTitle()}`;
+      pill.title = `Connected Training session ${id} — this Testing view uses this session's champion model.`;
+    }
+  }
+
+  async function adrFetchSessions() {
+    try {
+      const data = await api("/api/training-sessions");
+      const list = adrNormalizeSessions(data);
+      state.trainingSessions = list;
+      state.sessionCatalogError = "";
+      const connected = list.find((s) => s && s.is_connected) || (data && data.connected_session ? data.connected_session : null) || state.connectedSession || list[0] || null;
+      if (connected) adrApplyConnectedSession(connected);
+      return list;
+    } catch (err) {
+      state.sessionCatalogError = err?.message || "Could not load training sessions.";
+      return state.trainingSessions || [];
+    }
+  }
+
+  async function adrFetchLines() {
+    try {
+      const data = await api("/api/experiment-lines");
+      const list = adrNormalizeLines(data);
+      state.experimentLines = list;
+      state.experimentLinesError = "";
+      const ids = new Set(list.map((l) => String(l.line_id || l.id || "")));
+      if (state.selectedLineId && list.length && !ids.has(String(state.selectedLineId))) {
+        const main = list.find((l) => String(l.line_id || "") === ADR_MAIN_LINE_ID) || list[0];
+        if (main) {
+          state.selectedLineId = String(main.line_id || main.id || ADR_MAIN_LINE_ID);
+          persistSelectedLineId(state.selectedLineId);
+        }
+      } else if (!state.selectedLineId && list.length) {
+        const main = list.find((l) => String(l.line_id || "") === ADR_MAIN_LINE_ID) || list[0];
+        if (main) state.selectedLineId = String(main.line_id || main.id || ADR_MAIN_LINE_ID);
+      }
+      return list;
+    } catch (err) {
+      state.experimentLinesError = err?.message || "Could not load experiment lines.";
+      if (!Array.isArray(state.experimentLines)) state.experimentLines = [];
+      return state.experimentLines;
+    }
+  }
+
+  async function adrFetchLineContext(lineId) {
+    const id = String(lineId || adrSelectedLineId());
+    try {
+      const data = await api(`/api/experiment-lines/${encodeURIComponent(id)}/context`);
+      if (data && typeof data === "object") state.lineContextById[id] = data;
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  function adrClosePopovers() {
+    state.sessionPopoverOpen = false;
+    state.linePopoverOpen = null;
+    ["adrSessionPopover", "adrLinePopoverOverview", "adrLinePopoverStep"].forEach((pid) => {
+      const el = $(pid);
+      if (el) el.classList.add("hidden");
+    });
+    const sb = $("adrSessionButton");
+    if (sb) sb.setAttribute("aria-expanded", "false");
+    ["adrLineButtonOverview", "adrLineButtonStep"].forEach((bid) => {
+      const b = $(bid);
+      if (b) b.setAttribute("aria-expanded", "false");
+    });
+  }
+
+  function adrRenderSessionButton() {
+    const titleEl = $("adrSessionButtonTitle");
+    if (titleEl) titleEl.textContent = adrConnectedSessionTitle();
+    const pill = $("testingSessionPill");
+    if (pill) {
+      pill.textContent = `Session: ${adrConnectedSessionTitle()}`;
+      pill.title = `Connected Training session ${adrConnectedSessionId()} — this Testing view uses this session's champion model.`;
+    }
+  }
+
+  function adrLineStatusBadge(status) {
+    const s = String(status || "active").toLowerCase();
+    const label = s.charAt(0).toUpperCase() + s.slice(1);
+    const cls = s === "active" ? "adr-badge is-accent" : s === "completed" ? "adr-badge is-pass" : "adr-badge";
+    return `<span class="${cls}">${escapeHtml(label)}</span>`;
+  }
+
+  function adrLineOutcomeBadge(outcome) {
+    if (!outcome) return "";
+    const o = String(outcome).toLowerCase();
+    const label = o.charAt(0).toUpperCase() + o.slice(1);
+    return `<span class="adr-badge">${escapeHtml(label)}</span>`;
+  }
+
+  function adrLineStateClass(status) {
+    const s = String(status || "active").toLowerCase();
+    if (s === "active") return "is-active";
+    if (s === "completed") return "is-complete";
+    if (s === "paused") return "is-paused";
+    if (s === "archived") return "is-archived";
+    return "";
+  }
+
+  function adrLineButtonsHtml() {
+    const line = adrSelectedLine();
+    const title = line ? adrLineTitle(line) : (adrSelectedLineId() === ADR_MAIN_LINE_ID ? "Main" : adrSelectedLineId());
+    const status = String(line?.status || "").toLowerCase();
+    const statusLabel = status ? status.charAt(0).toUpperCase() + status.slice(1) : "";
+    const statusHtml = statusLabel
+      ? `<span class="adr-line-btn-dot ${adrLineStateClass(status)}" title="${escapeHtml(statusLabel)}" aria-hidden="true"></span><span class="sr-only">Line status: ${escapeHtml(statusLabel)}</span>`
+      : "";
+    return `<span class="adr-line-btn-caption">Line</span><strong class="adr-line-btn-title">${escapeHtml(title)}</strong>${statusHtml}<svg class="adr-line-btn-caret" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+
+  function adrSyncLineButtons() {
+    const html = adrLineButtonsHtml();
+    ["adrLineButtonOverview", "adrLineButtonStep"].forEach((id) => {
+      const btn = $(id);
+      if (btn && btn.dataset.sig !== html) {
+        btn.dataset.sig = html;
+        btn.innerHTML = html;
+      }
+    });
+  }
+
+  function adrFilteredLines() {
+    const lines = [...(state.experimentLines || [])];
+    const q = String(state.lineSearchQuery || "").trim().toLowerCase();
+    if (!q) return lines;
+    return lines.filter((l) => {
+      const hay = `${l.line_id || ""} ${l.title || ""} ${l.goal || ""} ${l.status || ""} ${l.outcome || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function adrSessionMetaHtml(s) {
+    const parts = [];
+    const rawStep = String(s.current_step || s.currentStep || "");
+    if (rawStep) {
+      const idx = STEP_ORDER.indexOf(rawStep);
+      parts.push(idx >= 0 ? `Step ${idx + 1} · ${SPINE_SHORT_TITLES[rawStep] || rawStep}` : `Step ${rawStep.replaceAll("_", " ")}`);
+    } else if (s.is_empty) {
+      parts.push("Empty · Step 1");
+    }
+    const runs = s.completed_runs ?? s.runs_count ?? s.run_count;
+    if (runs != null) parts.push(`${Number(runs) || 0} run${Number(runs) === 1 ? "" : "s"}`);
+    return parts.join(" · ");
+  }
+
+  function adrPositionSessionPopover() {
+    const pop = $("adrSessionPopover");
+    const btn = $("adrSessionButton");
+    if (!pop || !btn || pop.classList.contains("hidden")) return;
+    const rect = btn.getBoundingClientRect();
+    const margin = 8;
+    const width = Math.min(360, Math.max(280, window.innerWidth - margin * 2));
+    let left = rect.left;
+    if (left + width > window.innerWidth - margin) left = window.innerWidth - margin - width;
+    left = Math.max(margin, left);
+    const top = rect.bottom + 6;
+    pop.style.position = "fixed";
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.right = "auto";
+    pop.style.width = `${width}px`;
+    pop.style.maxHeight = `${Math.max(180, Math.min(560, window.innerHeight - top - margin))}px`;
+  }
+
+  function adrRenderSessionPopover() {
+    const pop = $("adrSessionPopover");
+    if (!pop) return;
+    const sessions = state.trainingSessions || [];
+    const connectedId = adrConnectedSessionId();
+    const rows = sessions.length
+      ? sessions.map((s) => {
+          const sid = String(s.session_id || s.id || "");
+          const title = String(s.title || s.name || sid || "Training session");
+          const isCurrent = sid === connectedId || Boolean(s.is_connected);
+          const activeJobs = Number(s.active_jobs ?? 0) || 0;
+          const archived = String(s.status || "").toLowerCase() === "archived";
+          const meta = adrSessionMetaHtml(s);
+          const switching = state.adrSwitchingSessionId === sid;
+          const pills = [
+            archived ? `<span class="adr-pill">Archived</span>` : "",
+            isCurrent ? `<span class="adr-pill is-accent">Connected</span>` : "",
+            switching ? `<span class="adr-pill is-working"><span class="mini-spinner" aria-hidden="true"></span>Opening…</span>` : "",
+            activeJobs > 0 ? `<span class="adr-pill is-working"><span class="mini-spinner" aria-hidden="true"></span>${activeJobs} job${activeJobs === 1 ? "" : "s"}</span>` : "",
+          ].filter(Boolean).join("");
+          const renameForm = state.adrSessionRenameId === sid ? `
+            <form class="adr-inline-edit" data-adr-session-rename-form="${escapeHtml(sid)}">
+              <label class="sr-only" for="adrSessionRenameTitle">Session title</label>
+              <input type="text" id="adrSessionRenameTitle" value="${escapeHtml(title)}" maxlength="120" required />
+              <button type="submit" class="btn btn-primary btn-sm">Save</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-adr-session-rename="${escapeHtml(sid)}">Cancel</button>
+            </form>` : "";
+          return `
+            <div class="adr-card${isCurrent ? " is-current" : ""}${archived ? " is-archived" : ""}${switching ? " is-switching" : ""}">
+              <button type="button" class="adr-card-main" role="menuitem" data-adr-session-select="${escapeHtml(sid)}" aria-current="${isCurrent ? "true" : "false"}" ${switching ? "disabled" : ""}>
+                <span class="adr-card-title-row">
+                  <strong class="adr-card-title">${escapeHtml(title)}</strong>
+                  <span class="adr-card-pills">${pills}</span>
+                </span>
+                <span class="adr-card-meta">
+                  <span class="mono">${escapeHtml(sid)}</span>${meta ? `<span class="adr-meta-sep">·</span><span>${escapeHtml(meta)}</span>` : ""}
+                </span>
+              </button>
+              <div class="adr-card-foot">
+                <span class="adr-card-actions">
+                  <button type="button" class="adr-link-btn" data-adr-session-rename="${escapeHtml(sid)}" ${switching ? "disabled" : ""}>Rename</button>
+                  <button type="button" class="adr-link-btn" data-adr-session-archive="${escapeHtml(sid)}" data-adr-session-status="${archived ? "active" : "archived"}" ${switching ? "disabled" : ""}>${archived ? "Restore" : "Archive"}</button>
+                </span>
+              </div>
+              ${renameForm}
+            </div>`;
+        }).join("")
+      : `<p class="adr-empty">No training sessions loaded yet. Connected: <strong>${escapeHtml(adrConnectedSessionTitle())}</strong> <span class="mono">${escapeHtml(connectedId)}</span>.</p>`;
+    pop.innerHTML = `
+      <div class="adr-pop-head">
+        <div class="adr-pop-head-text">
+          <div class="adr-pop-title">Training sessions</div>
+          <div class="adr-pop-sub">Independent Steps 1–8 workspaces</div>
+        </div>
+        <span class="adr-count">${sessions.length}</span>
+      </div>
+      ${state.sessionCatalogError ? `<div class="adr-pop-alert" role="status">${escapeHtml(state.sessionCatalogError)}</div>` : ""}
+      <div class="adr-pop-list">${rows}</div>
+      <div class="adr-pop-foot">
+        ${state.adrNewSessionOpen ? `
+          <form class="adr-form" id="adrNewSessionForm">
+            <div class="adr-form-title">New empty session</div>
+            <label class="adr-field-label" for="adrNewSessionTitle">Session title</label>
+            <input type="text" id="adrNewSessionTitle" placeholder="e.g. Pilates reformer pilot" maxlength="120" required value="${escapeHtml(state.adrNewSessionTitle || "")}" />
+            <div class="adr-btn-row">
+              <button type="submit" class="btn btn-primary btn-sm">Create session</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-adr-toggle-new-session aria-expanded="true">Cancel</button>
+            </div>
+          </form>` : `<button type="button" class="btn btn-secondary btn-sm adr-block-btn" data-adr-toggle-new-session aria-expanded="false">+ New empty session</button>`}
+        <p class="adr-pop-hint">Click a session to switch this tab to its own engine. Other sessions keep running; active jobs are never interrupted.</p>
+        <p class="adr-pop-hint">Same dataset, new model idea? Fork an <strong>Experiment line</strong> instead.</p>
+      </div>`;
+    adrPositionSessionPopover();
+  }
+
+  function adrRenderLinePopover(popId) {
+    const pop = $(popId);
+    if (!pop) return;
+    const lines = adrFilteredLines();
+    const all = state.experimentLines || [];
+    const searchHtml = all.length > 4
+      ? `<div class="adr-search">
+          <label class="sr-only" for="adrLineSearch">Search lines</label>
+          <input type="text" id="adrLineSearch" placeholder="Search lines…" value="${escapeHtml(state.lineSearchQuery || "")}" />
+        </div>`
+      : "";
+    const rows = lines.length
+      ? lines.map((l) => {
+          const lid = String(l.line_id || l.id || "");
+          const isCurrent = lid === adrSelectedLineId();
+          const count = adrLineRunCount(lid);
+          const base = Array.isArray(l.base_run_ids) && l.base_run_ids.length ? `Forked from ${l.base_run_ids.map((r) => { const n = parseRunNumber(r); return n ? `Run ${n}` : String(r); }).join(" + ")}` : "From-scratch history";
+          const goal = String(l.goal || "").trim();
+          return `
+            <div class="adr-card${isCurrent ? " is-current" : ""}">
+              <button type="button" class="adr-card-main" role="menuitem" data-adr-line-select="${escapeHtml(lid)}" aria-current="${isCurrent ? "true" : "false"}">
+                <span class="adr-card-title-row">
+                  <strong class="adr-card-title">${isCurrent ? `<span class="adr-current-check" aria-hidden="true">✓</span>` : ""}${escapeHtml(l.title || lid)}</strong>
+                  <span class="adr-card-pills">${adrLineStatusBadge(l.status)}${adrLineOutcomeBadge(l.outcome)}</span>
+                </span>
+                <span class="adr-card-meta">${count} run${count === 1 ? "" : "s"}<span class="adr-meta-sep">·</span>${escapeHtml(base)}</span>
+                ${goal ? `<span class="adr-card-goal">${escapeHtml(goal)}</span>` : ""}
+              </button>
+            </div>`;
+        }).join("")
+      : `<p class="adr-empty">No experiment lines match${state.experimentLinesError ? ` — ${escapeHtml(state.experimentLinesError)}` : ""}.</p>`;
+    const draft = state.adrNewLineDraft || { title: "", goal: "", baseRunIds: [], dataMode: "follow_session", rationale: "" };
+    const runChecks = (state.trainingRuns || []).map((r) => {
+      const checked = (draft.baseRunIds || []).includes(r.run_id) ? " checked" : "";
+      const n = parseRunNumber(r.run_id);
+      const score = r.metrics?.combined_score ?? r.val_combined_score ?? r.last_val_metrics?.combined_score;
+      return `<label class="adr-run-option"><input type="checkbox" name="adrNewLineBase" value="${escapeHtml(r.run_id)}"${checked} /><span class="adr-run-option-text"><strong>Run ${n ?? ""}</strong><small>${escapeHtml(String(r.selected_model || r.run_id || ""))}${score != null ? ` · val ${Number(score).toFixed(2)}` : ""}</small></span></label>`;
+    }).join("");
+    pop.innerHTML = `
+      <div class="adr-pop-head">
+        <div class="adr-pop-head-text">
+          <div class="adr-pop-title">Experiment lines</div>
+          <div class="adr-pop-sub">Shared Steps 1–6 · one test lock</div>
+        </div>
+        <span class="adr-count">${all.length}</span>
+      </div>
+      ${searchHtml}
+      <div class="adr-pop-list">${rows}</div>
+      <div class="adr-pop-foot">
+        ${state.adrNewLineOpen ? `
+          <form class="adr-form adr-line-form" id="adrNewLineForm">
+            <div class="adr-form-title">New experiment line</div>
+            <label class="adr-field-label" for="adrNewLineTitle">Title</label>
+            <input type="text" id="adrNewLineTitle" placeholder="e.g. Combine early teachers" maxlength="120" required value="${escapeHtml(draft.title || "")}" />
+            <label class="adr-field-label" for="adrNewLineGoal">Goal <span class="adr-optional">optional</span></label>
+            <input type="text" id="adrNewLineGoal" placeholder="What should this line prove?" value="${escapeHtml(draft.goal || "")}" />
+            <div class="adr-field-label">Base runs <span class="adr-optional">optional fork parents</span></div>
+            <div class="adr-run-options">${runChecks || `<p class="adr-pop-hint">No runs yet — fork later from Run history.</p>`}</div>
+            <label class="adr-field-label" for="adrNewLineDataMode">Data mode</label>
+            <select id="adrNewLineDataMode">
+              <option value="follow_session"${draft.dataMode !== "pinned" ? " selected" : ""}>Follow session (report drift)</option>
+              <option value="pinned"${draft.dataMode === "pinned" ? " selected" : ""}>Pinned (freeze current data)</option>
+            </select>
+            <label class="adr-field-label" for="adrNewLineRationale">Rationale <span class="adr-optional">optional</span></label>
+            <input type="text" id="adrNewLineRationale" placeholder="Why fork this line?" value="${escapeHtml(draft.rationale || "")}" />
+            <div class="adr-btn-row">
+              <button type="submit" class="btn btn-primary btn-sm">Create line</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-adr-toggle-new-line aria-expanded="true">Cancel</button>
+            </div>
+          </form>` : `
+          <div class="adr-btn-row">
+            <button type="button" class="btn btn-primary btn-sm" data-adr-toggle-new-line aria-expanded="false">+ New line</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-adr-manage-line="${escapeHtml(adrSelectedLineId())}">Manage line…</button>
+          </div>`}
+        <p class="adr-pop-hint">Line selection is local to this browser and never resets the test lock or budget.</p>
+      </div>`;
+    const searchInput = pop.querySelector("#adrLineSearch");
+    if (searchInput) {
+      searchInput.addEventListener("input", () => {
+        state.lineSearchQuery = searchInput.value || "";
+        const activeId = document.activeElement === searchInput ? "adrLineSearch" : null;
+        const selStart = searchInput.selectionStart;
+        adrRenderLinePopover(popId);
+        if (activeId) {
+          const next = $(activeId);
+          if (next) { next.focus(); try { next.setSelectionRange(selStart, selStart); } catch {} }
+        }
+      });
+    }
+  }
+
+  function adrOpenPopover(kind) {
+    adrClosePopovers();
+    if (kind === "session") {
+      const pop = $("adrSessionPopover");
+      const btn = $("adrSessionButton");
+      if (!pop) return;
+      adrRenderSessionPopover();
+      pop.classList.remove("hidden");
+      state.sessionPopoverOpen = true;
+      if (btn) btn.setAttribute("aria-expanded", "true");
+      adrPositionSessionPopover();
+      adrFetchSessions().then(() => { if (state.sessionPopoverOpen) adrRenderSessionPopover(); });
+      return;
+    }
+    const isOverview = kind === "line-overview";
+    const popId = isOverview ? "adrLinePopoverOverview" : "adrLinePopoverStep";
+    const btnId = isOverview ? "adrLineButtonOverview" : "adrLineButtonStep";
+    const pop = $(popId);
+    const btn = $(btnId);
+    if (!pop) return;
+    adrRenderLinePopover(popId);
+    pop.classList.remove("hidden");
+    state.linePopoverOpen = kind;
+    if (btn) btn.setAttribute("aria-expanded", "true");
+    adrFetchLines().then(() => {
+      if (state.linePopoverOpen === kind) adrRenderLinePopover(popId);
+      adrSyncLineButtons();
+    });
+  }
+
+  function adrTogglePopover(kind) {
+    const isOpen = kind === "session" ? state.sessionPopoverOpen : state.linePopoverOpen === kind;
+    if (isOpen) adrClosePopovers();
+    else adrOpenPopover(kind);
+  }
+
+  function adrSelectLine(lineId, opts = {}) {
+    if (!lineId) return;
+    adrSaveStep7DraftFromDom();
+    state.selectedLineId = String(lineId);
+    persistSelectedLineId(state.selectedLineId);
+    state.step7GuardrailError = null;
+    adrClosePopovers();
+    adrSyncLineButtons();
+    fetchPipelineStatus();
+    if (!opts.keepDraft) {
+      // Drafts are per-line; switching lines must not wipe the other line's typed values.
+      const draft = adrStep7Draft(state.selectedLineId);
+      if (draft.strategy && draft.strategy !== "from_scratch") {
+        // keep strategy per-line; DOM re-render restores it
+      }
+    }
+    if (state.activeTab === "training") renderTheater();
+  }
+
+  function adrLineDriftHtml(line) {
+    if (!line) return `<p class="adr-empty-card">No line selected.</p>`;
+    const mode = String(line.data_mode || "follow_session");
+    const snap = line.pinned_snapshot || null;
+    const drift = line.drift_summary || line.drift || null;
+    const currentVids = (state.index?.videos || []).length;
+    const currentLabels = (state.index?.labels || []).length;
+    if (mode !== "pinned") {
+      return `
+        <div class="adr-drift-mode">
+          <span class="adr-pill is-accent">Follows session</span>
+          <span class="adr-drift-copy">New videos and labels added to the session automatically contribute to this line.</span>
+        </div>
+        <div class="adr-stat-grid">
+          <div class="adr-stat"><span>Session videos</span><strong class="mono">${currentVids}</strong></div>
+          <div class="adr-stat"><span>Session labels</span><strong class="mono">${currentLabels}</strong></div>
+        </div>`;
+    }
+    const incomplete = Boolean(drift?.incomplete || snap?.incomplete);
+    const warnings = Array.isArray(drift?.warnings) ? drift.warnings : [];
+    const addedV = Array.isArray(drift?.added_video_ids) ? drift.added_video_ids.length : 0;
+    const removedV = Array.isArray(drift?.removed_video_ids) ? drift.removed_video_ids.length : 0;
+    const addedL = Array.isArray(drift?.added_label_ids) ? drift.added_label_ids.length : 0;
+    const removedL = Array.isArray(drift?.removed_label_ids) ? drift.removed_label_ids.length : 0;
+    const pinnedVids = Array.isArray(snap?.video_ids) ? snap.video_ids.length : 0;
+    const pinnedLabels = Array.isArray(snap?.label_ids) ? snap.label_ids.length : 0;
+    const testLockChanged = Boolean(drift?.test_lock_changed);
+    const poseChanged = Boolean(drift?.pose_model_changed);
+    const hasMissing = incomplete || removedV > 0 || removedL > 0;
+    const warningsHtml = warnings.length
+      ? `<ul class="adr-drift-warnings">${warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`
+      : "";
+    const warnHtml = hasMissing || testLockChanged || poseChanged
+      ? `<div class="adr-drift-warn" role="status">
+          <strong>${hasMissing ? "Incomplete pinned inputs" : "Pinned context changed"}</strong>
+          <span class="adr-drift-warn-copy">${hasMissing
+            ? "Some frozen videos or labels are missing from the session, so this line is not fully reproducible."
+            : "The test lock or seeing model differs from the frozen snapshot."}</span>
+          ${warningsHtml}
+        </div>`
+      : `<div class="adr-drift-ok"><span class="adr-pill is-pass">In sync</span><span>Matches the pinned snapshot — no missing inputs or lock/model changes.</span></div>`;
+    return `
+      <div class="adr-drift-mode">
+        <span class="adr-pill">Pinned snapshot</span>
+        <span class="adr-drift-copy">Contributing inputs were frozen at creation: <strong class="mono">${pinnedVids}</strong> videos · <strong class="mono">${pinnedLabels}</strong> labels. Session now has <strong class="mono">${currentVids}</strong> videos · <strong class="mono">${currentLabels}</strong> labels.</span>
+      </div>
+      <div class="adr-stat-grid">
+        <div class="adr-stat"><span>Added videos</span><strong class="mono">+${addedV}</strong></div>
+        <div class="adr-stat"><span>Removed videos</span><strong class="mono">${removedV}</strong></div>
+        <div class="adr-stat"><span>Added labels</span><strong class="mono">+${addedL}</strong></div>
+        <div class="adr-stat"><span>Removed labels</span><strong class="mono">${removedL}</strong></div>
+      </div>
+      ${warnHtml}`;
+  }
+
+  function adrRenderLineDrawer() {
+    const body = $("experimentLineDrawerBody");
+    const drawer = $("experimentLineDrawer");
+    if (!body || !drawer) return;
+    const lineId = state.lineDrawerLineId || adrSelectedLineId();
+    const line = adrLineById(lineId);
+    const badge = $("adrLineDrawerBadge");
+    if (badge) badge.textContent = line ? adrLineTitle(line) : lineId;
+    if (state.lineDrawerError && !line) {
+      body.innerHTML = `<div class="inline-banner error" role="alert">${escapeHtml(state.lineDrawerError)}</div><p class="adr-empty-card">Experiment lines are optional — the Main line always exists. Try Refresh in the line menu.</p>`;
+      return;
+    }
+    if (!line) {
+      body.innerHTML = `<p class="empty-inline padded-empty">Loading experiment line…</p>`;
+      return;
+    }
+    const brief = line.working_brief || {};
+    const briefSummary = String(brief.summary || line.working_brief_summary || "");
+    const briefNext = String(brief.next_action || line.next_action || "");
+    const decisions = Array.isArray(line.decisions) ? line.decisions : [];
+    const lineRuns = adrRunsInLine(lineId);
+    const isMain = String(lineId) === ADR_MAIN_LINE_ID;
+    const runCount = adrLineRunCount(lineId);
+    const canDelete = !isMain && runCount === 0;
+    const sessionId = adrConnectedSessionId();
+    const title = String(line.title || lineId);
+    const contextUri = adrLineContextUri(sessionId, lineId);
+    const baseRuns = Array.isArray(line.base_run_ids) ? line.base_run_ids : [];
+    const baseRunsHtml = baseRuns.length
+      ? baseRuns.map((r) => `<span class="adr-pill mono">${escapeHtml(r)}</span>`).join("")
+      : `<span class="adr-muted">None</span>`;
+    const runRows = lineRuns.length
+      ? lineRuns.map((r) => {
+          const n = parseRunNumber(r.run_id);
+          const score = Number(r.metrics?.combined_score ?? 0).toFixed(3);
+          const status = String(r.status || "archived");
+          const statusCls = status === "promoted" ? " is-pass" : "";
+          return `<div class="adr-run-row">
+            <div class="adr-run-main">
+              <strong>Run ${n ?? "—"}</strong>
+              <span class="mono adr-muted">${escapeHtml(r.run_id)}</span>
+            </div>
+            <div class="adr-run-meta">
+              <span class="adr-pill${statusCls}">${escapeHtml(status)}</span>
+              <span class="adr-run-model">${escapeHtml(String(r.selected_model || "—"))}</span>
+              <span class="mono adr-run-score">test ${score}</span>
+            </div>
+          </div>`;
+        }).join("")
+      : `<p class="adr-empty-card">No runs in this line yet. Train while this line is selected to record one.</p>`;
+    const decisionsHtml = decisions.length
+      ? decisions.map((d) => {
+          const meta = [];
+          if (d.decision_id) meta.push(`<span class="mono">${escapeHtml(d.decision_id)}</span>`);
+          if (d.actor) meta.push(`<span>${escapeHtml(d.actor)}</span>`);
+          if (d.created_at_ms) meta.push(`<span>${escapeHtml(formatRunStamp(d.created_at_ms))}</span>`);
+          const ev = Array.isArray(d.evidence_run_ids) && d.evidence_run_ids.length
+            ? `<span class="adr-decision-evidence">Evidence: ${escapeHtml(d.evidence_run_ids.join(", "))}</span>`
+            : "";
+          return `<div class="adr-decision-card">
+            <p class="adr-decision-rationale">${escapeHtml(d.rationale || "")}</p>
+            <div class="adr-decision-meta">${meta.join("")}${ev}</div>
+          </div>`;
+        }).join("")
+      : `<p class="adr-empty-card">No decisions recorded yet.</p>`;
+    const lifecycleNote = isMain
+      ? "The Main line cannot be deleted or removed from the session."
+      : runCount > 0
+        ? `This line has ${runCount} run${runCount === 1 ? "" : "s"} and can be archived instead of deleted.`
+        : "This empty line can be deleted permanently. Session data and runs are untouched.";
+    body.innerHTML = `
+      <div class="adr-line-drawer">
+        <section class="adr-drawer-hero">
+          <div class="adr-drawer-hero-top">
+            <div class="adr-drawer-hero-title">
+              <h3>${escapeHtml(title)}</h3>
+              <span class="mono adr-drawer-hero-id">${escapeHtml(lineId)}</span>
+            </div>
+            <div class="adr-drawer-hero-pills">${adrLineStatusBadge(line.status)}${adrLineOutcomeBadge(line.outcome)}</div>
+          </div>
+          <div class="adr-drawer-hero-meta">
+            <span class="adr-hero-meta-item"><span class="adr-hero-meta-label">Session</span><strong>${escapeHtml(adrConnectedSessionTitle())}</strong></span>
+            <span class="adr-hero-meta-item"><span class="adr-hero-meta-label">Base runs</span><span class="adr-hero-meta-values">${baseRunsHtml}</span></span>
+          </div>
+          <div class="adr-drawer-context-row">
+            <code class="adr-drawer-context-uri mono" title="${escapeHtml(contextUri)}">${escapeHtml(contextUri)}</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-adr-copy-line-handoff="${escapeHtml(lineId)}">Copy agent handoff</button>
+          </div>
+        </section>
+
+        <form class="adr-drawer-card" id="adrLineEditForm">
+          <div class="adr-drawer-card-head">
+            <h3>Goal &amp; working brief</h3>
+            <span class="adr-drawer-card-hint">Shared with AI agents</span>
+          </div>
+          <div class="adr-field">
+            <label class="adr-field-label" for="adrLineGoal">Goal</label>
+            <textarea id="adrLineGoal" rows="2" spellcheck="false" placeholder="What should this line prove?">${escapeHtml(String(line.goal || ""))}</textarea>
+          </div>
+          <div class="adr-form-grid-2">
+            <div class="adr-field">
+              <label class="adr-field-label" for="adrLineStatus">Status</label>
+              <select id="adrLineStatus">
+                ${["active", "paused", "completed", "archived"].map((s) => `<option value="${s}"${String(line.status || "active") === s ? " selected" : ""}>${s.charAt(0).toUpperCase() + s.slice(1)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="adr-field">
+              <label class="adr-field-label" for="adrLineOutcome">Outcome</label>
+              <select id="adrLineOutcome">
+                <option value=""${!line.outcome ? " selected" : ""}>— None —</option>
+                ${["promoted", "rejected", "inconclusive", "superseded"].map((o) => `<option value="${o}"${String(line.outcome || "") === o ? " selected" : ""}>${o.charAt(0).toUpperCase() + o.slice(1)}</option>`).join("")}
+              </select>
+            </div>
+          </div>
+          <div class="adr-field">
+            <label class="adr-field-label" for="adrLineBriefSummary">Working brief summary</label>
+            <textarea id="adrLineBriefSummary" rows="2" spellcheck="false">${escapeHtml(briefSummary)}</textarea>
+          </div>
+          <div class="adr-field">
+            <label class="adr-field-label" for="adrLineBriefNext">Next action</label>
+            <textarea id="adrLineBriefNext" rows="2" spellcheck="false">${escapeHtml(briefNext)}</textarea>
+          </div>
+          <div class="adr-drawer-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Save line</button>
+            <span class="adr-drawer-actions-note">Changes are recorded in Activity.</span>
+          </div>
+        </form>
+
+        <section class="adr-drawer-card">
+          <div class="adr-drawer-card-head">
+            <h3>Data drift</h3>
+            <span class="adr-drawer-card-hint">Read-only</span>
+          </div>
+          ${adrLineDriftHtml(line)}
+        </section>
+
+        <section class="adr-drawer-card">
+          <div class="adr-drawer-card-head">
+            <h3>Runs in this line</h3>
+            <span class="adr-count">${lineRuns.length}</span>
+          </div>
+          <div class="adr-run-list">${runRows}</div>
+        </section>
+
+        <section class="adr-drawer-card">
+          <div class="adr-drawer-card-head">
+            <h3>Decisions</h3>
+            <span class="adr-drawer-card-hint">Append-only</span>
+          </div>
+          <div class="adr-decision-list">${decisionsHtml}</div>
+          <form class="adr-decision-add" id="adrLineDecisionForm">
+            <label class="sr-only" for="adrLineDecisionRationale">Add a decision</label>
+            <textarea id="adrLineDecisionRationale" rows="2" spellcheck="false" placeholder="What was decided, and on what evidence?" required></textarea>
+            <div class="adr-drawer-actions">
+              <button type="submit" class="btn btn-secondary btn-sm">Record decision</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="adr-drawer-card adr-drawer-card-danger">
+          <div class="adr-drawer-card-head">
+            <h3>Lifecycle</h3>
+          </div>
+          <div class="adr-drawer-lifecycle">
+            <p class="adr-drawer-lifecycle-note">${escapeHtml(lifecycleNote)}</p>
+            <div class="adr-drawer-actions">
+              ${String(line.status || "") !== "archived"
+                ? `<button type="button" class="btn btn-secondary btn-sm" data-adr-line-archive="${escapeHtml(lineId)}">Archive line</button>`
+                : `<button type="button" class="btn btn-secondary btn-sm" data-adr-line-restore="${escapeHtml(lineId)}">Restore line</button>`}
+              ${canDelete ? `<button type="button" class="btn btn-secondary btn-sm adr-danger-btn" id="adrLineDeleteBtn" data-adr-line-delete="${escapeHtml(lineId)}">Delete line</button>` : ""}
+            </div>
+          </div>
+        </section>
+      </div>`;
+  }
+
+  function adrSetLineDrawerOpen(open, lineId) {
+    const next = Boolean(open);
+    state.lineDrawerOpen = next;
+    if (lineId) state.lineDrawerLineId = String(lineId);
+    const drawer = $("experimentLineDrawer");
+    if (drawer) {
+      drawer.classList.toggle("is-open", next);
+      drawer.setAttribute("aria-hidden", String(!next));
+    }
+    if (next) {
+      if (state.activityDrawerOpen) setActivityDrawerOpen(false);
+      if (state.showTechDetails) {
+        state.showTechDetails = false;
+        $("panel-training")?.classList.remove("show-tech-details");
+        $("techDetailsPanel")?.classList.remove("is-open");
+        $("techDetailsPanel")?.setAttribute("aria-hidden", "true");
+        $("btnToggleTechDetails")?.setAttribute("aria-pressed", "false");
+        $("btnToggleTechDetails")?.classList.remove("is-following");
+      }
+      if (state.calibrationDrawerOpen) setCalibrationDrawerOpen(false);
+      if (state.clipInspector?.open) setClipInspectorOpen(false);
+      closeHandoffAndTakeoverDrawers();
+      state.lineDrawerError = "";
+      adrRenderLineDrawer();
+      adrFetchLineContext(state.lineDrawerLineId).then(() => {
+        if (state.lineDrawerOpen) adrRenderLineDrawer();
+      });
+      adrFetchLines().then(() => {
+        if (state.lineDrawerOpen) adrRenderLineDrawer();
+      });
+    }
+    syncStudioBackdrop();
+  }
+
+  async function adrApi(path, opts = {}) {
+    return api(path, opts);
+  }
+
+  async function adrCreateSession(title) {
+    const res = await adrApi("/api/training-sessions", { method: "POST", body: JSON.stringify({ title: String(title || "").trim() }) });
+    const record = res?.session || res?.training_session || res;
+    const message = `Created session “${String(record?.title || title || "")}”. Click it to switch.`;
+    state.adrNewSessionResult = null;
+    state.adrNewSessionOpen = false;
+    state.adrNewSessionTitle = "";
+    await adrFetchSessions();
+    adrRenderSessionPopover();
+    showToast(message, "ok");
+    return res;
+  }
+
+  async function adrPatchSession(sessionId, patch) {
+    const res = await adrApi(`/api/training-sessions/${encodeURIComponent(sessionId)}`, { method: "PATCH", body: JSON.stringify(patch) });
+    await adrFetchSessions();
+    adrRenderSessionPopover();
+    return res;
+  }
+
+  async function adrSwitchSession(sessionId) {
+    const sid = String(sessionId || "");
+    if (!sid || state.adrSwitchingSessionId) return;
+    if (sid === adrConnectedSessionId()) {
+      adrClosePopovers();
+      return;
+    }
+    state.adrSwitchingSessionId = sid;
+    adrRenderSessionPopover();
+    try {
+      const res = await api(`/api/training-sessions/${encodeURIComponent(sid)}/open`, {
+        method: "POST",
+        body: "{}",
+      });
+      let port = Number(res?.port || 0);
+      if (!port && res?.url) {
+        try { port = Number(new URL(res.url).port || 0); } catch {}
+      }
+      const hostname = location.hostname || "127.0.0.1";
+      const hostForUrl = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+      const targetUrl = `${location.protocol}//${hostForUrl}${port ? `:${port}` : ""}${location.hash || ""}`;
+      showToast(`Switching to ${res?.session?.title || sid}…`, "info");
+      window.location.href = targetUrl;
+    } catch (err) {
+      state.adrSwitchingSessionId = null;
+      adrRenderSessionPopover();
+      showToast(`Could not switch session: ${err.message}`, "error");
+    }
+  }
+
+  async function adrCreateLine(draft) {
+    const body = {
+      title: String(draft.title || "").trim(),
+      goal: String(draft.goal || "").trim(),
+      base_run_ids: Array.isArray(draft.baseRunIds) ? draft.baseRunIds.filter(Boolean) : [],
+      data_mode: draft.dataMode === "pinned" ? "pinned" : "follow_session",
+    };
+    const rationale = String(draft.rationale || "").trim();
+    if (rationale) body.rationale = rationale;
+    const res = await adrApi("/api/experiment-lines", { method: "POST", body: JSON.stringify(body) });
+    const line = res?.line || res?.experiment_line || res;
+    const newId = String(line?.line_id || line?.id || "");
+    state.adrNewLineOpen = false;
+    state.adrNewLineDraft = { title: "", goal: "", baseRunIds: [], dataMode: "follow_session", rationale: "" };
+    await adrFetchLines();
+    if (newId) adrSelectLine(newId);
+    else if (state.linePopoverOpen) adrRenderLinePopover(state.linePopoverOpen === "line-overview" ? "adrLinePopoverOverview" : "adrLinePopoverStep");
+    showToast(`Experiment line “${String(line?.title || body.title)}” created${newId ? ` (${newId})` : ""} — it shares Steps 1–6 and did not reset the test lock/budget.`, "ok");
+    return res;
+  }
+
+  async function adrPatchLine(lineId, patch) {
+    const res = await adrApi(`/api/experiment-lines/${encodeURIComponent(lineId)}`, { method: "PATCH", body: JSON.stringify(patch) });
+    await adrFetchLines();
+    adrRenderLineDrawer();
+    adrSyncLineButtons();
+    return res;
+  }
+
+  async function adrAppendDecision(lineId, rationale) {
+    const text = String(rationale || "").trim();
+    if (!text) return null;
+    try {
+      const res = await adrApi(`/api/experiment-lines/${encodeURIComponent(lineId)}/decisions`, { method: "POST", body: JSON.stringify({ rationale: text }) });
+      await adrFetchLines();
+      adrRenderLineDrawer();
+      return res;
+    } catch (err) {
+      // Fallback to PATCH decision_rationale if the decisions endpoint is unavailable.
+      if (err?.status === 404 || err?.status === 405) {
+        return adrPatchLine(lineId, { decision_rationale: text });
+      }
+      throw err;
+    }
+  }
+
+  async function adrDeleteLine(lineId) {
+    const res = await adrApi(`/api/experiment-lines/${encodeURIComponent(lineId)}`, { method: "DELETE" });
+    await adrFetchLines();
+    if (String(state.selectedLineId) === String(lineId)) {
+      state.selectedLineId = ADR_MAIN_LINE_ID;
+      persistSelectedLineId(ADR_MAIN_LINE_ID);
+    }
+    adrSetLineDrawerOpen(false);
+    adrSyncLineButtons();
+    if (state.activeTab === "training") renderTheater();
+    return res;
+  }
+
+  async function adrCopyLineHandoff(lineId) {
+    const lid = String(lineId || adrSelectedLineId());
+    const text = adrWithHandoffContext(
+      "Continue this experiment line using the compact context above. Lines share Steps 1–6 and never reset the test lock/budget.\n" +
+      "Use the scoped tools above; for `runs_combine` only, also pass `parent_run_ids` and `strategy`. Keep the working brief and decisions current as you learn.\n" +
+      "Fetch individual run reports only when needed, and ask me before irreversible actions.",
+      "line",
+      lid,
+    );
+    await copyTextToClipboard(text, "Agent handoff copied with lean session, line, and next-action context.");
+  }
 
   // ==================== API HELPER ====================
   async function api(path, opts = {}) {
@@ -2097,11 +3233,20 @@
     }
     try {
       const body = {};
+      body.strategy = opts.strategy || "from_scratch";
+      if (opts.lineId) body.line_id = opts.lineId;
+      else if (state.selectedLineId) body.line_id = state.selectedLineId;
+      if (opts.parentRunIds && opts.parentRunIds.length) body.parent_run_ids = opts.parentRunIds;
+      else if (opts.parentRunId) body.parent_run_ids = [opts.parentRunId];
+      const rationaleText = String(opts.rationale || "").trim();
+      if (rationaleText) body.rationale = rationaleText;
       if (opts.epochs != null && opts.epochs !== "") body.epochs = Math.max(1, Math.round(Number(opts.epochs)));
       if (opts.forcePromote) body.force_promote = true;
       if (opts.method) body.method = opts.method;
       if (opts.config != null) body.config = opts.config;
       if (opts.acknowledgeTestReuse) body.acknowledge_test_reuse = true;
+      state.step7GuardrailError = null;
+      adrRenderGuardrailMount();
       const requestedDevice = opts.device || state.step7Device || $("wsTrainDevice")?.value || "auto";
       body.device = ["auto", "cpu", "cuda", "mps"].includes(requestedDevice) ? requestedDevice : "auto";
       state.step7BenchSourceId = null;
@@ -2146,7 +3291,60 @@
         msg = `${err.message}.${label}${detail} Try again or fix the GPU setup in Settings, or choose Auto/CPU and train on CPU.`;
         await refreshHealth();
       }
+      // ADR-038 lineage guardrails (validation_required_for_lineage,
+      // incompatible_parent_models, …) surface inline, never as a toast-only loss.
+      const lineageCodes = ["validation_required_for_lineage", "incompatible_parent_models", "invalid_parent_cardinality", "wrong_session_parent", "unknown_parent_run", "duplicate_parent_run", "parent_artifact_missing", "incompatible_parent"];
+      if (lineageCodes.includes(String(data?.reason_code || "")) || data?.reason_code) {
+        adrShowGuardrailError(err);
+      }
       setStepFeedback("trained", `Could not start training: ${msg}`, "error");
+      return null;
+    }
+  }
+
+  async function triggerCombineRuns(opts = {}) {
+    if (getRunningJobForStep("trained")) {
+      setStepFeedback("trained", "Training is already running — watch live progress in the left training panel.", "info");
+      return null;
+    }
+    state.lastTrainGpuWarning = "";
+    try {
+      const body = {
+        strategy: opts.strategy || "distill",
+        parent_run_ids: Array.isArray(opts.parentRunIds) ? opts.parentRunIds.filter(Boolean) : [],
+        line_id: opts.lineId || adrSelectedLineId(),
+      };
+      const rationale = String(opts.rationale || "").trim();
+      if (rationale) body.rationale = rationale;
+      if (opts.epochs != null && opts.epochs !== "") body.epochs = Math.max(1, Math.round(Number(opts.epochs)));
+      if (opts.config && typeof opts.config === "object") body.config = opts.config;
+      const requestedDevice = opts.device || state.step7Device || $("wsTrainDevice")?.value || "auto";
+      body.device = ["auto", "cpu", "cuda", "mps"].includes(requestedDevice) ? requestedDevice : "auto";
+      if (opts.acknowledgeTestReuse) body.acknowledge_test_reuse = true;
+      if (opts.forcePromote) body.force_promote = true;
+      if (!body.parent_run_ids.length) {
+        setStepFeedback("trained", "Pick at least one parent run to combine.", "error");
+        return null;
+      }
+      state.step7GuardrailError = null;
+      adrRenderGuardrailMount();
+      state.step7BenchSourceId = null;
+      state.step7BenchByRunId = {};
+      const res = await api("/api/jobs/combine-runs", { method: "POST", body: JSON.stringify(body) });
+      if (res?.job_id) {
+        watchJob(res.job_id, "combine_runs", "trained", { run_id: res.run_id || null });
+      }
+      if (typeof getTheaterStationId === "function" && getTheaterStationId() === "trained") {
+        const __body = $("theaterBody");
+        if (__body) __body.dataset.sig = "";
+        renderStepWorkspace();
+      }
+      const runNum = parseRunNumber(res?.run_id);
+      setStepFeedback("trained", `${runNum ? `Run ${runNum}` : "Combined run"} started — live progress appears in the training panel.`, "info");
+      return res;
+    } catch (err) {
+      adrShowGuardrailError(err);
+      setStepFeedback("trained", `Could not start combine: ${err.message}`, "error");
       return null;
     }
   }
@@ -2401,6 +3599,9 @@
     $("setBundleDir").value = settings.bundle_dir;
     if ($("setConsensusMinVotes")) $("setConsensusMinVotes").value = settings.consensus_min_votes ?? 2;
     if ($("setLabelLeaseSecs")) $("setLabelLeaseSecs").value = settings.label_lease_secs ?? 300;
+    if ($("setMaxTestEvals")) $("setMaxTestEvals").value = settings.max_test_evals_per_lock ?? 10;
+    if ($("setAllowCustomMethods")) $("setAllowCustomMethods").checked = Boolean(settings.allow_custom_training_methods);
+    if ($("setDistinctModels")) $("setDistinctModels").checked = Boolean(settings.distinct_models_for_consensus);
 
     if (runtime) {
       $("envBridgeVer").textContent = `v${runtime.bridge_version}`;
@@ -2451,6 +3652,13 @@
       bundle_dir: $("setBundleDir").value.trim(),
       consensus_min_votes: Math.round(Number($("setConsensusMinVotes")?.value ?? base.consensus_min_votes ?? 2)),
       label_lease_secs: Math.round(Number($("setLabelLeaseSecs")?.value ?? base.label_lease_secs ?? 300)),
+      max_test_evals_per_lock: Math.round(Number($("setMaxTestEvals")?.value ?? base.max_test_evals_per_lock ?? 10)),
+      allow_custom_training_methods: $("setAllowCustomMethods")
+        ? Boolean($("setAllowCustomMethods").checked)
+        : Boolean(base.allow_custom_training_methods),
+      distinct_models_for_consensus: $("setDistinctModels")
+        ? Boolean($("setDistinctModels").checked)
+        : Boolean(base.distinct_models_for_consensus),
     };
   }
 
@@ -2700,7 +3908,7 @@
       const errCount = (res.results || []).filter((r) => r.error).length;
       const summary = errCount
         ? `Connected ${okCount} agent(s), ${errCount} error(s). Restart your AI agent to pick up motions MCP.`
-        : `Connected motions MCP (${transport}) to ${okCount} AI agent${okCount === 1 ? "" : "s"}. Restart your agent to use all 70 tools.`;
+        : `Connected motions MCP (${transport}) to ${okCount} AI agent${okCount === 1 ? "" : "s"}. Restart your agent to use all 80 tools.`;
       showInlineBanner("mcpInstallResult", summary, errCount ? "error" : "ok");
       showToast(summary, errCount ? "warning" : "ok");
       await loadMcpClients();
@@ -3985,8 +5193,13 @@
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
         throw new Error("Landmarks JSON must be an object.");
       }
-      if (!payload.source || !payload.joint_map || !Array.isArray(payload.frames)) {
+      if (!payload.source || typeof payload.source !== "object" || !payload.joint_map || !Array.isArray(payload.frames)) {
         throw new Error("Landmarks JSON needs source, joint_map, and frames.");
+      }
+      const requiredSource = ["licence", "model_id", "model_version", "source_skeleton_name"];
+      const missingSource = requiredSource.filter((k) => !String(payload.source[k] || "").trim());
+      if (missingSource.length) {
+        throw new Error(`Landmarks JSON needs non-empty source.${missingSource.join(", source.")} (licence is required for research/offline imports).`);
       }
       const videos = state.index?.videos || [];
       const videoId = String(payload.video_id || state.clipInspector?.videoId || videos[0]?.video_id || "");
@@ -3999,6 +5212,32 @@
       setStepFeedback("dots", `Importing landmarks JSON for ${videoId} — watch the job strip for progress.`, "info");
     } catch (err) {
       setStepFeedback("dots", `Could not import landmarks JSON: ${err.message}`, "error");
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  $("step6GoldImportInput")?.addEventListener("change", async (e) => {
+    const file = e.target?.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const labels = Array.isArray(parsed) ? parsed : parsed?.labels;
+      if (!Array.isArray(labels)) {
+        throw new Error("Gold JSON must be an array of label entries or an object with a 'labels' array.");
+      }
+      const res = await api("/api/labels/gold/import", {
+        method: "POST",
+        body: JSON.stringify({ labels }),
+      });
+      showToast(`Imported ${res?.imported ?? labels.length} gold label(s).`, "ok");
+      await refreshIndex();
+      await refreshLabelMonitor();
+      fetchPipelineStatus();
+      fetchAgentLog();
+    } catch (err) {
+      setStepFeedback("labels", `Could not import gold labels: ${err.message}`, "error");
+      showToast(`Could not import gold labels: ${err.message}`, "error");
     } finally {
       e.target.value = "";
     }
@@ -4747,6 +5986,9 @@
       state.activityDrawerOpen ||
       state.showTechDetails ||
       state.calibrationDrawerOpen ||
+      state.lineDrawerOpen ||
+      state.agentHandoffOpen ||
+      state.stepTakeoverDrawerOpen ||
       state.clipInspector?.open
     );
     const backdrop = $("studioDrawerBackdrop");
@@ -4756,6 +5998,83 @@
     }
   }
 
+  function closeHandoffAndTakeoverDrawers() {
+    let changed = false;
+    if (state.agentHandoffOpen) {
+      state.agentHandoffOpen = false;
+      const d = $("agentHandoffDrawer");
+      if (d) {
+        d.classList.remove("is-open");
+        d.setAttribute("aria-hidden", "true");
+      }
+      const body = $("agentHandoffDrawerBody");
+      if (body) {
+        body.innerHTML = "";
+        body.dataset.sig = "";
+      }
+      changed = true;
+    }
+    if (state.stepTakeoverDrawerOpen) {
+      state.stepTakeoverDrawerOpen = false;
+      const d = $("stepTakeoverDrawer");
+      if (d) {
+        d.classList.remove("is-open");
+        d.setAttribute("aria-hidden", "true");
+      }
+      changed = true;
+    }
+    if (changed) {
+      const handoffBtn = document.querySelector('#theaterActions [data-ws-action="toggle-handoff"]');
+      if (handoffBtn) handoffBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function setAgentHandoffDrawerOpen(open) {
+    const next = Boolean(open);
+    if (next) {
+      closeHandoffAndTakeoverDrawers();
+      if (state.activityDrawerOpen) setActivityDrawerOpen(false);
+      if (state.showTechDetails) {
+        state.showTechDetails = false;
+        applyTechDetailsToggle();
+      }
+      if (state.calibrationDrawerOpen) setCalibrationDrawerOpen(false);
+      if (state.lineDrawerOpen) adrSetLineDrawerOpen(false);
+      if (state.clipInspector?.open) setClipInspectorOpen(false);
+    }
+    state.agentHandoffOpen = next;
+    const drawer = $("agentHandoffDrawer");
+    if (drawer) {
+      drawer.classList.toggle("is-open", next);
+      drawer.setAttribute("aria-hidden", String(!next));
+    }
+    renderHandoffPanel(getTheaterStationId());
+    syncStudioBackdrop();
+  }
+
+  function setStepTakeoverDrawerOpen(open) {
+    const next = Boolean(open);
+    if (next) {
+      closeHandoffAndTakeoverDrawers();
+      if (state.activityDrawerOpen) setActivityDrawerOpen(false);
+      if (state.showTechDetails) {
+        state.showTechDetails = false;
+        applyTechDetailsToggle();
+      }
+      if (state.calibrationDrawerOpen) setCalibrationDrawerOpen(false);
+      if (state.lineDrawerOpen) adrSetLineDrawerOpen(false);
+      if (state.clipInspector?.open) setClipInspectorOpen(false);
+    }
+    state.stepTakeoverDrawerOpen = next;
+    const drawer = $("stepTakeoverDrawer");
+    if (drawer) {
+      drawer.classList.toggle("is-open", next);
+      drawer.setAttribute("aria-hidden", String(!next));
+    }
+    renderTakeoverPanel(getTheaterStationId());
+    syncStudioBackdrop();
+  }
+
   function closeAllStudioDrawers() {
     if (state.activityDrawerOpen) setActivityDrawerOpen(false);
     if (state.showTechDetails) {
@@ -4763,10 +6082,16 @@
       applyTechDetailsToggle();
     }
     if (state.calibrationDrawerOpen) setCalibrationDrawerOpen(false);
+    if (state.lineDrawerOpen) adrSetLineDrawerOpen(false);
     if (state.clipInspector?.open) setClipInspectorOpen(false);
+    if (state.agentHandoffOpen) setAgentHandoffDrawerOpen(false);
+    if (state.stepTakeoverDrawerOpen) setStepTakeoverDrawerOpen(false);
+    adrClosePopovers();
   }
 
   $("studioDrawerBackdrop")?.addEventListener("click", closeAllStudioDrawers);
+  $("btnCloseAgentHandoffDrawer")?.addEventListener("click", () => setAgentHandoffDrawerOpen(false));
+  $("btnCloseStepTakeoverDrawer")?.addEventListener("click", () => setStepTakeoverDrawerOpen(false));
 
   function syncStep6ManualView() {
     const showManualClip = Boolean(isStepTakenOver("labels") && state.step6ManualClipOpen);
@@ -4852,6 +6177,8 @@
         $("calibrationDrawer")?.setAttribute("aria-hidden", "true");
       }
       if (state.clipInspector?.open) setClipInspectorOpen(false);
+      if (state.lineDrawerOpen) adrSetLineDrawerOpen(false);
+      closeHandoffAndTakeoverDrawers();
     }
     syncStudioBackdrop();
     renderCalibration();
@@ -4889,6 +6216,8 @@
         $("calibrationDrawer")?.setAttribute("aria-hidden", "true");
       }
       if (state.clipInspector?.open) setClipInspectorOpen(false);
+      if (state.lineDrawerOpen) adrSetLineDrawerOpen(false);
+      closeHandoffAndTakeoverDrawers();
     }
     syncStudioBackdrop();
   }
@@ -4947,6 +6276,8 @@
         $("btnToggleTechDetails")?.classList.remove("is-following");
       }
       if (state.clipInspector?.open) setClipInspectorOpen(false);
+      if (state.lineDrawerOpen) adrSetLineDrawerOpen(false);
+      closeHandoffAndTakeoverDrawers();
       refreshCalibration();
     }
     syncStudioBackdrop();
@@ -4955,6 +6286,7 @@
   $("btnToggleCalibration")?.addEventListener("click", () => setCalibrationDrawerOpen(!state.calibrationDrawerOpen));
   $("btnCloseCalibration")?.addEventListener("click", () => setCalibrationDrawerOpen(false));
   $("btnCloseClipInspector")?.addEventListener("click", () => setClipInspectorOpen(false));
+  $("btnCloseExperimentLineDrawer")?.addEventListener("click", () => adrSetLineDrawerOpen(false));
 
   function pauseClipInspectorMedia() {
     ["inspectorVideo", "wsDotsVideo"].forEach((id) => {
@@ -4995,6 +6327,8 @@
         $("calibrationDrawer")?.classList.remove("is-open");
         $("calibrationDrawer")?.setAttribute("aria-hidden", "true");
       }
+      if (state.lineDrawerOpen) adrSetLineDrawerOpen(false);
+      closeHandoffAndTakeoverDrawers();
     }
     syncStudioBackdrop();
   }
@@ -5024,8 +6358,73 @@
     if (e.key === "Escape") {
       if (state.profileModal.open) closeExerciseProfileModal();
       if (state.methodPreview.open) closeMethodPreviewModal();
+      if (state.sessionPopoverOpen || state.linePopoverOpen) {
+        adrClosePopovers();
+        return;
+      }
       closeAllStudioDrawers();
     }
+  });
+
+  // ADR-038 sidebar session control (outside #panel-training delegation root).
+  $("adrSessionButton")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    adrTogglePopover("session");
+  });
+  $("adrSessionPopover")?.addEventListener("click", (e) => {
+    const select = e.target.closest("[data-adr-session-select]");
+    if (select) {
+      e.preventDefault();
+      adrSwitchSession(select.dataset.adrSessionSelect);
+      return;
+    }
+    const rename = e.target.closest("[data-adr-session-rename]");
+    if (rename) {
+      e.preventDefault();
+      state.adrSessionRenameId = state.adrSessionRenameId === rename.dataset.adrSessionRename ? null : rename.dataset.adrSessionRename;
+      adrRenderSessionPopover();
+      return;
+    }
+    const archive = e.target.closest("[data-adr-session-archive]");
+    if (archive) {
+      e.preventDefault();
+      const sid = archive.dataset.adrSessionArchive;
+      const status = archive.dataset.adrSessionStatus || "archived";
+      adrPatchSession(sid, { status }).then(() => showToast(status === "archived" ? "Training session archived." : "Training session restored.", "ok")).catch((err) => showToast(`Could not update session: ${err.message}`, "error"));
+      return;
+    }
+    const toggleNew = e.target.closest("[data-adr-toggle-new-session]");
+    if (toggleNew) {
+      e.preventDefault();
+      state.adrNewSessionOpen = !state.adrNewSessionOpen;
+      adrRenderSessionPopover();
+    }
+  });
+  $("adrSessionPopover")?.addEventListener("input", (e) => {
+    if (e.target?.id === "adrNewSessionTitle") state.adrNewSessionTitle = e.target.value || "";
+  });
+  $("adrSessionPopover")?.addEventListener("submit", (e) => {
+    if (e.target && (e.target.id === "adrNewSessionForm" || e.target.dataset.adrSessionRenameForm)) {
+      e.preventDefault();
+      handleWorkspaceSubmit(e.target);
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (state.sessionPopoverOpen) adrPositionSessionPopover();
+  });
+  // Capture phase runs before popover click handlers re-render their innerHTML,
+  // so remember whether the click started inside a popover before nodes detach.
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    state.adrClickInsidePopover = Boolean(
+      t && t.closest && (t.closest(".adr-popover") || t.closest(".adr-session-wrap") || t.closest("[data-adr-pop-toggle]"))
+    );
+  }, true);
+  document.addEventListener("click", () => {
+    if (!state.sessionPopoverOpen && !state.linePopoverOpen) return;
+    if (state.adrClickInsidePopover) return;
+    adrClosePopovers();
   });
 
   $("btnCloseProfileModal")?.addEventListener("click", closeExerciseProfileModal);
@@ -5136,10 +6535,10 @@
       cli: "motions models list",
       mcpTools: "models_catalog, models_list, models_download, models_use",
       prompt:
-        "Help me with Step 1 (Seeing Model) in motions-lab over MCP.\n" +
-        "1. Call `server_health` and `pipeline_status`, then `models_catalog` and `models_list`.\n" +
-        "2. Recommend a commercially clean Apache-2.0 seeing model for physiotherapy and Pilates (MoveNet Lightning for speed, Thunder for slower stretches and lying-down poses).\n" +
-        "3. Ask me before downloading or switching. Use `models_download` (`catalog_id`, `wait: true`) and `models_use` (`model_id`), then confirm the active model's skeleton (`coco17`) and licence.",
+        "Help me with Step 1 (Seeing Model) over MCP. Use the compact context above; refresh health/status only if stale.\n" +
+        "1. Call `models_catalog` and `models_list`; compare only candidates relevant to our clips.\n" +
+        "2. Recommend a commercially clean Apache-2.0 model: MoveNet Lightning for speed, Thunder for slower stretches and lying-down poses.\n" +
+        "3. Ask before downloading or switching. Prefer `models_download` with `wait: false` plus `jobs_wait`, then `models_use`. Confirm the active skeleton and licence.",
     },
     videos: {
       title: "Import exercise videos",
@@ -5147,11 +6546,10 @@
       cli: "motions videos import --path ./clip.mp4 --person-id person_01 --exercise-id squat",
       mcpTools: "dataset_import, videos_import, videos_list",
       prompt:
-        "Help me with Step 2 (Videos) in motions-lab over MCP.\n" +
-        "1. Call `pipeline_status` and `videos_list` to see what is already imported.\n" +
-        "2. Ask me where the videos or dataset manifest live, which exercise(s) they cover, and their dataset licence before importing.\n" +
-        "3. Prefer `dataset_import` for manifests (keeps licence, dataset, and camera_view metadata), or `videos_import` for single files (`path`, `person_id`, `exercise_id`, optional `camera_view` side/front/other and `licence`).\n" +
-        "4. Report total clips and unique `person_id`s — we need clips from at least 2 different people.",
+        "Help me with Step 2 (Videos) over MCP. Use the compact context above; call `videos_list` only if current import details are needed.\n" +
+        "1. Ask where the videos/manifest live, which exercise(s) they cover, and their dataset licence before importing.\n" +
+        "2. Prefer `dataset_import` for manifests (preserves licence, dataset, and camera_view metadata), or `videos_import` for single files (`path`, `person_id`, `exercise_id`, optional `camera_view` and `licence`).\n" +
+        "3. Report total clips and unique `person_id`s; warn me if fewer than 2 people make unseen-person testing unreliable.",
     },
     dots: {
       title: "Extract body dots",
@@ -5159,11 +6557,10 @@
       cli: "motions extract --wait",
       mcpTools: "extract_dots, jobs_wait, videos_dots_summary",
       prompt:
-        "Help me run Step 3 (Body Dots) in motions-lab over MCP.\n" +
-        "1. Call `pipeline_status` to confirm an active seeing model and imported videos.\n" +
-        "2. Run `extract_dots` with `skip_existing: true` and `wait: false`, then track it with `jobs_wait` (or `jobs_get`).\n" +
-        "3. If any videos fail, inspect the job logs and tell me why in plain English (missing model, unreadable video, or low-confidence detections).\n" +
-        "4. Use `videos_dots_summary` on processed clips to summarize frame counts and mean keypoint scores, and confirm `pose_model_sha256` matches our active seeing model.",
+        "Help me run Step 3 (Body Dots) over MCP. Confirm the active seeing model and imported videos from the compact context; refresh only if stale.\n" +
+        "1. Run `extract_dots` with `skip_existing: true`, `wait: false`; track with `jobs_wait`/`jobs_get`.\n" +
+        "2. Inspect only failed-job logs needed to explain missing models, unreadable videos, or low-confidence detections.\n" +
+        "3. Use `videos_dots_summary` on processed clips for frame counts and mean keypoint scores; confirm `pose_model_sha256` matches the active seeing model.",
     },
     splits: {
       title: "Split by person, never by clip",
@@ -5171,11 +6568,10 @@
       cli: "motions splits auto",
       mcpTools: "splits_auto, splits_lock, videos_update",
       prompt:
-        "Help me with Step 4 (Person Splits) in motions-lab over MCP.\n" +
-        "1. Call `pipeline_status` and `videos_list` and verify `split_health.ok` (no person in more than one split).\n" +
-        "2. If there are fewer than 2 unique people, warn me that unseen-person testing is not reliable yet and suggest importing more people.\n" +
-        "3. Run `splits_auto` (train_ratio 0.7, val_ratio 0.15 unless I say otherwise) and show me the resulting people counts per split.\n" +
-        "4. Do NOT call `splits_lock` until I explicitly confirm — it permanently freezes test membership.",
+        "Help me with Step 4 (Person Splits) over MCP. Start from the compact split snapshot; fetch `videos_list` only if person-level details are needed.\n" +
+        "1. Verify `split_health.ok` (no person in more than one split) and warn if fewer than 2 unique people make testing unreliable.\n" +
+        "2. Run `splits_auto` (train_ratio 0.7, val_ratio 0.15 unless I say otherwise) and show people counts per split.\n" +
+        "3. Do NOT call `splits_lock` until I explicitly confirm; it permanently freezes test membership.",
     },
     reps: {
       title: "Build rep evidence cards",
@@ -5183,10 +6579,9 @@
       cli: "motions reps propose --wait",
       mcpTools: "reps_propose, jobs_wait, reps_list",
       prompt:
-        "Help me with Step 5 (Rep Cards) in motions-lab over MCP.\n" +
-        "1. Call `pipeline_status` and `reps_list` to see how many clips have dot tables and existing cards.\n" +
-        "2. Run `reps_propose` (`wait: false`, `keyframes: 9`) and track it with `jobs_wait`.\n" +
-        "3. When it finishes, call `reps_list` and summarize card counts by exercise, plus any clips where 0 reps were found and why (wrong exercise label, camera angle, or too few cycles).",
+        "Help me with Step 5 (Rep Cards) over MCP. Use the compact dot/card snapshot; call `reps_list` only for current card details.\n" +
+        "1. Run `reps_propose` (`wait: false`, `keyframes: 9`) and track with `jobs_wait`.\n" +
+        "2. Summarize card counts by exercise and clips with 0 reps, including likely causes (wrong exercise label, camera angle, or too few cycles). Inspect only the relevant failures.",
     },
     labels: {
       title: "Label and verify reps",
@@ -5194,11 +6589,10 @@
       cli: "motions label next --help",
       mcpTools: "label_next_task, label_submit, label_disputed, label_resolve, label_calibrate",
       prompt:
-        "Start a rep labeling session using the `motions` MCP server (no external API key needed — you are the reviewer).\n" +
-        "1. Call `label_summary` and `rubrics_list` to see queue counts and active rubric faults.\n" +
-        "2. Pull tasks with `label_next_task(model=\"<your-model-name>\", image_format=\"jpeg\")`. After viewing an exercise's `reference.png` once, pass `include_reference: false` to keep context lean.\n" +
-        "3. Inspect `grid.png`, `chart.png`, and `metrics.json`, answer every active LLM fault (`yes`, `no`, or `cant_tell`) with specific frame evidence, and call `label_submit`.\n" +
-        "4. Use `label_release` on any lease you cannot finish. At the end, report consensus counts and list disputed reps (`label_disputed`) for human review. If you built-in batch labeling instead is wanted, explain `label_autolabel` requires a server-side API key env.",
+        "Start a rep labeling session over MCP; you are the reviewer, so no external API key is needed. Use the compact queue snapshot and call `label_summary` only if it is stale.\n" +
+        "1. Call `rubrics_list` for active faults. Pull one task with `label_next_task(model=\"<your-model-name>\", image_format=\"jpeg\")`; after seeing an exercise reference once, pass `include_reference: false`.\n" +
+        "2. Inspect only the current card's `grid.png`, `chart.png`, and `metrics.json`. Answer every active LLM fault (`yes`, `no`, or `cant_tell`) with frame evidence, then `label_submit`.\n" +
+        "3. Call `label_release` for unfinished leases. Report concise consensus counts and disputed reps (`label_disputed`), not full label history. If I want batch labeling instead, explain that `label_autolabel` needs a server-side API-key env and run a 20–30 item pilot before mass labeling.",
     },
     trained: {
       title: "Train and benchmark models",
@@ -5206,10 +6600,10 @@
       cli: "motions train --wait",
       mcpTools: "train_start, jobs_wait, runs_list, benchmark_get",
       prompt:
-        "Help me run Step 7 (Train & Benchmark) in motions-lab over MCP.\n" +
-        "1. Call `server_health` and `pipeline_status` to confirm Python training readiness and accepted/gold labels in BOTH train and test splits.\n" +
-        "2. Ask me to confirm before launching `train_start` (defaults are fine unless I specify `epochs`). Run with `wait: false` and track with `jobs_wait`.\n" +
-        "3. When it completes, call `benchmark_get` and `runs_list` and explain in plain English: which model won (Angle Rules vs Supervised TCN vs JEPA/MAE), whether it beat the baselines, its locked-test score, and whether champion/challenger promotion updated the live bundle.",
+        "Help me run Step 7 (Train & Benchmark) over MCP. Use the compact label/split/budget snapshot; call `server_health` only to confirm fresh Python/accelerator readiness.\n" +
+        "1. Confirm accepted/gold labels in BOTH train and test. Ask before `splits_lock` (if needed) and `train_start`; remember training locks the test split after pre-flight. Use `wait: false` and `jobs_wait`.\n" +
+        "2. Select models on val or an internal train holdout—never locked test. Afterward, use `benchmark_get` and line-scoped `runs_list`; fetch `runs_get` only for finalists.\n" +
+        "3. Explain the winner, baseline comparison, budgeted locked-test score, and whether promotion updated the live bundle.",
     },
     bundle: {
       title: "Verify and use your model",
@@ -5217,23 +6611,31 @@
       cli: "motions bundle verify",
       mcpTools: "bundle_verify, bundle_load, runs_promote",
       prompt:
-        "Help me with Step 8 (Bundle) in motions-lab over MCP.\n" +
-        "1. Call `runs_list` and `pipeline_status` to identify the live champion run and bundle folder.\n" +
-        "2. Run `bundle_verify` to check `manifest.json`, bridge version, SHA-256 checksums of pose and judging models, and ONNX smoke inference. Report any failure plainly.\n" +
-        "3. If verification passes and this is not the currently loaded bundle, call `bundle_load` (ask me first if switching from another folder). Never call `runs_promote` without my explicit confirmation.\n" +
-        "4. Tell me when the bundle is ready for human evaluation on the Testing view.",
+        "Help me with Step 8 (Bundle) over MCP. Use the compact champion/bundle snapshot; call line-scoped `runs_list` only if run details are needed.\n" +
+        "1. Run `bundle_verify` for the manifest, bridge version, pose/judging SHA-256 checksums, and ONNX smoke inference. Report failures plainly.\n" +
+        "2. If verification passes and another bundle is loaded, ask before `bundle_load`. Never call `runs_promote` without my explicit confirmation.\n" +
+        "3. Tell me when the verified bundle is ready for human evaluation in Testing.",
     },
   };
 
+  function buildFirstTimeSetupPrompt() {
+    return (
+      "Help me with first-time `motions-lab` setup over MCP. Do not change anything yet.\n" +
+      "1. Use the compact readiness context above; refresh `server_health` and scoped `pipeline_status` only if facts are stale or missing.\n" +
+      "2. Explain in plain English what motions does and what is ready/missing: ffmpeg, Python training, seeing model, videos, labels, and loaded bundle.\n" +
+      "3. Ask my goal, exercise(s), video/dataset location and licence, and whether I want guided steps or end-to-end. For labeling, ask visual agent review versus batch auto-label (API key), and whether clinician gold labels exist.\n" +
+      "4. Stop after a short plan. Ask before downloads, imports, `splits_lock`, training, or promotion."
+    );
+  }
+
   function buildFullPipelinePrompt() {
     return (
-      "Guide me through the `motions` 8-step training pipeline over MCP (or run it step by step with me).\n" +
-      "1. Call `server_health` and `pipeline_status` right now to find our exact current step and next action.\n" +
-      "2. Explain in plain English what is already done and what is next. Ask me for any missing inputs (dataset path or video folder, exercise, person IDs, and dataset licence).\n" +
-      "3. Enforce strict person-level splits (`split_health.ok`) and dataset licence hygiene (`commercial_ok`).\n" +
-      "4. Run background jobs with `wait: false` and track them with `jobs_wait`. Pause and ask my confirmation before irreversible steps (`splits_lock`, `train_start`, `runs_promote`).\n" +
-      "5. For labeling, either ask whether to use `label_autolabel` (needs server API key env) or run a vision labeling session with `label_next_task` + `label_submit`, then `label_calibrate` once expert gold labels exist.\n" +
-      "6. After training, compare `benchmark_get` and `runs_list`, verify with `bundle_verify`, and load with `bundle_load` so I can evaluate on Testing."
+      "Guide me through the `motions` 8-step pipeline from the compact context above, one decision at a time.\n" +
+      "1. Explain what is done and next in plain English; ask only for missing inputs (exercise, dataset/videos, person IDs, licence). Refresh status only if stale.\n" +
+      "2. Fetch only task-specific details. Enforce dataset licence hygiene and strict person-level splits; select models on val/internal holdout, never locked test.\n" +
+      "3. Use `wait: false` + `jobs_wait` for slow jobs. Ask before `splits_lock`, `train_start`, `runs_combine`, `runs_promote`, or destructive actions.\n" +
+      "4. For labeling, ask visual review (`label_next_task`/`label_submit`) versus `label_autolabel` (server API key); calibrate only when expert gold labels exist.\n" +
+      "5. After training, compare `benchmark_get` and line-scoped `runs_list`, fetching finalist `runs_get` reports only as needed. Verify with `bundle_verify`; ask before `bundle_load` or promotion."
     );
   }
 
@@ -5618,20 +7020,42 @@
   }
 
   function getPromptPresetText(presetKey) {
+    if (presetKey === "setup") return adrWithHandoffContext(buildFirstTimeSetupPrompt(), "setup");
     if (presetKey === "import") {
-      return `${STEP_WORKSPACE_META.seeing_model.prompt}\n\nThen continue with:\n${STEP_WORKSPACE_META.videos.prompt}`;
+      return adrWithHandoffContext(
+        "Set up Steps 1–2 from the compact context above; refresh only stale facts.\n" +
+        "1. Call `models_catalog`/`models_list`, recommend an Apache-2.0 seeing model, and ask before download or switching.\n" +
+        "2. Ask for video/manifest locations, exercises, person IDs, and dataset licence. Use `dataset_import` for manifests or `videos_import` for clips.\n" +
+        "3. Report clip and unique-person counts, then stop before Step 3 unless I ask you to continue.",
+        "import",
+      );
     }
     if (presetKey === "prep") {
-      return "Run the automated prep steps in `motions` over MCP:\n1. Call `extract_dots` (`skip_existing: true`, wait with `jobs_wait`).\n2. Call `splits_auto` and verify `split_health.ok` (never lock test without asking me).\n3. Call `reps_propose` (`keyframes: 9`, wait with `jobs_wait`) and summarize rep counts.";
+      return adrWithHandoffContext(
+        "Run automated prep Steps 3–5 from the compact context above:\n" +
+        "1. `extract_dots` (`skip_existing: true`, `wait: false`), tracked with `jobs_wait`.\n" +
+        "2. `splits_auto`; verify `split_health.ok` and never lock test without asking me.\n" +
+        "3. `reps_propose` (`keyframes: 9`, `wait: false`), then summarize rep counts and only the relevant failures.",
+        "prep",
+      );
     }
-    if (presetKey === "label") return STEP_WORKSPACE_META.labels.prompt;
+    if (presetKey === "label") return adrWithHandoffContext(STEP_WORKSPACE_META.labels.prompt, "label");
     if (presetKey === "train") {
-      return "Check `pipeline_status` over MCP. Once accepted/gold labels exist in both train and test splits, ask me to confirm `splits_lock` and `train_start`, wait with `jobs_wait`, compare `benchmark_get` vs Angle Rules, and verify with `bundle_verify`.";
+      return adrWithHandoffContext(
+        "Use the compact label/split/budget context above; refresh `server_health` only for Python/accelerator readiness.\n" +
+        "Confirm accepted/gold labels in both train and test, then ask before `splits_lock` and `train_start`. Use `wait: false` + `jobs_wait`.\n" +
+        "Select on val/internal holdout, compare `benchmark_get` and line-scoped `runs_list`, and verify with `bundle_verify`. Ask before `bundle_load` or `runs_promote`.",
+        "train",
+      );
     }
-    return buildFullPipelinePrompt();
+    return adrWithHandoffContext(buildFullPipelinePrompt(), "pipeline");
   }
 
   function getAutoPresetKey(computed) {
+    const isFirstTimeSetup = computed.stepsDoneCount === 0
+      && computed.videos.length === 0
+      && !state.index?.active_pose_model_id;
+    if (isFirstTimeSetup) return "setup";
     const idx = computed.activeIdx;
     if (idx === 0) return "import";
     if (idx === 1) return "prep";
@@ -5765,6 +7189,7 @@
   }
 
   function renderTrainingOverview(computed) {
+    adrSyncLineButtons();
     const runCtx = computed.runCtx || getCurrentRunContext();
     const runPill = $("trRunPill");
     if (runPill) {
@@ -5961,11 +7386,16 @@
           ? { cls: "is-ok", kicker: "Seeing model ready", text: `${state.index?.active_pose_model_id || models[0].model_id} is installed and ready to extract body dots.`, btn: "Step 1 · Seeing Model →", action: "goto-step", step: "seeing_model" }
           : { cls: "is-neutral", kicker: "On-device only", text: "Videos, dot tables, and trained bundles stay strictly on this computer.", btn: "Connect AI agent →", action: "open-settings", pref: "pref-env" };
 
-      const rSig = `${card1.kicker}|${card1.text}|${card2.kicker}|${card2.text}`;
-      renderIntoIfChanged(reportsMount, rSig, [card1, card2].map((c) => `
+      const adrLine = adrSelectedLine();
+      const adrBrief = String(adrLine?.working_brief?.summary || adrLine?.working_brief_summary || adrLine?.summary || "");
+      const adrNext = String(adrLine?.working_brief?.next_action || adrLine?.next_action || "");
+      const adrReportLine = `Session: ${adrConnectedSessionTitle()} (${adrConnectedSessionId()}) · Line: ${adrLineTitle(adrSelectedLineId())} (${adrSelectedLineId()})${adrBrief ? ` · ${adrBrief}` : ""}${adrNext ? ` · Next: ${adrNext}` : ""}`;
+      const rSig = `${card1.kicker}|${card1.text}|${card2.kicker}|${card2.text}|${adrReportLine}`;
+      renderIntoIfChanged(reportsMount, rSig, [card1, card2].map((c, ci) => `
         <div class="tr-report-card ${c.cls}">
           <span class="tr-rc-kicker">${escapeHtml(c.kicker)}</span>
           <p class="tr-rc-text">${escapeHtml(c.text)}</p>
+          ${ci === 0 ? `<p class="adr-report-line">${escapeHtml(adrReportLine)}</p>` : ""}
           <button type="button" class="tr-rc-btn" data-ws-action="${c.action}"${c.step ? ` data-step="${c.step}"` : ""}${c.pref ? ` data-pref="${c.pref}"` : ""}>${escapeHtml(c.btn)}</button>
         </div>`).join(""));
     }
@@ -6609,10 +8039,14 @@
 
   // ---------- Agent handoff & feedback & job strip ----------
   function renderHandoffPanel(stationId) {
-    const panel = $("agentHandoffPanel");
+    const panel = $("agentHandoffDrawerBody");
     if (!panel) return;
+    const drawer = $("agentHandoffDrawer");
+    if (drawer) {
+      drawer.classList.toggle("is-open", Boolean(state.agentHandoffOpen));
+      drawer.setAttribute("aria-hidden", String(!state.agentHandoffOpen));
+    }
     if (!state.agentHandoffOpen) {
-      panel.classList.add("hidden");
       panel.innerHTML = "";
       panel.dataset.sig = "";
       return;
@@ -6622,26 +8056,24 @@
     const cliCmd = state.pipelineStatus?.next_action?.step_id === stationId && state.pipelineStatus?.next_action?.command
       ? state.pipelineStatus.next_action.command
       : meta.cli;
-    const sig = `${stationId}|${cliCmd}`;
-    panel.classList.remove("hidden");
+    const handoffPrompt = adrWithHandoffContext(meta.prompt, stationId);
+    const sig = `${stationId}|${cliCmd}|${handoffPrompt}`;
+    const titleEl = $("agentHandoffDrawerTitle");
+    if (titleEl) titleEl.textContent = `Hand Step ${idx + 1} (${SPINE_SHORT_TITLES[stationId]}) to your AI agent`;
     if (panel.dataset.sig !== sig) {
       panel.dataset.sig = sig;
       panel.innerHTML = `
-        <div class="agent-handoff-head">
-          <span class="agent-handoff-title">Hand Step ${idx + 1} (${escapeHtml(SPINE_SHORT_TITLES[stationId])}) to your AI agent</span>
-          <button type="button" class="icon-btn" data-ws-action="toggle-handoff" aria-label="Close agent handoff panel" title="Close">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          </button>
-        </div>
-        <p class="agent-handoff-copy">Paste this into any AI chat connected to the <strong>motions</strong> MCP server (Antigravity, Claude, Cursor, OpenCode, etc.). It uses the exact MCP tools for this step and asks before irreversible actions.</p>
-        <pre class="agent-handoff-prompt" id="wsHandoffPromptText">${escapeHtml(meta.prompt)}</pre>
-        <div class="agent-handoff-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-ws-action="copy-handoff-prompt">Copy prompt</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-ws-action="copy-handoff-cli">Copy CLI command</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-ws-action="open-agent-tools">Open Agent Tools</button>
+        <div class="agent-handoff-panel agent-handoff-drawer-body">
+          <p class="agent-handoff-copy">Paste this into any AI chat connected to the <strong>motions</strong> MCP server (Antigravity, Claude, Cursor, OpenCode, etc.). It uses the exact MCP tools for this step and asks before irreversible actions.</p>
+          <pre class="agent-handoff-prompt" id="wsHandoffPromptText">${escapeHtml(handoffPrompt)}</pre>
+          <div class="agent-handoff-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-ws-action="copy-handoff-prompt">Copy prompt</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="copy-handoff-cli">Copy CLI command</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="open-agent-tools">Open Agent Tools</button>
+          </div>
           <span class="agent-handoff-meta">MCP prompt name: ${stationId === "labels" ? "motions_label_reps" : "motions_run_training_pipeline"}</span>
+          <span class="agent-handoff-meta">CLI preview: ${escapeHtml(cliCmd)}</span>
         </div>
-        <span class="agent-handoff-meta">CLI preview: ${escapeHtml(cliCmd)}</span>
       `;
     }
   }
@@ -6810,7 +8242,14 @@
             ? { action: "review-disputed", label: `Review Disputed (${info.disputedCount})`, primary: true }
             : { action: "toggle-autolabel", label: state.step6AutolabelOpen ? "Hide Batch Setup" : "Auto-Label Reps", primary: true, noJob: true },
           { action: "open-calibration", label: "Calibration" },
-          ...(!state.step6ManualClipOpen || !isStepTakenOver("labels") ? [{ action: "open-manual-labeler", label: "Mark Clip" }] : []),
+          { action: "import-gold-json", label: "Import Gold JSON…", noJob: true, tip: "Import expert gold labels from a JSON file (same as MCP label_import_gold / CLI labels import-gold; requires Manual controls takeover)." },
+          {
+            action: "toggle-manual-labeler",
+            label: state.step6ManualClipOpen ? "Back to Rep Cards" : "Mark Rep on Raw Clip",
+            tip: state.step6ManualClipOpen
+              ? "Return to the rep card review queue"
+              : "Open the raw clip player and draw rep start/end boundaries yourself",
+          },
         ];
       case "trained":
         // Primary Train button lives inside the left control dock next to its settings.
@@ -6862,6 +8301,7 @@
         if (b.noJob) btn.dataset.noJob = "1";
         if (b.disableIf) btn.dataset.disableIf = b.disableIf;
         if (b.extraDisabled) btn.dataset.extraDisabled = "1";
+        if (b.tip) btn.title = b.tip;
         if (b.disableTip) btn.title = b.disableTip;
         if (b.action === "toggle-autolabel") btn.setAttribute("aria-pressed", String(state.step6AutolabelOpen));
         btn.textContent = b.label;
@@ -6873,7 +8313,7 @@
       handoffBtn.className = "btn btn-secondary";
       handoffBtn.dataset.wsAction = "toggle-handoff";
       handoffBtn.setAttribute("aria-expanded", String(state.agentHandoffOpen));
-      handoffBtn.title = "Copy a ready-made prompt to run this step with your MCP-connected AI agent";
+      handoffBtn.title = "Open a ready-made prompt to run this step with your MCP-connected AI agent";
       handoffBtn.textContent = "Ask AI agent";
       actionsEl.appendChild(handoffBtn);
 
@@ -6883,9 +8323,9 @@
       takeoverBtn.dataset.wsAction = "toggle-takeover";
       takeoverBtn.setAttribute("aria-pressed", String(takeover));
       takeoverBtn.title = takeover
-        ? "Finish editing and lock direct record controls on this step"
+        ? "Open manual controls for this step (finish editing inside the drawer)"
         : `Unlock direct record editing on Step ${STEP_ORDER.indexOf(stationId) + 1} only (other steps stay agent-led)`;
-      takeoverBtn.textContent = takeover ? "Done editing" : "Do this step myself";
+      takeoverBtn.textContent = takeover ? "Manual controls" : "Do this step myself";
       actionsEl.appendChild(takeoverBtn);
     }
 
@@ -6914,19 +8354,29 @@
     });
   }
 
-  // ---------- Per-step takeover panel ----------
+  // ---------- Per-step takeover controls (slide-over drawer) ----------
   function renderTakeoverPanel(stationId) {
-    const box = $("stepManualBox");
+    const box = $("stepTakeoverDrawerBody");
     if (!box) return;
     const on = isStepTakenOver(stationId);
-    box.classList.toggle("hidden", !on);
     if (!on) {
       box.innerHTML = "";
       box.dataset.sig = "";
+      if (state.stepTakeoverDrawerOpen) {
+        state.stepTakeoverDrawerOpen = false;
+        const d = $("stepTakeoverDrawer");
+        if (d) {
+          d.classList.remove("is-open");
+          d.setAttribute("aria-hidden", "true");
+        }
+        syncStudioBackdrop();
+      }
       return;
     }
     const videos = state.index?.videos || [];
     const idx = STEP_ORDER.indexOf(stationId) + 1;
+    const titleEl = $("stepTakeoverDrawerTitle");
+    if (titleEl) titleEl.textContent = `Manual controls — Step ${idx}: ${SPINE_SHORT_TITLES[stationId]}`;
     let sig = `${stationId}|1`;
     if (stationId === "videos") sig += `|${state.step2ImportMode}`;
     if (stationId === "labels") sig += `|${videos.length === 0}`;
@@ -7031,12 +8481,8 @@
         `;
       } else if (stationId === "labels") {
         inner = `
-          <div class="ws-form-actions">
-            <button type="button" id="btnTakeoverManualLabel" class="btn ${state.step6ManualClipOpen ? "btn-primary" : "btn-secondary"} btn-sm" data-ws-action="toggle-manual-labeler" aria-pressed="${state.step6ManualClipOpen ? "true" : "false"}">
-              ${state.step6ManualClipOpen ? "Back to Rep Cards" : "Mark Rep on Raw Clip"}
-            </button>
-            <span class="ws-inline-note">Disputed labels can always be settled by a human without takeover. Takeover also unlocks overriding non-disputed labels and deleting labels.</span>
-          </div>
+          <p class="ws-inline-note"><strong>Takeover is on.</strong> In the rep detail panel you can now save a <strong>Human Override</strong> verdict on non-disputed labels and delete labels; exercise profile JSON becomes editable too.</p>
+          <p class="ws-inline-note" style="margin-top:6px">Disputed labels can always be settled without takeover. To mark rep start/end boundaries yourself on a raw clip, use <strong>Mark Rep on Raw Clip</strong> in the step header.</p>
         `;
       } else if (stationId === "trained") {
         inner = `
@@ -7062,23 +8508,11 @@
 
       box.innerHTML = `
         <div class="ws-takeover-head">
-          <div>
-            <h3>Manual controls — Step ${idx}: ${escapeHtml(SPINE_SHORT_TITLES[stationId])}</h3>
-            <span class="ws-takeover-note">Unlocked for this step only. Every change is recorded in Activity.</span>
-          </div>
+          <span class="ws-takeover-note">Unlocked for this step only. Every change is recorded in Activity.</span>
           <button type="button" class="btn btn-secondary btn-sm" data-ws-action="toggle-takeover">Done editing</button>
         </div>
         ${inner}
       `;
-    }
-
-    if (stationId === "labels") {
-      const b = $("btnTakeoverManualLabel");
-      if (b) {
-        b.textContent = state.step6ManualClipOpen ? "Back to Rep Cards" : "Mark Rep on Raw Clip";
-        b.setAttribute("aria-pressed", String(state.step6ManualClipOpen));
-        b.className = `btn ${state.step6ManualClipOpen ? "btn-primary" : "btn-secondary"} btn-sm`;
-      }
     }
   }
 
@@ -7222,11 +8656,12 @@
   }
 
   function buildImportFormHtml() {
-    const mode = state.step2ImportMode === "path" ? "path" : "upload";
+    const mode = ["upload", "path", "manifest"].includes(state.step2ImportMode) ? state.step2ImportMode : "upload";
     const tabs = `
       <div class="step-manual-tabs" role="group" aria-label="Import method">
         <button type="button" class="step-manual-tab${mode === "upload" ? " active" : ""}" data-ws-action="step2-import-mode" data-mode="upload" aria-pressed="${mode === "upload"}">Upload File</button>
         <button type="button" class="step-manual-tab${mode === "path" ? " active" : ""}" data-ws-action="step2-import-mode" data-mode="path" aria-pressed="${mode === "path"}">Local Path</button>
+        <button type="button" class="step-manual-tab${mode === "manifest" ? " active" : ""}" data-ws-action="step2-import-mode" data-mode="manifest" aria-pressed="${mode === "manifest"}">Dataset Manifest</button>
       </div>
     `;
 
@@ -7286,7 +8721,7 @@
               <span class="ws-inline-note">Stored in Training's own folder — never mixed with Testing uploads.</span>
             </div>
           </form>
-        ` : `
+        ` : mode === "path" ? `
           <form id="wsVideoPathForm" class="ws-form-grid">
             <div class="field ws-col-12">
               <label for="wsImpPath">Local video path on this machine</label>
@@ -7300,6 +8735,22 @@
             <div class="ws-col-8 ws-form-actions">
               <button type="submit" id="wsImportSubmitBtn" class="btn btn-primary" ${state.importSubmitting ? "disabled" : ""}>${state.importSubmitting ? "Importing…" : "Import Video Path"}</button>
               <span class="ws-inline-note">Reads the file in place via ffmpeg — nothing leaves your device.</span>
+            </div>
+          </form>
+        ` : `
+          <form id="wsDatasetManifestForm" class="ws-form-grid">
+            <div class="field ws-col-9">
+              <label for="wsImpManifestPath">Dataset manifest path on this machine</label>
+              <input type="text" id="wsImpManifestPath" class="input-mono" placeholder="/home/you/datasets/manifest.json" required />
+              <p class="field-help">Same format as <code>motions dataset import --manifest</code> and MCP <code>dataset_import</code> (dataset, licence, commercial_ok, root_dir, videos).</p>
+            </div>
+            <div class="field ws-col-3">
+              <label style="margin-bottom:2px">&nbsp;</label>
+              <label class="ws-check-label" for="wsImpSkipMissing"><input type="checkbox" id="wsImpSkipMissing" /> Skip missing files</label>
+            </div>
+            <div class="ws-col-12 ws-form-actions">
+              <button type="submit" id="wsImportSubmitBtn" class="btn btn-primary" ${state.importSubmitting ? "disabled" : ""}>${state.importSubmitting ? "Importing…" : "Import Dataset Manifest"}</button>
+              <span class="ws-inline-note">Batch-imports every clip in the manifest with strict person-level IDs and licence checks.</span>
             </div>
           </form>
         `}
@@ -8672,6 +10123,18 @@
             <input type="text" id="wsAlTags" class="ws-tag-filter" placeholder="e.g. session:am, camera:side" aria-label="Optional comma-separated tag filter for auto-labeling" />
             <p class="field-help">Only task cards whose video has all listed tags (AND match).</p>
           </div>
+          <div class="field ws-col-4">
+            <label for="wsAlBaseUrl">Base URL (optional, OpenAI-compatible)</label>
+            <input type="text" id="wsAlBaseUrl" placeholder="https://api.example.com/v1" />
+          </div>
+          <div class="field ws-col-4">
+            <label for="wsAlMaxRetries">Max retries (optional)</label>
+            <input type="number" id="wsAlMaxRetries" min="0" max="10" placeholder="server default" />
+          </div>
+          <div class="field ws-col-4">
+            <label for="wsAlDelayMs">Retry delay ms (optional)</label>
+            <input type="number" id="wsAlDelayMs" min="0" max="60000" placeholder="server default" />
+          </div>
           <div class="ws-col-12 ws-form-actions">
             <button type="submit" class="btn btn-primary btn-sm" id="wsAlSubmitBtn">Start Batch Auto-Label</button>
             <button type="button" class="btn btn-secondary btn-sm" data-ws-action="open-settings" data-pref="pref-env">Open AI Agent Settings</button>
@@ -8930,6 +10393,185 @@
     document.querySelectorAll("#wsTrainOptionsForm .ws7-preset").forEach((btn) => {
       btn.classList.toggle("active", Number(btn.dataset.epochs) === Number(val));
     });
+    const draft = adrStep7Draft();
+    draft.epochs = String(val ?? draft.epochs ?? "");
+  }
+
+  function adrRunValScore(run) {
+    const v = run?.val_combined_score ?? run?.metrics?.val_combined_score ?? run?.last_val_metrics?.val_combined_score ?? run?.last_val_metrics?.combined_score ?? run?.metrics?.combined_score;
+    return v != null && Number.isFinite(Number(v)) ? Number(v) : null;
+  }
+
+  function adrRunOptionLabel(run) {
+    const n = parseRunNumber(run?.run_id);
+    const val = adrRunValScore(run);
+    const model = run?.selected_model ? String(run.selected_model) : "";
+    const epochs = run?.epochs ?? "";
+    return `${n ? `Run ${n}` : String(run?.run_id || "")} · ${model}${val != null ? ` · val ${val.toFixed(2)}` : ""}${epochs !== "" && epochs != null ? ` · ${epochs} ep` : ""}`;
+  }
+
+  function adrNextRunNumberForCta() {
+    const runCtx = getCurrentRunContext();
+    return runCtx.isNextRun ? runCtx.currentNumber : runCtx.currentNumber + 1;
+  }
+
+  function adrStep7CtaLabel(draft) {
+    const d = draft || adrStep7Draft();
+    const nextNum = adrNextRunNumberForCta();
+    const strategy = d.strategy || "from_scratch";
+    if (strategy === "continue") {
+      const n = parseRunNumber(d.parentRunId);
+      return d.parentRunId ? `Continue ${n ? `Run ${n}` : d.parentRunId} into Run ${nextNum}` : `Continue a parent into Run ${nextNum}`;
+    }
+    if (strategy === "combine") {
+      const method = d.combineStrategy || "distill";
+      const k = Array.isArray(d.parentRunIds) ? d.parentRunIds.length : 0;
+      if (method === "ensemble") return `Create ensemble as Run ${nextNum}`;
+      if (method === "weight_average") return `Average weights into Run ${nextNum}`;
+      return `Distill ${k} parent${k === 1 ? "" : "s"} into Run ${nextNum}`;
+    }
+    const runs = state.trainingRuns || [];
+    return runs.length ? `Train Run ${nextNum} from scratch` : "Train & Benchmark";
+  }
+
+  function adrCombineNote(method) {
+    if (method === "ensemble") return "All selected parent models stay in the derived bundle; live inference cost grows with each parent. Parents are compared on validation first.";
+    if (method === "weight_average") return "Experimental soup: averaged weights need one shared architecture; Rust blocks incompatible parents before any job starts.";
+    return "Teachers score train-only windows to train one student at normal live cost. Parent and baseline evidence stays on validation.";
+  }
+
+  function adrSyncStep7StrategyUi() {
+    const draft = adrStep7Draft();
+    const strategy = draft.strategy || "from_scratch";
+    document.querySelectorAll("#wsTrainOptionsForm [data-adr-strategy]").forEach((btn) => {
+      const active = btn.dataset.adrStrategy === strategy;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    const scratchHelp = $("adrScratchHelp");
+    if (scratchHelp) scratchHelp.classList.toggle("hidden", strategy !== "from_scratch");
+    const contFields = $("adrContinueFields");
+    if (contFields) contFields.classList.toggle("hidden", strategy !== "continue");
+    const combFields = $("adrCombineFields");
+    if (combFields) combFields.classList.toggle("hidden", strategy !== "combine");
+    const parentSel = $("ws7ParentRun");
+    if (parentSel && document.activeElement !== parentSel) {
+      const wanted = draft.parentRunId || parentSel.value || "";
+      if (wanted && [...parentSel.options].some((o) => o.value === wanted)) parentSel.value = wanted;
+    }
+    const inheritedEl = $("adrInheritedNote");
+    if (inheritedEl) {
+      const parent = (state.trainingRuns || []).find((r) => r.run_id === (draft.parentRunId || parentSel?.value || ""));
+      inheritedEl.textContent = parent
+        ? `${adrRunOptionLabel(parent)} — the child inherits its ${parent.epochs ?? "?"} epochs before the new training. Validation evidence stays with untouched people where the server requires it.`
+        : "Pick a completed parent run. Incompatible choices are blocked by Rust before training starts.";
+    }
+    const countEl = $("adrParentCount");
+    if (countEl) {
+      const k = Array.isArray(draft.parentRunIds) ? draft.parentRunIds.length : 0;
+      countEl.textContent = `${k} selected`;
+    }
+    const combSel = $("ws7CombineStrategy");
+    if (combSel && document.activeElement !== combSel) combSel.value = draft.combineStrategy || "distill";
+    const method = draft.combineStrategy || combSel?.value || "distill";
+    const helpEl = $("adrCombinationHelp");
+    if (helpEl) helpEl.textContent = strategy === "combine" ? adrCombineNote(method) : "";
+    const summaryTextEl = $("adrParentSummaryText");
+    if (summaryTextEl) {
+      const ids = strategy === "continue"
+        ? [draft.parentRunId || parentSel?.value || ""].filter(Boolean)
+        : (Array.isArray(draft.parentRunIds) ? draft.parentRunIds : []);
+      summaryTextEl.textContent = ids.length
+        ? ids.map((id) => { const n = parseRunNumber(id); return n ? `Run ${n}` : id; }).join(" + ")
+        : "Select at least one parent";
+    }
+    const cta = $("ws7TrainBtnLabel");
+    const btn = $("ws7TrainBtn");
+    if (btn) {
+      const label = adrStep7CtaLabel({ ...draft, parentRunId: draft.parentRunId || parentSel?.value || "", combineStrategy: method });
+      btn.dataset.baseLabel = label;
+      if (cta) cta.textContent = label;
+    }
+  }
+
+  function adrRunLineageBadgeHtml(run) {
+    const strategy = String(run?.strategy || "from_scratch").toLowerCase();
+    const parents = Array.isArray(run?.parent_run_ids) ? run.parent_run_ids.filter(Boolean) : [];
+    let badge = "";
+    if (strategy === "continue" || strategy === "fine_tune" || strategy === "continued_training") {
+      badge = `<span class="adr-badge is-accent" title="Continued from a parent run">Continue</span>`;
+    } else if (strategy === "ensemble") {
+      badge = `<span class="adr-badge is-accent" title="Ensemble of parent models">Ensemble</span>`;
+    } else if (strategy === "distill") {
+      badge = `<span class="adr-badge is-accent" title="Distilled student from teacher parents">Distill</span>`;
+    } else if (strategy === "weight_average") {
+      badge = `<span class="adr-badge" title="Experimental weight-average (soup)">Soup · exp</span>`;
+    }
+    const fromText = parents.length
+      ? ` <span class="adr-badge" title="Parent runs: ${escapeHtml(parents.join(", "))}">from ${parents.map((p) => { const n = parseRunNumber(p); return n ? `Run ${n}` : String(p); }).join(" + ")}</span>`
+      : "";
+    return `${badge}${fromText}`;
+  }
+
+  function adrRenderGuardrailMount() {
+    const mount = $("adrGuardrailMount");
+    if (!mount) return;
+    const err = state.step7GuardrailError;
+    if (!err) {
+      mount.classList.add("hidden");
+      mount.innerHTML = "";
+      return;
+    }
+    mount.classList.remove("hidden");
+    const tools = Array.isArray(err.suggested_tools) ? err.suggested_tools : [];
+    const toolText = tools.map((t) => (typeof t === "string" ? t : (t.tool || JSON.stringify(t)))).filter(Boolean).join(", ");
+    mount.innerHTML = `<strong>${escapeHtml(err.reason_code || "rejected")}</strong> — ${escapeHtml(err.error || "Pre-flight check rejected this run.")}${toolText ? `<br><span class="mono">Suggested: ${escapeHtml(toolText)}</span>` : ""}`;
+  }
+
+  function adrShowGuardrailError(err) {
+    const data = (err && err.data && typeof err.data === "object") ? err.data : {};
+    const nested = (data.error && typeof data.error === "object") ? data.error : null;
+    state.step7GuardrailError = {
+      error: String(nested?.error || data.error || err?.message || "Pre-flight check rejected this run."),
+      reason_code: String(nested?.reason_code || data.reason_code || "rejected"),
+      suggested_tools: Array.isArray(nested?.suggested_tools) ? nested.suggested_tools : (Array.isArray(data.suggested_tools) ? data.suggested_tools : []),
+      details: nested?.details || data.details || null,
+    };
+    adrRenderGuardrailMount();
+    const feedback = `${state.step7GuardrailError.reason_code}: ${state.step7GuardrailError.error}`;
+    setStepFeedback("trained", `Could not start: ${feedback}`, "error");
+    return state.step7GuardrailError;
+  }
+
+  function adrApplyStep7DraftToDom() {
+    const draft = adrStep7Draft();
+    const ep = $("wsTrainEpochs");
+    if (ep && draft.epochs !== "" && draft.epochs != null && document.activeElement !== ep) ep.value = draft.epochs;
+    const dev = $("wsTrainDevice");
+    if (dev && draft.device && document.activeElement !== dev) dev.value = draft.device;
+    const force = $("wsTrainForcePromote");
+    if (force) force.checked = Boolean(draft.forcePromote);
+    const ack = $("ws7AckTestReuse");
+    if (ack) ack.checked = Boolean(draft.acknowledgeTestReuse);
+    const rat = $("ws7Rationale");
+    if (rat && draft.rationale != null && document.activeElement !== rat) rat.value = draft.rationale;
+    const rat2 = $("ws7Rationale2");
+    if (rat2 && draft.rationale != null && document.activeElement !== rat2) rat2.value = draft.rationale;
+    const methodSel = $("ws7TrainMethod");
+    if (methodSel && draft.method && document.activeElement !== methodSel) methodSel.value = draft.method;
+    // Method + Config JSON are per-line drafts (ADR-038); restore them when
+    // switching lines instead of showing the previously selected line's config.
+    state.step7Method = draft.method || "builtin";
+    state.step7MethodConfig = draft.methodConfig || "";
+    state.step7MethodConfigError = "";
+    const methodCfg = $("ws7MethodConfig");
+    if (methodCfg && document.activeElement !== methodCfg) methodCfg.value = state.step7MethodConfig;
+    const methodCfgErr = $("ws7MethodConfigError");
+    if (methodCfgErr) {
+      methodCfgErr.textContent = "";
+      methodCfgErr.classList.add("hidden");
+    }
+    adrSyncStep7StrategyUi();
   }
 
   function syncStep7ForceNote() {
@@ -8980,8 +10622,30 @@
 
   function selectStep7BenchmarkSource(runId) {
     state.step7BenchSourceId = runId || null;
+    if (runId) state.step7StageTab = "benchmark";
     renderStepWorkspace();
     if (runId) loadStep7RunBenchmark(runId);
+  }
+
+  function setStep7StageTab(tab) {
+    const allowed = ["benchmark", "runs", "methods"];
+    const next = allowed.includes(tab) ? tab : "benchmark";
+    if (state.step7StageTab === next) return;
+    state.step7StageTab = next;
+    const stage = document.querySelector("#pipelineStage[data-station='trained'] .ws7-stage");
+    if (!stage) return;
+    stage.querySelectorAll("[data-ws7-stage-tab]").forEach((btn) => {
+      const on = btn.dataset.ws7StageTab === next;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", String(on));
+      btn.tabIndex = on ? 0 : -1;
+    });
+    stage.querySelectorAll("[data-ws7-stage-panel]").forEach((panel) => {
+      const on = panel.dataset.ws7StagePanel === next;
+      panel.classList.toggle("hidden", !on);
+    });
+    const scroll = stage.querySelector(".ws7-stage-scroll");
+    if (scroll) scroll.scrollTop = 0;
   }
 
   function syncStep7Live() {
@@ -8997,7 +10661,7 @@
     const runs = state.trainingRuns || [];
     const runCtx = getCurrentRunContext();
     const nextTrainNum = runCtx.isNextRun ? runCtx.currentNumber : runCtx.currentNumber + 1;
-    const baseLabel = runs.length ? `Train Run ${nextTrainNum}` : "Train & Benchmark";
+    const baseLabel = adrStep7CtaLabel();
     const snap = step7GateSnapshot();
     const btn = $("ws7TrainBtn");
     if (btn) {
@@ -9032,7 +10696,11 @@
     const liveWarnEl = $("ws7LiveGpuWarning");
     const liveWarnText = $("ws7LiveGpuWarningText");
     if (liveWarnEl) liveWarnEl.classList.toggle("hidden", !liveGpuWarning);
-    if (liveWarnText && liveGpuWarning) liveWarnText.textContent = String(liveGpuWarning);
+    if (liveWarnText && liveGpuWarning) {
+      const shortLiveWarning = String(liveGpuWarning).replace(/^GPU warning:\s*/i, "").split(/\n/)[0];
+      liveWarnText.textContent = shortLiveWarning;
+      liveWarnText.title = String(liveGpuWarning);
+    }
     const hasBench = logs.some((l) => String(l).includes("Running 3-way + MAE benchmark")) || Number(job.progress) >= 0.1;
     const hasExport = logs.some((l) => String(l).includes("Exporting ONNX shipping bundle")) || Number(job.progress) >= 0.78;
     const hasFinal = logs.some((l) => String(l).trim().startsWith("Promoting ")) || Number(job.progress) >= 0.92;
@@ -9063,7 +10731,7 @@
       if (m) evalTags.add(`${m[1]}${m[2]}`);
     }
     const doneEvals = stageIdx > 1 ? 10 : Math.min(10, evalTags.size);
-    setText($("ws7LiveTitle"), `Training Run ${parseRunNumber(job.run_id) || runCtx.currentNumber}`);
+    setText($("ws7LiveTitle"), `Training Run ${parseRunNumber(job.run_id) || runCtx.currentNumber} · ${adrConnectedSessionTitle()} · Line ${adrLineTitle(adrSelectedLineId())}`);
     setText($("ws7EvalCount"), `${doneEvals} / 10`);
     setText($("ws7LiveRunId"), job.run_id || "");
     setText($("ws7LiveSourceTag"), job.startedByUi ? "started here" : "agent / API");
@@ -9098,7 +10766,8 @@
     const defaultEpochs = state.settings?.default_train_epochs || 12;
     const runCtx = getCurrentRunContext();
     const nextTrainNum = runCtx.isNextRun ? runCtx.currentNumber : runCtx.currentNumber + 1;
-    const trainBtnLabel = runs.length ? `Train Run ${nextTrainNum}` : "Train & Benchmark";
+    const step7Draft = adrStep7Draft();
+    const trainBtnLabel = adrStep7CtaLabel(step7Draft);
 
     const liveRun = runs.find((r) => r.run_id === state.activeRunId) || runs.find((r) => r.status === "promoted") || runs[0] || null;
     const liveRunNum = liveRun ? (parseRunNumber(liveRun.run_id) || 1) : null;
@@ -9325,7 +10994,9 @@
       prevScoreMap[r.run_id] = i === 0 || ascRuns[i - 1].metrics?.combined_score == null ? null : r.metrics.combined_score - Number(ascRuns[i - 1].metrics.combined_score);
     });
 
-    const displayRuns = [...runs].sort((a, b) => {
+    const lineFilter = state.step7RunLineFilter || "all";
+    const filteredRuns = lineFilter === "all" ? runs : runs.filter((r) => adrRunLineId(r) === String(lineFilter));
+    const displayRuns = [...filteredRuns].sort((a, b) => {
       const la = a.run_id === state.activeRunId || a.status === "promoted" ? 1 : 0;
       const lb = b.run_id === state.activeRunId || b.status === "promoted" ? 1 : 0;
       if (la !== lb) return lb - la;
@@ -9358,6 +11029,7 @@
                 <span class="ws7-run-id">${typeof runNum === "number" ? `Run ${runNum}` : escapeHtml(run.run_id)}</span>
                 <span class="${isActive ? "badge ok" : "badge neutral"}">${statusLabel}</span>
                 <span class="ws7-run-model">${escapeHtml(modelMeta(run.selected_model || "--").short)}</span>
+                ${adrRunLineageBadgeHtml(run)}
                 ${methodLabel !== "builtin" ? `<span class="badge accent mono" title="Custom training method">${escapeHtml(methodLabel)}</span>` : ""}
                 ${run.test_adaptive_reuse ? `<span class="badge warn" title="Locked-test budget deliberately overridden for this run">Test reused</span>` : ""}
                 ${run.external_dots_only ? `<span class="ws-research-badge" title="Trained on research-only external landmarks — cannot promote into a shipping bundle">Research only</span>` : ""}
@@ -9426,11 +11098,14 @@
         </table>
       </div>` : `<p class="ws7-micro">No per-tag benchmark slices recorded yet. They appear after a run with tagged test labels.</p>`;
 
-    const methodChipsHtml = methods.map((m) => `
+    const methodChipList = methods.map((m) => `
       <button type="button" class="ws7-method-chip" data-ws-action="step7-preview-method" data-method-name="${escapeHtml(m.name)}" title="${escapeHtml(m.description || `Preview ${m.name} scripts`)}">
         <span class="mono">${escapeHtml(m.name)}</span>
         ${m.method_sha256 ? `<span class="ws7-method-sha mono">${escapeHtml(String(m.method_sha256).slice(0, 8))}…</span>` : ""}
-      </button>`).join("") || `<p class="ws7-micro">No custom methods saved yet. Agents can save methods via <code>methods_save</code>.</p>`;
+      </button>`).join("");
+    const methodChipsHtml = methods.length
+      ? `<div class="ws7-method-chips">${methodChipList}</div>`
+      : `<div class="ws7-empty-card"><strong>No custom methods saved</strong><span>Agents can save reusable train/export scripts with <code>methods_save</code>; saved methods appear here for preview.</span></div>`;
 
     const step7Acc = currentAccelerator();
     const step7Device = ["auto", "cpu", "cuda", "mps"].includes(state.step7Device) ? state.step7Device : "auto";
@@ -9438,24 +11113,42 @@
     const gpuWarningFromJob = step7Jobs.map((j) => j.stats?.gpu_warning || j.gpu_warning).find((v) => typeof v === "string" && v) || state.lastTrainGpuWarning || "";
     const step7AccFix = step7Acc && typeof step7Acc.fix === "object" && step7Acc.fix !== null && step7Acc.fix.action === "setup_python" ? step7Acc.fix : null;
     const step7AccLabel = step7Acc?.label ? String(step7Acc.label) : legacyAcceleratorLabel(state.environment || {});
+    const accState = String(step7Acc?.state || "none");
+    const accUsable = accState === "usable";
+    const accKind = String(step7Acc?.kind || "").toLowerCase();
+    const accKindLabel = accKind === "cuda" ? "CUDA" : accKind === "mps" ? "Apple GPU" : "GPU";
+    const accTone = accUsable ? "ok" : accState === "detected_not_usable" ? "warn" : "neutral";
+    const accFixLabel = step7AccFix?.recreate ? "Repair GPU setup" : "Fix GPU setup";
+    const accShort = accUsable
+      ? ""
+      : accState === "detected_not_usable"
+        ? `${accKindLabel}${step7Acc?.name ? ` (${step7Acc.name})` : ""} detected — ${step7AccFix ? "needs GPU-enabled PyTorch." : "PyTorch cannot use it yet."}`
+        : "No training GPU detected — training will run on CPU.";
+    const accTooltip = [step7Acc?.detail, step7Acc?.setup_warning, step7Acc?.selftest_error].filter(Boolean).join(" ");
+    const accActions = accUsable ? "" : `
+      <div class="ws7-accel-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-recheck">Try again</button>
+        ${step7AccFix ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-fix">${escapeHtml(accFixLabel)}</button>` : ""}
+      </div>`;
+    const gpuWarningShort = gpuWarningFromJob ? String(gpuWarningFromJob).replace(/^GPU warning:\s*/i, "").split(/\n/)[0] : "";
     const step7AcceleratorHtml = `
-      <div class="ws7-accel-line" id="ws7AccelLine">${escapeHtml(step7AccLabel)}</div>
-      ${step7Acc && step7Acc.state !== "usable" ? `
-        <div class="ws7-caution-box" id="ws7AcceleratorWarning" role="note">
-          <strong>GPU/accelerator not usable for training</strong>
-          <span>${escapeHtml([step7Acc.detail, step7Acc.setup_warning].filter(Boolean).join(" ") || "Training will run on CPU with Auto. An explicit CUDA or Metal choice will fail fast until the accelerator is usable.")} With Auto, training continues on CPU with a warning unless you fix this; choosing CUDA or Metal explicitly fails fast if it is not usable.</span>
-          <div class="env-accelerator-actions">
-            <button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-recheck">Try again</button>
-            ${step7AccFix ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-fix">Fix GPU setup</button>` : ""}
-          </div>
-        </div>` : ""}
+      <div class="ws7-accel-card is-${accTone}" id="ws7AcceleratorWarning" role="note" title="${escapeHtml(accTooltip)}">
+        <div class="ws7-accel-head">
+          <span class="ws7-accel-dot ${accTone}" aria-hidden="true"></span>
+          <span class="ws7-accel-label" id="ws7AccelLine">${escapeHtml(step7AccLabel)}</span>
+        </div>
+        ${!accUsable ? `<p class="ws7-accel-fix">${escapeHtml(accShort)}</p>${accActions}` : ""}
+      </div>
       ${gpuWarningFromJob ? `
-        <div class="ws7-caution-box" id="ws7GpuJobWarning" role="note">
-          <strong>Training ran without the GPU</strong>
-          <span>${escapeHtml(gpuWarningFromJob)}</span>
-          <div class="env-accelerator-actions">
+        <div class="ws7-accel-card is-warn" id="ws7GpuJobWarning" role="note">
+          <div class="ws7-accel-head">
+            <span class="ws7-accel-dot warn" aria-hidden="true"></span>
+            <span class="ws7-accel-label">Last run used CPU</span>
+          </div>
+          <p class="ws7-accel-fix ws7-accel-truncate" title="${escapeHtml(gpuWarningFromJob)}">${escapeHtml(gpuWarningShort)}</p>
+          <div class="ws7-accel-actions">
             <button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-recheck">Try again</button>
-            ${step7AccFix ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-fix">Fix GPU setup</button>` : ""}
+            ${step7AccFix ? `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-fix">${escapeHtml(accFixLabel)}</button>` : ""}
           </div>
         </div>` : ""}`;
 
@@ -9463,22 +11156,27 @@
       ? JSON.stringify(state.step7BenchByRunId[state.step7BenchSourceId] || null)
       : "";
     const byExSig = exEntries.map((e) => `${e.exId}:${e.trL}:${e.teL}:${e.vids}`).join(",");
+    const step7LinesSig = (state.experimentLines || []).map((l) => `${l.line_id}:${l.title}:${l.status}:${l.outcome || ""}`).join(",");
+    const step7DraftSig = JSON.stringify(step7Draft);
+    const step7GuardSig = state.step7GuardrailError ? JSON.stringify(state.step7GuardrailError) : "";
     const sig = [
       stationId, withDots, trainLabels, testLabels, trClips, teClips, locked, snap.pyReady, snap.pyIssue, takeover,
       state.activeRunId || "", state.promotingRunId || "",
       budget?.used ?? "", budget?.limit ?? "", state.step7AckTestReuse, methodName, state.step7MethodConfigError,
       methods.map((m) => `${m.name}:${m.method_sha256 || ""}:${m.description || ""}`).join(","),
       JSON.stringify(tagRows),
-      state.step7Budget, state.step7BenchSourceId || "", state.step7OpenRunId || "", state.step7GuideOpen, cacheSig,
+      state.step7Budget, state.step7BenchSourceId || "", state.step7OpenRunId || "", state.step7GuideOpen, state.step7StageTab || "benchmark", cacheSig,
       byExSig,
       rows.map((r) => `${r?.model}:${r?.label_budget}:${r?.phase_accuracy}:${r?.rep_count_mae}:${r?.quality_f1}:${r?.fault_f1}`).join(","),
       state.benchmarkSelectedModel || "",
-      runs.map((r) => `${r.run_id}:${r.status}:${r.metrics?.combined_score}:${r.promotion_note || ""}:${r.method || ""}:${r.method_sha256 || ""}:${r.test_adaptive_reuse}:${r.external_dots_only}:${r.val_combined_score ?? ""}:${r.last_val_metrics?.combined_score ?? ""}:${r.device || ""}:${r.accelerator?.kind || ""}:${r.accelerator?.name || ""}`).join(","),
+      runs.map((r) => `${r.run_id}:${r.status}:${r.metrics?.combined_score}:${r.promotion_note || ""}:${r.method || ""}:${r.method_sha256 || ""}:${r.test_adaptive_reuse}:${r.external_dots_only}:${r.val_combined_score ?? ""}:${r.last_val_metrics?.combined_score ?? ""}:${r.device || ""}:${r.accelerator?.kind || ""}:${r.accelerator?.name || ""}:${r.strategy || ""}:${(r.parent_run_ids || []).join("+")}:${r.line_id || ""}:${r.session_id || ""}`).join(","),
       step7Device,
+      adrSelectedLineId(), step7LinesSig, step7DraftSig, step7GuardSig, state.step7RunLineFilter || "all",
       step7Acc?.state || "", step7AccLabel, step7Acc?.detail || "", step7Acc?.setup_warning || "", step7Acc?.selftest || "", step7Acc?.kind || "", step7Acc?.name || "", JSON.stringify(step7AccFix || null),
       gpuWarningFromJob,
     ].join("|");
 
+    const step7StageTab = ["benchmark", "runs", "methods"].includes(state.step7StageTab) ? state.step7StageTab : "benchmark";
     const sourceOptions = [
       `<option value="" ${!state.step7BenchSourceId ? "selected" : ""}>Live champion report</option>`,
       ...runs.map((r) => {
@@ -9503,6 +11201,45 @@
                   <h3>Run ${nextTrainNum} settings</h3>
                   <button type="button" class="ws7-text-btn" data-ws-action="open-settings" data-pref="pref-tracker">Defaults</button>
                 </div>
+                <div class="adr-strategy-row">
+                  <span class="ws7-lbl">Starting point</span>
+                  <div class="subview-switch" role="group" aria-label="Training starting point">
+                    <button type="button" class="subview-btn${step7Draft.strategy === "from_scratch" ? " active" : ""}" data-adr-strategy="from_scratch" aria-pressed="${step7Draft.strategy === "from_scratch"}" title="Fresh weights (from scratch)">Fresh</button>
+                    <button type="button" class="subview-btn${step7Draft.strategy === "continue" ? " active" : ""}" data-adr-strategy="continue" aria-pressed="${step7Draft.strategy === "continue"}">Continue</button>
+                    <button type="button" class="subview-btn${step7Draft.strategy === "combine" ? " active" : ""}" data-adr-strategy="combine" aria-pressed="${step7Draft.strategy === "combine"}">Combine</button>
+                  </div>
+                </div>
+                <p class="adr-strategy-help${step7Draft.strategy === "from_scratch" ? "" : " hidden"}" id="adrScratchHelp">Fresh weights · current session data · no parent.</p>
+                <div class="adr-strategy-fields${step7Draft.strategy === "continue" ? "" : " hidden"}" id="adrContinueFields">
+                  <label class="ws7-lbl" for="ws7ParentRun">Parent run</label>
+                  <select id="ws7ParentRun" class="ws7-select">
+                    ${runs.length ? runs.map((r) => `<option value="${escapeHtml(r.run_id)}"${step7Draft.parentRunId === r.run_id ? " selected" : ""}>${escapeHtml(adrRunOptionLabel(r))}</option>`).join("") : `<option value="">No runs yet — train one from scratch first</option>`}
+                  </select>
+                  <p class="adr-strategy-help" id="adrInheritedNote"></p>
+                  <label class="ws7-lbl" for="ws7Rationale">Rationale (optional)</label>
+                  <input type="text" id="ws7Rationale" placeholder="Why continue this parent?" value="${escapeHtml(step7Draft.rationale || "")}" />
+                </div>
+                <div class="adr-strategy-fields${step7Draft.strategy === "combine" ? "" : " hidden"}" id="adrCombineFields">
+                  <span class="ws7-lbl">Parent runs <span class="adr-badge" id="adrParentCount">${(step7Draft.parentRunIds || []).length} selected</span></span>
+                  <div class="adr-run-options" id="adrCombineRunOptions">
+                    ${runs.length ? runs.map((r) => `
+                      <label class="adr-run-option">
+                        <input type="checkbox" name="ws7ParentRuns" value="${escapeHtml(r.run_id)}"${(step7Draft.parentRunIds || []).includes(r.run_id) ? " checked" : ""} />
+                        <span><strong>${escapeHtml(adrRunOptionLabel(r))}</strong><small>${escapeHtml(String(r.status || ""))} · ${escapeHtml(String(r.line_id || ADR_MAIN_LINE_ID))}</small></span>
+                      </label>`).join("") : `<p class="adr-strategy-help">No runs yet — train parents from scratch first.</p>`}
+                  </div>
+                  <label class="ws7-lbl" for="ws7CombineStrategy">Combination</label>
+                  <select id="ws7CombineStrategy" class="ws7-select">
+                    <option value="distill"${step7Draft.combineStrategy === "distill" ? " selected" : ""}>Distill into one new model</option>
+                    <option value="ensemble"${step7Draft.combineStrategy === "ensemble" ? " selected" : ""}>Run models together as an ensemble</option>
+                    <option value="weight_average"${step7Draft.combineStrategy === "weight_average" ? " selected" : ""}>Average weights · experimental</option>
+                  </select>
+                  <p class="adr-strategy-help" id="adrCombinationHelp"></p>
+                  <label class="ws7-lbl" for="ws7Rationale2">Rationale (optional)</label>
+                  <input type="text" id="ws7Rationale2" placeholder="Why combine these parents?" value="${escapeHtml(step7Draft.rationale || "")}" />
+                </div>
+                ${step7Draft.strategy !== "from_scratch" ? `<div class="adr-parent-summary" id="adrParentSummary"><strong>${step7Draft.strategy === "continue" ? "Continuation" : "Combination"} setup:</strong> <span id="adrParentSummaryText"></span><br><span>Parent and baseline evidence stays on validation. Only the final candidate uses one budgeted locked-test evaluation.</span></div>` : ""}
+                <div class="adr-guardrail hidden" id="adrGuardrailMount" role="alert"></div>
                 <label class="ws7-lbl" for="wsTrainEpochs">Training epochs</label>
                 <div class="ws7-epoch-row">
                   <input type="number" id="wsTrainEpochs" min="1" max="200" step="1" value="${defaultEpochs}" />
@@ -9596,10 +11333,13 @@
                 <span class="mono" id="ws7EvalCount">0 / 10</span>
               </div>
               <pre class="console ws7-console" id="ws7LiveLogs"></pre>
-              <div class="ws7-caution-box hidden" id="ws7LiveGpuWarning" role="note">
-                <strong>Training ran without the GPU</strong>
-                <span id="ws7LiveGpuWarningText"></span>
-                <div class="env-accelerator-actions">
+              <div class="ws7-accel-card is-warn hidden" id="ws7LiveGpuWarning" role="note">
+                <div class="ws7-accel-head">
+                  <span class="ws7-accel-dot warn" aria-hidden="true"></span>
+                  <span class="ws7-accel-label">Training is using CPU</span>
+                </div>
+                <p class="ws7-accel-fix ws7-accel-truncate" id="ws7LiveGpuWarningText"></p>
+                <div class="ws7-accel-actions">
                   <button type="button" class="btn btn-secondary btn-sm" data-ws-action="accelerator-recheck">Try again</button>
                 </div>
               </div>
@@ -9652,11 +11392,17 @@
           </aside>
 
           <div class="ws7-stage">
+            <div class="ws7-stage-tabs">
+              <div class="subview-switch" role="tablist" aria-label="Step 7 results views">
+                <button type="button" id="ws7StageTabBenchmark" class="subview-btn ws7-stage-tab${step7StageTab === "benchmark" ? " active" : ""}" role="tab" aria-selected="${step7StageTab === "benchmark"}" aria-controls="ws7StagePanelBenchmark" tabindex="${step7StageTab === "benchmark" ? "0" : "-1"}" data-ws-action="step7-stage-tab" data-tab="benchmark" data-ws7-stage-tab="benchmark">Benchmark</button>
+                <button type="button" id="ws7StageTabRuns" class="subview-btn ws7-stage-tab${step7StageTab === "runs" ? " active" : ""}" role="tab" aria-selected="${step7StageTab === "runs"}" aria-controls="ws7StagePanelRuns" tabindex="${step7StageTab === "runs" ? "0" : "-1"}" data-ws-action="step7-stage-tab" data-tab="runs" data-ws7-stage-tab="runs">Run history <span class="count-tag">${runs.length}</span></button>
+                <button type="button" id="ws7StageTabMethods" class="subview-btn ws7-stage-tab${step7StageTab === "methods" ? " active" : ""}" role="tab" aria-selected="${step7StageTab === "methods"}" aria-controls="ws7StagePanelMethods" tabindex="${step7StageTab === "methods" ? "0" : "-1"}" data-ws-action="step7-stage-tab" data-tab="methods" data-ws7-stage-tab="methods">Methods &amp; tags</button>
+              </div>
+            </div>
             <div class="ws7-stage-scroll">
-              <section class="ws7-stage-sec" aria-label="Benchmark comparison">
+              <section class="ws7-stage-sec ws7-stage-panel${step7StageTab === "benchmark" ? "" : " hidden"}" id="ws7StagePanelBenchmark" role="tabpanel" aria-labelledby="ws7StageTabBenchmark" data-ws7-stage-panel="benchmark" aria-label="Benchmark comparison">
                 <div class="ws7-sec-head">
                   <div class="ws7-sec-head-left">
-                    <h3>Benchmark</h3>
                     <span class="ws7-source-label" title="${escapeHtml(sourceLabelText)}">${escapeHtml(sourceLabelText)}</span>
                   </div>
                   <div class="ws7-budget-wrap">
@@ -9691,31 +11437,50 @@
                 ${efficiencyStrip}
               </section>
 
-              <section class="ws7-stage-sec" aria-label="Run history">
+              <section class="ws7-stage-sec ws7-stage-panel${step7StageTab === "runs" ? "" : " hidden"}" id="ws7StagePanelRuns" role="tabpanel" aria-labelledby="ws7StageTabRuns" data-ws7-stage-panel="runs" aria-label="Run history">
                 <div class="ws7-sec-head">
                   <div class="ws7-sec-head-left">
-                    <h3>Run history</h3>
-                    <span class="count-tag">${runs.length}</span>
                     <span class="ws7-muted-txt">Saved rollback snapshots</span>
                   </div>
+                  <label class="adr-line-filter" for="ws7RunLineFilter">Line
+                    <select id="ws7RunLineFilter">
+                      <option value="all"${(state.step7RunLineFilter || "all") === "all" ? " selected" : ""}>All lines</option>
+                      ${(state.experimentLines || []).map((l) => `<option value="${escapeHtml(String(l.line_id || ""))}"${(state.step7RunLineFilter || "all") === String(l.line_id || "") ? " selected" : ""}>${escapeHtml(l.title || String(l.line_id || ""))}</option>`).join("")}
+                    </select>
+                  </label>
                   <button type="button" class="btn btn-secondary btn-sm" data-ws-action="refresh-benchmark">Refresh</button>
                 </div>
                 ${runCardsHtml || `<div class="ws7-empty-runs">No training runs saved yet. Your first completed run appears here with its locked-test score and rollback snapshot.</div>`}
               </section>
 
-              <section class="ws7-stage-sec" aria-label="Methods and tag slices">
+              <section class="ws7-stage-sec ws7-stage-panel${step7StageTab === "methods" ? "" : " hidden"}" id="ws7StagePanelMethods" role="tabpanel" aria-labelledby="ws7StageTabMethods" data-ws7-stage-panel="methods" aria-label="Methods and tag slices">
                 <div class="ws7-sec-head">
                   <div class="ws7-sec-head-left">
-                    <h3>Methods &amp; Tag Slices</h3>
                     <span class="ws7-muted-txt">Read-only · saved methods and per-tag benchmark</span>
                   </div>
                 </div>
-                <div class="ws7-method-chips">${methodChipsHtml}</div>
-                <div class="ws7-subhead-row">
-                  <h4>Score by tag</h4>
-                  <span class="ws7-muted-txt">Selected model · locked-test slices</span>
+                <div class="ws7-methods-grid">
+                  <div class="ws7-subcard">
+                    <div class="ws7-subcard-head">
+                      <div>
+                        <h4>Saved methods</h4>
+                        <span class="ws7-muted-txt">${methods.length ? `${methods.length} custom method${methods.length === 1 ? "" : "s"}` : "No custom methods"}</span>
+                      </div>
+                      <span class="count-tag">${methods.length}</span>
+                    </div>
+                    ${methodChipsHtml}
+                  </div>
+                  <div class="ws7-subcard">
+                    <div class="ws7-subcard-head">
+                      <div>
+                        <h4>Score by tag</h4>
+                        <span class="ws7-muted-txt">Selected model · locked-test slices</span>
+                      </div>
+                      <span class="count-tag">${tagRows.length}</span>
+                    </div>
+                    ${tagRows.length ? tagTableHtml : `<div class="ws7-empty-card"><strong>No per-tag slices yet</strong><span>Slices appear after a run whose locked test labels carry tags.</span></div>`}
+                  </div>
                 </div>
-                ${tagTableHtml}
               </section>
             </div>
           </div>
@@ -9725,9 +11490,11 @@
         if (state.step7BenchSourceId && !state.step7BenchByRunId[state.step7BenchSourceId]) {
           loadStep7RunBenchmark(state.step7BenchSourceId);
         }
+        adrApplyStep7DraftToDom();
         syncStep7ForceNote();
         syncStep7EpochPresets(Number($("wsTrainEpochs")?.value || 0));
         syncStep7Live();
+        adrRenderGuardrailMount();
       },
     };
   }
@@ -9808,7 +11575,7 @@
           <div class="ws-prereq-actions">
             ${loaded
               ? `<span class="badge ok">Active in Testing</span>`
-              : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="trained">${runs.length ? "Open Training Runs" : "Go to Step 7 · Train"}</button>`}
+              : `<button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="trained"${runs.length ? ` data-tab="runs"` : ""}>${runs.length ? "Open Training Runs" : "Go to Step 7 · Train"}</button>`}
           </div>
         </div>
 
@@ -9846,40 +11613,55 @@
           <div id="wsBundleReportMount"></div>
         </div>
 
-        <div class="ws-section">
-          <div class="ws-grid-2">
-            <div>
-              <h3 style="margin:0 0 8px;font-size:14px">What's inside bundle/</h3>
-              <div class="ws-file-list">
-                <div class="ws-file-row">
-                  <div><strong>manifest.json</strong><span>Bundle version, skeleton ID &amp; joint names, bridge window settings, seeing-model SHA-256, and label summary.</span></div>
-                </div>
-                <div class="ws-file-row">
-                  <div><strong>movement_encoder.onnx</strong><span>The winning judging network exported to ONNX — runs on desktop or phone without Python.</span></div>
-                </div>
-                <div class="ws-file-row">
-                  <div><strong>&lt;pose_model&gt;.onnx</strong><span>Copy of the exact seeing-model weights so the app extracts dots with the same model training used.</span></div>
-                </div>
+        <div class="ws-section ws-bundle-switch-section">
+          <div class="ws-bundle-switch-card">
+            <div class="ws-bundle-switch-head">
+              <div>
+                <h3>Switch live model or roll back</h3>
+                <p class="ws-section-sub">Promoting a saved run verifies its snapshot on disk, updates <code>bundle/</code>, and reloads Testing with zero downtime.</p>
               </div>
-            </div>
-            <div>
-              <h3 style="margin:0 0 8px;font-size:14px">Switch live model or roll back</h3>
-              <p class="ws-section-sub" style="margin-bottom:10px">Promoting a saved run verifies its snapshot on disk first, updates <code>bundle/</code>, and reloads Testing with zero downtime.</p>
-              ${rollbackRuns.length
-                ? `<div class="ws-check-list">${rollbackRuns.map((r) => `
-                    <div class="ws-check-item">
-                      <div class="ws-check-copy">
-                        <strong class="mono">${escapeHtml(r.run_id)}</strong>
-                        <span>${escapeHtml(formatModelName(r.selected_model || "--"))} · score ${Number(r.metrics?.combined_score ?? 0).toFixed(3)}${r.device ? ` · ${escapeHtml(String(r.device))}` : ""}${r.accelerator?.name || r.accelerator?.kind ? ` · ${escapeHtml(r.accelerator.name || r.accelerator.kind)}` : ""}</span>
-                      </div>
-                      <button type="button" class="btn btn-secondary btn-sm" data-ws-action="promote-run" data-run-id="${escapeHtml(r.run_id)}" ${state.promotingRunId === r.run_id ? "disabled" : ""}>${state.promotingRunId === r.run_id ? "Switching…" : "Roll back"}</button>
-                    </div>
-                  `).join("")}</div>`
-                : `<div class="ws-panel"><p class="ws-inline-note">${runs.length === 0 ? "No training runs saved yet. Once you have multiple runs, earlier champions appear here for one-click rollback." : "Only one run exists so far — previous champions appear here for one-click rollback once you train additional runs."}</p></div>`}
-              <div class="ws-form-actions" style="margin-top:12px">
-                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="trained">Open Run History</button>
+              <div class="ws-bundle-switch-actions">
+                <button type="button" class="btn btn-secondary btn-sm" data-ws-action="goto-step" data-step="trained" data-tab="runs">Open Run History</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-ws-action="open-settings" data-pref="pref-bundle">Bundle Folder Settings</button>
               </div>
+            </div>
+            ${rollbackRuns.length
+              ? `<div class="ws-bundle-rollback-list">${rollbackRuns.map((r) => `
+                  <div class="ws-bundle-rollback-row">
+                    <div class="ws-bundle-rollback-main">
+                      <strong class="mono">${escapeHtml(r.run_id)}</strong>
+                      <span class="ws-bundle-rollback-meta">${escapeHtml(formatModelName(r.selected_model || "--"))} · score ${Number(r.metrics?.combined_score ?? 0).toFixed(3)}${r.device ? ` · ${escapeHtml(String(r.device))}` : ""}${r.accelerator?.name || r.accelerator?.kind ? ` · ${escapeHtml(r.accelerator.name || r.accelerator.kind)}` : ""}</span>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-sm" data-ws-action="promote-run" data-run-id="${escapeHtml(r.run_id)}" ${state.promotingRunId === r.run_id ? "disabled" : ""}>${state.promotingRunId === r.run_id ? "Switching…" : "Roll back"}</button>
+                  </div>
+                `).join("")}</div>`
+              : `<div class="ws-bundle-empty">${runs.length === 0 ? "No training runs saved yet. Once you have multiple runs, earlier champions appear here for one-click rollback." : "Only one run exists so far — previous champions appear here for one-click rollback once you train additional runs."}</div>`}
+          </div>
+        </div>
+
+        <div class="ws-section ws-bundle-contents-section">
+          <div class="ws-section-head">
+            <div>
+              <h3>What's inside bundle/</h3>
+              <p class="ws-section-sub">Self-contained files verified before the live model changes.</p>
+            </div>
+            <span class="badge neutral mono">3 files</span>
+          </div>
+          <div class="ws-bundle-files-grid">
+            <div class="ws-bundle-file-card">
+              <span class="ws-bundle-file-tag mono">JSON</span>
+              <strong class="mono">manifest.json</strong>
+              <span>Bundle version, skeleton ID &amp; joint names, bridge window settings, seeing-model SHA-256, and label summary.</span>
+            </div>
+            <div class="ws-bundle-file-card">
+              <span class="ws-bundle-file-tag mono">ONNX</span>
+              <strong class="mono">movement_encoder.onnx</strong>
+              <span>The winning judging network exported to ONNX — runs on desktop or phone without Python.</span>
+            </div>
+            <div class="ws-bundle-file-card">
+              <span class="ws-bundle-file-tag mono">ONNX</span>
+              <strong class="mono">&lt;pose_model&gt;.onnx</strong>
+              <span>Copy of the exact seeing-model weights so the app extracts dots with the same model training used.</span>
             </div>
           </div>
         </div>
@@ -9932,6 +11714,7 @@
       }
     }
     const keepTrainDraft = stationId === "trained";
+    if (keepTrainDraft) adrSaveStep7DraftFromDom();
     const savedEpochs = keepTrainDraft ? $("wsTrainEpochs")?.value : undefined;
     const savedForce = keepTrainDraft ? $("wsTrainForcePromote")?.checked : undefined;
     const savedDevice = keepTrainDraft ? $("wsTrainDevice")?.value : undefined;
@@ -10098,12 +11881,19 @@
     const tableBar = (station === "videos" || station === "dots" || station === "splits")
       ? body.querySelector(".ws-table-sticky-head")
       : null;
-    const overviewH = overview ? overview.offsetHeight : 0;
-    const ctrlH = (station === "splits" && ctrl) ? ctrl.offsetHeight : 0;
-    const tableBarH = tableBar ? tableBar.offsetHeight : 0;
-    stage.style.setProperty("--step-overview-h", `${overviewH}px`);
-    stage.style.setProperty("--step-table-bar-top", `${overviewH + ctrlH}px`);
-    stage.style.setProperty("--step-thead-top", `${overviewH + ctrlH + tableBarH}px`);
+    // Use fractional layout heights and overlap stacked sticky bars by 1px so browser
+    // device-pixel rounding can never leave a hairline gap where scrolling rows peek through.
+    const pxHeight = (el) => (el ? el.getBoundingClientRect().height : 0);
+    const overviewH = pxHeight(overview);
+    const ctrlH = station === "splits" ? pxHeight(ctrl) : 0;
+    const tableBarH = pxHeight(tableBar);
+    const overlap = 1;
+    const overviewTop = overviewH > 0 ? Math.max(0, overviewH - overlap) : 0;
+    const tableBarTop = overviewH + ctrlH > 0 ? Math.max(0, overviewH + ctrlH - overlap) : 0;
+    const theadTop = overviewH + ctrlH + tableBarH > 0 ? Math.max(0, overviewH + ctrlH + tableBarH - overlap) : 0;
+    stage.style.setProperty("--step-overview-h", `${overviewTop}px`);
+    stage.style.setProperty("--step-table-bar-top", `${tableBarTop}px`);
+    stage.style.setProperty("--step-thead-top", `${theadTop}px`);
     return { overview, ctrl, tableBar };
   }
 
@@ -10203,6 +11993,9 @@
       }
     }
 
+    adrSyncLineButtons();
+    const adrStepLineWrap = $("adrLineWrapStep");
+    if (adrStepLineWrap) adrStepLineWrap.classList.toggle("hidden", stationId !== "trained");
     renderHandoffPanel(stationId);
     renderStepFeedbackBanner();
     renderTheaterActions(stationId, info, actionsEl);
@@ -10370,11 +12163,22 @@
     switch (action) {
       case "goto-step": {
         const target = el.dataset.step;
+        if (target === "trained" && el.dataset.tab === "runs") {
+          state.step7StageTab = "runs";
+        }
         if (target) selectPipelineStep(target, { followLive: false });
         break;
       }
       case "toggle-takeover": {
-        setStepTakeover(stationId, !isStepTakenOver(stationId));
+        if (el.closest("#stepTakeoverDrawer")) {
+          setStepTakeover(stationId, false);
+          setStepTakeoverDrawerOpen(false);
+        } else if (isStepTakenOver(stationId)) {
+          setStepTakeoverDrawerOpen(true);
+        } else {
+          setStepTakeover(stationId, true);
+          setStepTakeoverDrawerOpen(true);
+        }
         break;
       }
       case "toggle-sticky-controls": {
@@ -10389,6 +12193,7 @@
       }
       case "enable-takeover-focus": {
         setStepTakeover(stationId, true);
+        setStepTakeoverDrawerOpen(true);
         requestAnimationFrame(() => {
           const id = el.dataset.focus;
           if (id) $(id)?.focus();
@@ -10400,17 +12205,17 @@
         break;
       }
       case "toggle-handoff": {
-        state.agentHandoffOpen = !state.agentHandoffOpen;
+        setAgentHandoffDrawerOpen(!state.agentHandoffOpen);
         renderTheater();
         break;
       }
       case "copy-handoff-prompt": {
-        await copyTextToClipboard(getStepMeta(stationId).prompt, "Agent prompt copied — paste it into your AI chat.");
+        await copyTextToClipboard(adrWithHandoffContext(getStepMeta(stationId).prompt, stationId), "Agent prompt copied — paste it into your AI chat.");
         break;
       }
       case "copy-step-prompt":
       case "copy-label-prompt": {
-        await copyTextToClipboard(getStepMeta(stationId === "labels" ? "labels" : stationId).prompt, "Agent labeling prompt copied.");
+        await copyTextToClipboard(adrWithHandoffContext(getStepMeta(stationId === "labels" ? "labels" : stationId).prompt, stationId), "Agent labeling prompt copied.");
         break;
       }
       case "copy-handoff-cli": {
@@ -10476,7 +12281,7 @@
         break;
       }
       case "step2-import-mode": {
-        state.step2ImportMode = el.dataset.mode === "path" ? "path" : "upload";
+        state.step2ImportMode = ["upload", "path", "manifest"].includes(el.dataset.mode) ? el.dataset.mode : "upload";
         renderTheater();
         break;
       }
@@ -10504,6 +12309,15 @@
           setStepFeedback("dots", `Could not extract dots for ${vid}: ${err.message}`, "error");
           showToast(err.message, "error");
         }
+        break;
+      }
+      case "import-dots-json": {
+        $("step3DotsImportInput")?.click();
+        break;
+      }
+      case "import-gold-json": {
+        if (!isStepTakenOver("labels")) setStepTakeover("labels", true);
+        $("step6GoldImportInput")?.click();
         break;
       }
       case "extract-mismatches": {
@@ -10638,41 +12452,26 @@
         break;
       }
       case "train-model": {
-        const ep = $("wsTrainEpochs")?.value || state.settings?.default_train_epochs || 12;
-        const force = Boolean($("wsTrainForcePromote")?.checked);
-        const method = $("ws7TrainMethod")?.value || state.step7Method || "builtin";
-        const rawConfig = ($("ws7MethodConfig")?.value || state.step7MethodConfig || "").trim();
-        const errorEl = $("ws7MethodConfigError");
-        let config = null;
-        state.step7MethodConfigError = "";
-        if (rawConfig) {
-          try {
-            config = JSON.parse(rawConfig);
-            if (!config || typeof config !== "object" || Array.isArray(config)) {
-              throw new Error("Config must be a JSON object.");
-            }
-          } catch (err) {
-            state.step7MethodConfigError = `Invalid config JSON: ${err.message}`;
-            if (errorEl) {
-              errorEl.textContent = state.step7MethodConfigError;
-              errorEl.classList.remove("hidden");
-            }
-            setStepFeedback("trained", state.step7MethodConfigError, "error");
-            break;
-          }
+        const common = adrStep7TrainCommon();
+        if (!common) break;
+        const draft = adrStep7Draft();
+        const strategy = common.strategy;
+        if (strategy === "combine") {
+          await triggerCombineRuns({
+            ...common,
+            strategy: draft.combineStrategy || "distill",
+            parentRunIds: draft.parentRunIds || [],
+          });
+        } else if (strategy === "continue") {
+          await triggerTrainModel({
+            ...common,
+            strategy: "continue",
+            parentRunId: draft.parentRunId || $("ws7ParentRun")?.value || "",
+            parentRunIds: draft.parentRunId ? [draft.parentRunId] : [],
+          });
+        } else {
+          await triggerTrainModel({ ...common, strategy: "from_scratch" });
         }
-        if (errorEl) {
-          errorEl.textContent = "";
-          errorEl.classList.add("hidden");
-        }
-        await triggerTrainModel({
-          epochs: ep,
-          forcePromote: force,
-          method,
-          config,
-          device: $("wsTrainDevice")?.value || state.step7Device || "auto",
-          acknowledgeTestReuse: Boolean($("ws7AckTestReuse")?.checked || state.step7AckTestReuse),
-        });
         break;
       }
       case "accelerator-recheck": {
@@ -10712,6 +12511,10 @@
         await Promise.all([refreshBenchmark(), refreshRuns(), refreshMethods()]);
         renderStepWorkspace();
         showToast("Benchmark scores, methods and run history refreshed.", "ok");
+        break;
+      }
+      case "step7-stage-tab": {
+        setStep7StageTab(el.dataset.tab || "benchmark");
         break;
       }
       case "step7-budget": {
@@ -10847,6 +12650,53 @@
         vid.currentTime = targetMs / 1000;
         break;
       }
+      case "adr-toggle-new-session": {
+        state.adrNewSessionOpen = !state.adrNewSessionOpen;
+        adrRenderSessionPopover();
+        break;
+      }
+      case "adr-toggle-new-line": {
+        state.adrNewLineOpen = !state.adrNewLineOpen;
+        const popId = state.linePopoverOpen === "line-overview" ? "adrLinePopoverOverview" : "adrLinePopoverStep";
+        adrRenderLinePopover(popId);
+        break;
+      }
+      case "adr-manage-line": {
+        const lid = el.dataset.adrManageLine || adrSelectedLineId();
+        state.adrLineManageId = lid;
+        adrClosePopovers();
+        adrSetLineDrawerOpen(true, lid);
+        break;
+      }
+      case "adr-copy-line-handoff": {
+        await adrCopyLineHandoff(el.dataset.adrCopyLineHandoff || adrSelectedLineId());
+        break;
+      }
+      case "adr-line-archive": {
+        const lid = el.dataset.adrLineArchive || "";
+        if (lid) {
+          try { await adrPatchLine(lid, { status: "archived" }); showToast("Experiment line archived.", "ok"); }
+          catch (err) { showToast(`Could not archive line: ${err.message}`, "error"); }
+        }
+        break;
+      }
+      case "adr-line-restore": {
+        const lid = el.dataset.adrLineRestore || "";
+        if (lid) {
+          try { await adrPatchLine(lid, { status: "active" }); showToast("Experiment line restored.", "ok"); }
+          catch (err) { showToast(`Could not restore line: ${err.message}`, "error"); }
+        }
+        break;
+      }
+      case "adr-line-delete": {
+        const lid = el.dataset.adrLineDelete || "";
+        if (!lid) break;
+        confirmTwoStep(`adr-line-delete:${lid}`, el, "Confirm delete?", async () => {
+          try { await adrDeleteLine(lid); showToast("Experiment line deleted.", "ok"); }
+          catch (err) { showToast(`Could not delete line: ${err.message}`, "error"); }
+        });
+        break;
+      }
       case "open-testing": {
         if (!state.bundleLoaded) break;
         const eng = $("testEngine");
@@ -10887,9 +12737,112 @@
       return;
     }
     if (id === "wsTrainOptionsForm") {
-      const ep = $("wsTrainEpochs")?.value || state.settings?.default_train_epochs || 12;
-      const force = Boolean($("wsTrainForcePromote")?.checked);
-      await triggerTrainModel({ epochs: ep, forcePromote: force, device: $("wsTrainDevice")?.value || state.step7Device || "auto" });
+      const common = adrStep7TrainCommon();
+      if (!common) return;
+      const draft = adrStep7Draft();
+      if (common.strategy === "combine") {
+        await triggerCombineRuns({ ...common, strategy: draft.combineStrategy || "distill", parentRunIds: draft.parentRunIds || [] });
+      } else if (common.strategy === "continue") {
+        await triggerTrainModel({ ...common, strategy: "continue", parentRunId: draft.parentRunId || $("ws7ParentRun")?.value || "", parentRunIds: draft.parentRunId ? [draft.parentRunId] : [] });
+      } else {
+        await triggerTrainModel({ ...common, strategy: "from_scratch" });
+      }
+      return;
+    }
+    if (id === "adrNewSessionForm") {
+      const title = $("adrNewSessionTitle")?.value.trim() || "";
+      if (!title) { showToast("Enter a title for the new Training session.", "error"); return; }
+      try { await adrCreateSession(title); } catch (err) { showToast(`Could not create session: ${err.message}`, "error"); }
+      return;
+    }
+    if (form.dataset.adrSessionRenameForm) {
+      const sid = form.dataset.adrSessionRenameForm;
+      const title = $("adrSessionRenameTitle")?.value.trim() || "";
+      if (!title) return;
+      try {
+        await adrPatchSession(sid, { title });
+        state.adrSessionRenameId = null;
+        adrRenderSessionPopover();
+        adrRenderSessionButton();
+        showToast("Training session renamed.", "ok");
+      } catch (err) { showToast(`Could not rename session: ${err.message}`, "error"); }
+      return;
+    }
+    if (id === "adrNewLineForm") {
+      const baseRunIds = [...form.querySelectorAll("input[name='adrNewLineBase']:checked")].map((el) => el.value);
+      const draft = {
+        title: $("adrNewLineTitle")?.value.trim() || "",
+        goal: $("adrNewLineGoal")?.value.trim() || "",
+        baseRunIds,
+        dataMode: $("adrNewLineDataMode")?.value === "pinned" ? "pinned" : "follow_session",
+        rationale: $("adrNewLineRationale")?.value.trim() || "",
+      };
+      if (!draft.title) { showToast("Enter a title for the new experiment line.", "error"); $("adrNewLineTitle")?.focus(); return; }
+      state.adrNewLineDraft = draft;
+      try { await adrCreateLine(draft); } catch (err) { showToast(`Could not create line: ${err.message}`, "error"); }
+      return;
+    }
+    if (id === "adrLineEditForm") {
+      const lid = state.lineDrawerLineId || adrSelectedLineId();
+      const outcomeVal = $("adrLineOutcome")?.value || "";
+      const patch = {
+        goal: $("adrLineGoal")?.value || "",
+        status: $("adrLineStatus")?.value || "active",
+        working_brief: $("adrLineBriefSummary")?.value || "",
+        next_action: $("adrLineBriefNext")?.value || "",
+        ...(outcomeVal ? { outcome: outcomeVal } : { clear_outcome: true }),
+      };
+      try {
+        await adrPatchLine(lid, patch);
+        showToast("Experiment line saved.", "ok");
+      } catch (err) { showToast(`Could not save line: ${err.message}`, "error"); }
+      return;
+    }
+    if (id === "adrLineDecisionForm") {
+      const lid = state.lineDrawerLineId || adrSelectedLineId();
+      const rationale = $("adrLineDecisionRationale")?.value.trim() || "";
+      if (!rationale) return;
+      try {
+        await adrAppendDecision(lid, rationale);
+        showToast("Decision recorded.", "ok");
+      } catch (err) { showToast(`Could not record decision: ${err.message}`, "error"); }
+      return;
+    }
+    if (id === "wsDatasetManifestForm") {
+      if (state.importSubmitting) return;
+      const manifestPath = $("wsImpManifestPath")?.value.trim() || "";
+      if (!manifestPath) {
+        setStepFeedback("videos", "Enter a dataset manifest path before importing.", "error");
+        $("wsImpManifestPath")?.focus();
+        return;
+      }
+      state.importSubmitting = true;
+      const btn = $("wsImportSubmitBtn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Importing…";
+      }
+      try {
+        const body = {
+          manifest_path: manifestPath,
+          skip_missing: Boolean($("wsImpSkipMissing")?.checked),
+        };
+        const res = await api("/api/datasets/import", { method: "POST", body: JSON.stringify(body) });
+        state.step2ImportOpen = false;
+        const count = res?.imported?.length ?? res?.videos?.length ?? res?.count ?? null;
+        setStepFeedback("videos", `Dataset manifest imported${count != null ? ` (${count} clip${count === 1 ? "" : "s"})` : ""}.`, "ok");
+        await refreshIndex();
+        fetchPipelineStatus();
+        fetchAgentLog();
+      } catch (err) {
+        setStepFeedback("videos", `Could not import manifest: ${err.message}`, "error");
+      } finally {
+        state.importSubmitting = false;
+        if (btn && document.body.contains(btn)) {
+          btn.disabled = false;
+          btn.textContent = "Import Dataset Manifest";
+        }
+      }
       return;
     }
     if (id === "wsVideoUploadForm" || id === "wsVideoPathForm") {
@@ -11001,6 +12954,12 @@
         if (exercise_id) body.exercise_id = exercise_id;
         const tags = parseTagList($("wsAlTags")?.value);
         if (tags.length) body.tags = tags;
+        const baseUrl = String($("wsAlBaseUrl")?.value || "").trim();
+        if (baseUrl) body.base_url = baseUrl;
+        const maxRetries = $("wsAlMaxRetries")?.value;
+        if (maxRetries !== "" && maxRetries != null) body.max_retries = Math.max(0, Math.round(Number(maxRetries)));
+        const delayMs = $("wsAlDelayMs")?.value;
+        if (delayMs !== "" && delayMs != null) body.delay_ms = Math.max(0, Math.round(Number(delayMs)));
         const res = await api("/api/jobs/autolabel", { method: "POST", body: JSON.stringify(body) });
         watchJob(res.job_id, "autolabel", "labels");
         state.step6AutolabelOpen = false;
@@ -11100,8 +13059,67 @@
       }
       if (e.target.closest("#btnTrCopyPrompt")) {
         e.preventDefault();
-        copyTextToClipboard($("trPromptText")?.textContent || buildFullPipelinePrompt(), "Agent prompt copied — paste it into your AI chat.");
+        copyTextToClipboard($("trPromptText")?.textContent || adrWithHandoffContext(buildFullPipelinePrompt(), "pipeline"), "Agent prompt copied — paste it into your AI chat.");
         return;
+      }
+      // ADR-038 popovers/drawer (Training panel): intercept before generic ws-action handling.
+      const adrToggle = e.target.closest("[data-adr-pop-toggle]");
+      if (adrToggle && root.contains(adrToggle)) {
+        e.preventDefault();
+        adrSaveStep7DraftFromDom();
+        adrTogglePopover(adrToggle.dataset.adrPopToggle);
+        return;
+      }
+      const adrSessionSelect = e.target.closest("[data-adr-session-select]");
+      if (adrSessionSelect && root.contains(adrSessionSelect)) {
+        e.preventDefault();
+        showToast("This browser stays connected to the current session. Open another session via `motions sessions open <id>` (see the create result / session context) — switching never interrupts active jobs.", "info");
+        return;
+      }
+      const adrSessionRename = e.target.closest("[data-adr-session-rename]");
+      if (adrSessionRename && root.contains(adrSessionRename)) {
+        e.preventDefault();
+        state.adrSessionRenameId = state.adrSessionRenameId === adrSessionRename.dataset.adrSessionRename ? null : adrSessionRename.dataset.adrSessionRename;
+        adrRenderSessionPopover();
+        return;
+      }
+      const adrSessionArchive = e.target.closest("[data-adr-session-archive]");
+      if (adrSessionArchive && root.contains(adrSessionArchive)) {
+        e.preventDefault();
+        const sid2 = adrSessionArchive.dataset.adrSessionArchive;
+        const st2 = adrSessionArchive.dataset.adrSessionStatus || "archived";
+        adrPatchSession(sid2, { status: st2 }).then(() => showToast(st2 === "archived" ? "Training session archived." : "Training session restored.", "ok")).catch((err) => showToast(`Could not update session: ${err.message}`, "error"));
+        return;
+      }
+      const adrToggleNewSession = e.target.closest("[data-adr-toggle-new-session]");
+      if (adrToggleNewSession) { e.preventDefault(); state.adrNewSessionOpen = !state.adrNewSessionOpen; adrRenderSessionPopover(); return; }
+      const adrToggleNewLine = e.target.closest("[data-adr-toggle-new-line]");
+      if (adrToggleNewLine) { e.preventDefault(); state.adrNewLineOpen = !state.adrNewLineOpen; adrRenderLinePopover(state.linePopoverOpen === "line-overview" ? "adrLinePopoverOverview" : "adrLinePopoverStep"); return; }
+      const adrManageLine = e.target.closest("[data-adr-manage-line]");
+      if (adrManageLine && root.contains(adrManageLine)) {
+        e.preventDefault();
+        const lid3 = adrManageLine.dataset.adrManageLine || adrSelectedLineId();
+        adrClosePopovers();
+        adrSetLineDrawerOpen(true, lid3);
+        return;
+      }
+      const adrLineSelect = e.target.closest("[data-adr-line-select]");
+      if (adrLineSelect && root.contains(adrLineSelect)) {
+        e.preventDefault();
+        adrSelectLine(adrLineSelect.dataset.adrLineSelect);
+        return;
+      }
+      const adrStrategyBtn = e.target.closest("[data-adr-strategy]");
+      if (adrStrategyBtn && root.contains(adrStrategyBtn)) {
+        e.preventDefault();
+        adrSaveStep7DraftFromDom();
+        adrStep7Draft().strategy = adrStrategyBtn.dataset.adrStrategy;
+        adrSyncStep7StrategyUi();
+        return;
+      }
+      const adrInPopover = e.target.closest(".adr-popover");
+      if (!adrInPopover && (state.sessionPopoverOpen || state.linePopoverOpen)) {
+        if (!e.target.closest("[data-adr-pop-toggle]")) adrClosePopovers();
       }
       if (e.target.closest("#trAgentStatusBtn")) {
         e.preventDefault();
@@ -11109,6 +13127,30 @@
           state.showTechDetails = true;
           applyTechDetailsToggle();
         }
+        return;
+      }
+      const adrCopyHandoff = e.target.closest("[data-adr-copy-line-handoff]");
+      if (adrCopyHandoff && root.contains(adrCopyHandoff)) { e.preventDefault(); adrCopyLineHandoff(adrCopyHandoff.dataset.adrCopyLineHandoff); return; }
+      const adrLineArchive = e.target.closest("[data-adr-line-archive]");
+      if (adrLineArchive && root.contains(adrLineArchive)) {
+        e.preventDefault();
+        adrPatchLine(adrLineArchive.dataset.adrLineArchive, { status: "archived" }).then(() => showToast("Experiment line archived.", "ok")).catch((err) => showToast(`Could not archive line: ${err.message}`, "error"));
+        return;
+      }
+      const adrLineRestore = e.target.closest("[data-adr-line-restore]");
+      if (adrLineRestore && root.contains(adrLineRestore)) {
+        e.preventDefault();
+        adrPatchLine(adrLineRestore.dataset.adrLineRestore, { status: "active" }).then(() => showToast("Experiment line restored.", "ok")).catch((err) => showToast(`Could not restore line: ${err.message}`, "error"));
+        return;
+      }
+      const adrLineDelete = e.target.closest("[data-adr-line-delete]");
+      if (adrLineDelete && root.contains(adrLineDelete)) {
+        e.preventDefault();
+        const lidDel = adrLineDelete.dataset.adrLineDelete;
+        confirmTwoStep(`adr-line-delete:${lidDel}`, adrLineDelete, "Confirm delete?", async () => {
+          try { await adrDeleteLine(lidDel); showToast("Experiment line deleted.", "ok"); }
+          catch (err) { showToast(`Could not delete line: ${err.message}`, "error"); }
+        });
         return;
       }
       const actionEl = e.target.closest("[data-ws-action]");
@@ -11128,6 +13170,24 @@
     });
 
     root.addEventListener("keydown", (e) => {
+      const stageTab = e.target.closest(".ws7-stage-tab");
+      if (stageTab && root.contains(stageTab)) {
+        const tabs = Array.from(stageTab.closest(".ws7-stage-tabs").querySelectorAll(".ws7-stage-tab"));
+        const idx = tabs.indexOf(stageTab);
+        if (idx < 0 || tabs.length === 0) return;
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          const nextBtn = tabs[nextIdx];
+          setStep7StageTab(nextBtn.dataset.tab || "benchmark");
+          nextBtn.focus();
+        }
+        return;
+      }
       const tabBar = e.target.closest("#trainingTabBar");
       if (!tabBar || !root.contains(tabBar)) return;
       const tabs = Array.from(tabBar.querySelectorAll("[data-tr-tab]"));
@@ -11147,7 +13207,7 @@
     });
 
     root.addEventListener("submit", (e) => {
-      if (e.target && e.target.id) {
+      if (e.target && (e.target.id || e.target.dataset.adrSessionRenameForm)) {
         e.preventDefault();
         handleWorkspaceSubmit(e.target);
       }
@@ -11156,7 +13216,12 @@
     root.addEventListener("input", (e) => {
       if (e.target?.id === "ws7MethodConfig") {
         state.step7MethodConfig = e.target.value || "";
+        adrStep7Draft().methodConfig = e.target.value || "";
       }
+      if (e.target?.id === "ws7Rationale" || e.target?.id === "ws7Rationale2") {
+        adrStep7Draft().rationale = e.target.value || "";
+      }
+      if (e.target?.id === "adrNewSessionTitle") state.adrNewSessionTitle = e.target.value || "";
     });
 
     root.addEventListener("change", (e) => {
@@ -11197,23 +13262,48 @@
       }
       if (el.id === "ws7TrainMethod") {
         state.step7Method = el.value || "builtin";
-        renderStepWorkspace();
+        adrStep7Draft().method = el.value || "builtin";
         return;
       }
       if (el.id === "ws7MethodConfig") {
         state.step7MethodConfig = el.value || "";
+        adrStep7Draft().methodConfig = el.value || "";
         return;
       }
       if (el.id === "ws7AckTestReuse") {
         state.step7AckTestReuse = Boolean(el.checked);
+        adrStep7Draft().acknowledgeTestReuse = Boolean(el.checked);
         return;
       }
       if (el.id === "wsTrainForcePromote") {
+        adrStep7Draft().forcePromote = Boolean(el.checked);
         syncStep7ForceNote();
         return;
       }
       if (el.id === "wsTrainDevice") {
         state.step7Device = ["auto", "cpu", "cuda", "mps"].includes(el.value) ? el.value : "auto";
+        adrStep7Draft().device = state.step7Device;
+        return;
+      }
+      if (el.id === "ws7ParentRun") {
+        adrStep7Draft().parentRunId = el.value || "";
+        adrSyncStep7StrategyUi();
+        return;
+      }
+      if (el.id === "ws7CombineStrategy") {
+        adrStep7Draft().combineStrategy = el.value || "distill";
+        adrSyncStep7StrategyUi();
+        return;
+      }
+      if (el.id === "ws7RunLineFilter") {
+        state.step7RunLineFilter = el.value || "all";
+        renderStepWorkspace();
+        return;
+      }
+      if (el.name === "ws7ParentRuns") {
+        const draft = adrStep7Draft();
+        draft.parentRunIds = [...document.querySelectorAll("#wsTrainOptionsForm input[name='ws7ParentRuns']:checked")].map((c) => c.value);
+        adrSyncStep7StrategyUi();
         return;
       }
       if (el.id === "wsRepVideoScope") {
@@ -11277,6 +13367,7 @@
       if (!el) return;
       if (el.id === "wsTrainEpochs") {
         syncStep7EpochPresets(Number(el.value));
+        adrStep7Draft().epochs = el.value || "";
       }
     });
 
@@ -11342,7 +13433,7 @@
     applyTrainingManualLock();
   });
   $("btnCopyPipelinePrompt")?.addEventListener("click", () => {
-    copyTextToClipboard(buildFullPipelinePrompt(), "Full pipeline prompt copied — paste into your AI agent.");
+    copyTextToClipboard(adrWithHandoffContext(buildFullPipelinePrompt(), "pipeline"), "Full pipeline prompt copied — paste into your AI agent.");
   });
   $("btnConnectAgentSettings")?.addEventListener("click", () => {
     setActiveTab("settings");
@@ -11550,14 +13641,16 @@
     if (sumEl) {
       const pct = Math.round(Math.max(0, Math.min(1, Number(job.progress) || 0)) * 100);
       const label = (job.kind || "job").replaceAll("_", " ");
+      const isTrainKind = job.kind === "train_benchmark" || job.kind === "combine_runs";
+      const ctxTag = isTrainKind ? ` · ${adrConnectedSessionTitle()} · Line ${adrLineTitle(adrSelectedLineId())}` : "";
       if (isRunning) {
-        sumEl.textContent = `${label} — ${pct}%`;
+        sumEl.textContent = `${label} — ${pct}%${ctxTag}`;
       } else if (job.status === "succeeded") {
-        sumEl.textContent = `Last job finished: ${label}.`;
+        sumEl.textContent = `Last job finished: ${label}${ctxTag}.`;
       } else if (job.status === "cancelled") {
-        sumEl.textContent = `Last job cancelled: ${label}.`;
+        sumEl.textContent = `Last job cancelled: ${label}${ctxTag}.`;
       } else {
-        sumEl.textContent = `Last job failed: ${label}. Click Logs to inspect details.`;
+        sumEl.textContent = `Last job failed: ${label}${ctxTag}. Click Logs to inspect details.`;
       }
     }
     if (badge) {
@@ -12004,13 +14097,16 @@
 
   async function fetchPipelineStatus() {
     const btn = $("btnRefreshPipelineStatus");
+    const requestedLineId = adrSelectedLineId();
     try {
-      const data = await api("/api/pipeline/status");
+      const data = await api(`/api/pipeline/status?line_id=${encodeURIComponent(requestedLineId)}`);
+      if (requestedLineId !== adrSelectedLineId()) return;
       state.pipelineStatus = data;
       if (data?.test_budget) state.testBudget = data.test_budget;
       renderPipelineStatus();
       updateWorkflowState();
     } catch (err) {
+      if (requestedLineId !== adrSelectedLineId()) return;
       state.pipelineStatus = null;
       const list = $("pipelineStepsList");
       if (list) {
@@ -13098,6 +15194,11 @@
               <label for="resolveNotes">Human decision note (optional)</label>
               <input type="text" id="resolveNotes" placeholder="Why this decision is made" />
             </div>
+            <div class="field field-full">
+              <label for="resolveFaultVerdicts">Per-fault verdicts JSON (optional, same as CLI/TUI/MCP)</label>
+              <textarea id="resolveFaultVerdicts" rows="3" class="mono" spellcheck="false" placeholder='[{"fault_id":"knee_valgus","verdict":"no","confidence":1.0}]'>${escapeHtml(label.fault_verdicts?.length ? JSON.stringify(label.fault_verdicts, null, 2) : "")}</textarea>
+              <p class="field-help">Leave blank to keep existing fault votes; supply an array to set per-fault Yes/No/can't tell verdicts for the exercise rubric.</p>
+            </div>
           </div>
           <div class="action-row">
             <button type="button" id="btnResolveLabel" class="btn btn-primary btn-sm" ${!state.resolvingLabel ? "" : "disabled"}>${btnLabel}</button>
@@ -13161,6 +15262,17 @@
     const overall = $("resolveOverall")?.value || "good";
     const status = $("resolveStatus")?.value || "accepted";
     const notes = $("resolveNotes")?.value.trim() || "";
+    const verdictsRaw = ($("resolveFaultVerdicts")?.value || "").trim();
+    let faultVerdicts = null;
+    if (verdictsRaw) {
+      try {
+        faultVerdicts = JSON.parse(verdictsRaw);
+        if (!Array.isArray(faultVerdicts)) throw new Error("must be a JSON array");
+      } catch (err) {
+        showInlineBanner("resolveError", `Invalid per-fault verdicts JSON: ${err.message}`, "error");
+        return;
+      }
+    }
     const btn = $("btnResolveLabel");
     const origText = btn?.textContent || "Save Verdict";
     showInlineBanner("resolveError", "");
@@ -13170,9 +15282,11 @@
       btn.textContent = "Saving…";
     }
     try {
+      const body = { overall, status, notes };
+      if (faultVerdicts) body.fault_verdicts = faultVerdicts;
       await api(`/api/labels/${encodeURIComponent(label.label_id)}/resolve`, {
         method: "POST",
-        body: JSON.stringify({ overall, status, notes }),
+        body: JSON.stringify(body),
       });
       showToast(`Label resolved as ${status}.`, "ok");
       await refreshLabelMonitor();
@@ -13520,6 +15634,10 @@
   refreshBenchmark();
   refreshRuns();
   refreshMethods();
+  adrRenderSessionButton();
+  adrSyncLineButtons();
+  adrFetchSessions();
+  adrFetchLines().then(() => adrSyncLineButtons());
   loadSettings();
   fetchPipelineStatus();
   fetchAgentLog();

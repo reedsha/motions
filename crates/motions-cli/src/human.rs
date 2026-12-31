@@ -8,7 +8,12 @@ use serde_json::Value;
 use crate::ExitClass;
 
 /// Formats a command result for human readers.
-pub fn format_human(command_hint: &str, class: ExitClass, value: &Value, use_color: bool) -> String {
+pub fn format_human(
+    command_hint: &str,
+    class: ExitClass,
+    value: &Value,
+    use_color: bool,
+) -> String {
     if class != ExitClass::Success {
         return format_error(value, use_color);
     }
@@ -25,9 +30,19 @@ pub fn format_human(command_hint: &str, class: ExitClass, value: &Value, use_col
         "models catalog" => format_catalog(value, &c),
         "jobs list" => format_jobs_list(value, &c),
         "jobs get" | "extract" | "reps propose" | "train" | "models download"
-        | "label autolabel" | "testing extract" | "setup python" | "dots import" => {
-            format_job_or_started(value, &c)
+        | "label autolabel" | "testing extract" | "setup python" | "dots import"
+        | "runs combine" => format_job_or_started(value, &c),
+        "sessions list" => format_sessions_list(value, &c),
+        "sessions get" | "sessions create" | "sessions update" => {
+            format_session_card(value, &c, command_hint)
         }
+        "sessions context" => format_session_context(value, &c),
+        "sessions open" => format_session_open(value, &c),
+        "lines list" => format_lines_list(value, &c),
+        "lines get" | "lines create" | "lines update" | "lines delete" => {
+            format_line_card(value, &c, command_hint)
+        }
+        "lines context" => format_line_context(value, &c),
         "runs list" => format_runs_list(value, &c),
         "runs evaluate" => format_runs_evaluate(value, &c),
         "methods list" => format_methods_list(value, &c),
@@ -138,9 +153,18 @@ fn format_status(v: &Value, c: &Palette) -> String {
         .unwrap_or(0);
     let total = steps.map(Vec::len).unwrap_or(0);
     let run_suffix = if let Some(run) = v.get("run") {
-        let num = run.get("current_number").and_then(Value::as_u64).unwrap_or(1);
-        let id = run.get("current_id").and_then(Value::as_str).unwrap_or("run_0001");
-        let phase = run.get("phase").and_then(Value::as_str).unwrap_or("in_progress");
+        let num = run
+            .get("current_number")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let id = run
+            .get("current_id")
+            .and_then(Value::as_str)
+            .unwrap_or("run_0001");
+        let phase = run
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("in_progress");
         let live = run
             .get("active_run_id")
             .and_then(Value::as_str)
@@ -154,10 +178,62 @@ fn format_status(v: &Value, c: &Palette) -> String {
         "{}{run_suffix}  ({done_count}/{total} steps)",
         c.bold("motions Pipeline Status")
     ));
+    // ADR-038: connected Training session / scoped experiment line (when present).
+    let session_line = v
+        .get("training_session")
+        .or_else(|| v.get("session"))
+        .and_then(|s| {
+            let id = s.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let title = s.get("title").and_then(Value::as_str).unwrap_or("");
+            match (id, title) {
+                ("", "") => None,
+                (i, "") => Some(i.to_string()),
+                ("", t) => Some(t.to_string()),
+                (i, t) => Some(format!("{i} ({t})")),
+            }
+        })
+        .or_else(|| {
+            v.get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    if let Some(sl) = session_line.filter(|s| !s.trim().is_empty()) {
+        out.push(format!("  Training session: {sl}"));
+    }
+    let experiment_line = v
+        .get("experiment_line")
+        .or_else(|| v.get("line"))
+        .and_then(|s| {
+            let id = s.get("line_id").and_then(Value::as_str).unwrap_or("");
+            let title = s.get("title").and_then(Value::as_str).unwrap_or("");
+            match (id, title) {
+                ("", "") => None,
+                (i, "") => Some(i.to_string()),
+                ("", t) => Some(t.to_string()),
+                (i, t) => Some(format!("{i} ({t})")),
+            }
+        })
+        .or_else(|| v.get("line_id").and_then(Value::as_str).map(str::to_string));
+    if let Some(el) = experiment_line.filter(|s| !s.trim().is_empty()) {
+        out.push(format!("  Experiment line:  {el}"));
+    }
     let acc = v
         .get("accelerator")
         .or_else(|| v.get("environment").and_then(|e| e.get("accelerator")));
     push_accelerator_lines(&mut out, acc, None, c);
+    if let Some(budget) = v.get("test_budget") {
+        out.push(format!(
+            "  Locked-test budget: {} / {}",
+            str_field(budget, "used"),
+            str_field(budget, "limit")
+        ));
+    }
+    if let Some(locked) = v.get("test_split_locked").and_then(Value::as_bool) {
+        out.push(format!(
+            "  Test split locked:  {}",
+            if locked { "yes" } else { "no" }
+        ));
+    }
     if let Some(reasons) = v
         .get("run")
         .and_then(|r| r.get("change_reasons"))
@@ -166,15 +242,28 @@ fn format_status(v: &Value, c: &Palette) -> String {
     {
         let joined: Vec<&str> = reasons.iter().filter_map(Value::as_str).collect();
         if !joined.is_empty() {
-            out.push(format!("  {} {}", c.dim("Changes:"), c.dim(&joined.join(", "))));
+            out.push(format!(
+                "  {} {}",
+                c.dim("Changes:"),
+                c.dim(&joined.join(", "))
+            ));
         }
     }
     if let Some(arr) = steps {
         for step in arr {
             let done = step.get("done").and_then(Value::as_bool).unwrap_or(false);
             let run_state = step.get("run_state").and_then(Value::as_str);
-            let title = step.get("label").or_else(|| step.get("title")).or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("-");
-            let detail = step.get("summary").or_else(|| step.get("detail")).and_then(Value::as_str).unwrap_or("");
+            let title = step
+                .get("label")
+                .or_else(|| step.get("title"))
+                .or_else(|| step.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let detail = step
+                .get("summary")
+                .or_else(|| step.get("detail"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let mark = match run_state {
                 Some("working") => c.amber("[~]"),
                 Some("done") => c.green("[x]"),
@@ -200,7 +289,9 @@ fn format_status(v: &Value, c: &Palette) -> String {
     {
         out.push(String::new());
         out.push(c.bold("Dataset by Exercise & Split:").to_string());
-        let headers = ["EXERCISE", "SPLIT", "PEOPLE", "CLIPS", "DOTS", "REPS", "ACC/GOLD", "DISPUTED"];
+        let headers = [
+            "EXERCISE", "SPLIT", "PEOPLE", "CLIPS", "DOTS", "REPS", "ACC/GOLD", "DISPUTED",
+        ];
         let mut owned: Vec<Vec<String>> = Vec::new();
         for (ex, splits_val) in by_ex {
             if let Some(splits_map) = splits_val.as_object() {
@@ -227,7 +318,11 @@ fn format_status(v: &Value, c: &Palette) -> String {
         }
     }
     if let Some(next) = v.get("next_action") {
-        let cmd = next.get("cli").or_else(|| next.get("command")).and_then(Value::as_str).unwrap_or("");
+        let cmd = next
+            .get("cli")
+            .or_else(|| next.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let reason = next
             .get("reason")
             .or_else(|| next.get("explanation"))
@@ -242,6 +337,9 @@ fn format_status(v: &Value, c: &Palette) -> String {
             if !cmd.is_empty() {
                 out.push(format!("  $ {cmd}"));
             }
+            if let Some(mcp_tool) = next.get("mcp_tool").and_then(Value::as_str) {
+                out.push(format!("  MCP: {mcp_tool}"));
+            }
         }
     }
     out.join("\n")
@@ -249,34 +347,64 @@ fn format_status(v: &Value, c: &Palette) -> String {
 
 fn format_health(v: &Value, c: &Palette) -> String {
     let mut out = vec![c.bold("motions Server Health")];
-    let ver = v.get("version").and_then(Value::as_str).unwrap_or("unknown");
+    let ver = v
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
     let pid = v.get("pid").map(as_cell).unwrap_or_else(|| "-".into());
-    let bundle_ok = v.get("bundle_loaded").and_then(Value::as_bool).unwrap_or(false);
-    let model = v.get("active_pose_model_id").and_then(Value::as_str).unwrap_or("none");
-    let locked = v.get("test_split_locked").and_then(Value::as_bool).unwrap_or(false);
+    let bundle_ok = v
+        .get("bundle_loaded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let model = v
+        .get("active_pose_model_id")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let locked = v
+        .get("test_split_locked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     out.push(format!("  Version:       {ver} (pid {pid})"));
-    out.push(format!(
-        "  Seeing model:  {model}"
-    ));
+    out.push(format!("  Seeing model:  {model}"));
     out.push(format!(
         "  Bundle loaded: {}",
-        if bundle_ok { c.green("yes") } else { c.yellow("no") }
+        if bundle_ok {
+            c.green("yes")
+        } else {
+            c.yellow("no")
+        }
     ));
     out.push(format!(
         "  Test locked:   {}",
         if locked { c.amber("yes") } else { c.dim("no") }
     ));
     if let Some(env) = v.get("environment") {
-        let ff = env.get("ffmpeg_available").and_then(Value::as_bool).unwrap_or(false);
-        let fp = env.get("ffprobe_available").and_then(Value::as_bool).unwrap_or(ff);
-        let py = env.get("python_training_ready").and_then(Value::as_bool).unwrap_or(false);
+        let ff = env
+            .get("ffmpeg_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let fp = env
+            .get("ffprobe_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(ff);
+        let py = env
+            .get("python_training_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let ui = env.get("ui_source").and_then(Value::as_str).unwrap_or("-");
-        let mcp = env.get("mcp_http_url").and_then(Value::as_str).unwrap_or("-");
+        let mcp = env
+            .get("mcp_http_url")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
         out.push(format!(
             "  Environment:   ffmpeg={}  ffprobe={}  python={}  ui={ui}",
             if ff { c.green("ok") } else { c.red("missing") },
             if fp { c.green("ok") } else { c.red("missing") },
-            if py { c.green("ok") } else { c.yellow("missing") }
+            if py {
+                c.green("ok")
+            } else {
+                c.yellow("missing")
+            }
         ));
         if !py && let Some(issue) = env.get("python_issue").and_then(Value::as_str) {
             out.push(format!("  Python issue:  {}", c.yellow(issue)));
@@ -322,7 +450,10 @@ fn push_accelerator_lines(
         };
         out.push(format!("  Accelerator:   {painted}"));
         if state != "usable"
-            && let Some(detail) = a.get("detail").and_then(Value::as_str).filter(|s| !s.is_empty())
+            && let Some(detail) = a
+                .get("detail")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
         {
             out.push(format!("  Accel detail:  {}", c.yellow(detail)));
         }
@@ -342,7 +473,8 @@ fn push_accelerator_lines(
                     .get("cuda_channel")
                     .and_then(Value::as_str)
                     .unwrap_or("auto");
-                let mut hint = format!("motions setup python --cuda {cuda} --cuda-channel {channel}");
+                let mut hint =
+                    format!("motions setup python --cuda {cuda} --cuda-channel {channel}");
                 if fix.get("recreate").and_then(Value::as_bool) == Some(true) {
                     hint.push_str(" --recreate");
                 }
@@ -362,7 +494,10 @@ fn push_accelerator_lines(
     if let Some(env) = legacy_env
         && let Some(gpu) = env.get("gpu_name").and_then(Value::as_str)
     {
-        let gpu_ok = env.get("gpu_available").and_then(Value::as_bool).unwrap_or(false);
+        let gpu_ok = env
+            .get("gpu_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let label = if gpu_ok {
             format!("{gpu} (ready)")
         } else {
@@ -377,7 +512,10 @@ fn format_accelerator_check(v: &Value, c: &Palette) -> String {
     let acc = v.get("accelerator");
     push_accelerator_lines(&mut out, acc, v.get("environment"), c);
     if let Some(a) = acc.filter(|a| a.is_object()) {
-        let selftest = a.get("selftest").and_then(Value::as_str).unwrap_or("not_run");
+        let selftest = a
+            .get("selftest")
+            .and_then(Value::as_str)
+            .unwrap_or("not_run");
         let st_text = match selftest {
             "pass" => c.green("pass"),
             "fail" => c.red("fail"),
@@ -393,7 +531,10 @@ fn format_accelerator_check(v: &Value, c: &Palette) -> String {
         }
         out.push(line);
         let torch = a.get("torch_version").and_then(Value::as_str).unwrap_or("");
-        let build = a.get("torch_cuda_build").and_then(Value::as_str).unwrap_or("");
+        let build = a
+            .get("torch_cuda_build")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !torch.is_empty() || !build.is_empty() {
             let mut bits = Vec::new();
             if !torch.is_empty() {
@@ -419,7 +560,10 @@ fn format_videos(v: &Value, c: &Palette, testing: bool) -> String {
     let rows = extract_array(v, "videos");
     if rows.is_empty() {
         return if testing {
-            c.dim("No testing clips in sandbox. Add one with: motions testing import --path <video>").to_string()
+            c.dim(
+                "No testing clips in sandbox. Add one with: motions testing import --path <video>",
+            )
+            .to_string()
         } else {
             c.dim("No training videos imported yet. Add one with: motions videos import --path <video> --person-id p1 --exercise-id squat").to_string()
         };
@@ -431,7 +575,11 @@ fn format_videos(v: &Value, c: &Palette, testing: bool) -> String {
             .iter()
             .map(|r| {
                 let dur_ms = r.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
-                let dots = if r.get("dot_table_path").and_then(Value::as_str).is_some() { "yes" } else { "no" };
+                let dots = if r.get("dot_table_path").and_then(Value::as_str).is_some() {
+                    "yes"
+                } else {
+                    "no"
+                };
                 vec![
                     str_field(r, "video_id"),
                     str_field(r, "filename"),
@@ -443,11 +591,17 @@ fn format_videos(v: &Value, c: &Palette, testing: bool) -> String {
             .collect();
         return render_table(&table[0], &owned, c, envelope_note(v));
     }
-    table.push(vec!["ID", "FILE", "PERSON", "EXERCISE", "SPLIT", "DOTS", "LICENCE"]);
+    table.push(vec![
+        "ID", "FILE", "PERSON", "EXERCISE", "SPLIT", "DOTS", "LICENCE",
+    ]);
     let owned: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
-            let dots = if r.get("dot_table_path").and_then(Value::as_str).is_some() { "yes" } else { "no" };
+            let dots = if r.get("dot_table_path").and_then(Value::as_str).is_some() {
+                "yes"
+            } else {
+                "no"
+            };
             vec![
                 str_field(r, "video_id"),
                 truncate(&str_field(r, "filename"), 28),
@@ -470,12 +624,29 @@ fn format_testing_eval(v: &Value, c: &Palette) -> String {
         .map(|x| format!("{x:.2}"))
         .unwrap_or_else(|| "--".to_string());
     out.push(format!("  Clip:              {}", str_field(v, "video_id")));
-    out.push(format!("  Exercise / Engine: {} / {}", str_field(v, "exercise_id"), str_field(v, "engine")));
-    out.push(format!("  Frames / Windows:  {} / {}", str_field(v, "total_frames"), str_field(v, "evaluated_windows")));
-    out.push(format!("  Reps counted:      {}", str_field(v, "rep_count")));
+    out.push(format!(
+        "  Exercise / Engine: {} / {}",
+        str_field(v, "exercise_id"),
+        str_field(v, "engine")
+    ));
+    out.push(format!(
+        "  Frames / Windows:  {} / {}",
+        str_field(v, "total_frames"),
+        str_field(v, "evaluated_windows")
+    ));
+    out.push(format!(
+        "  Reps counted:      {}",
+        str_field(v, "rep_count")
+    ));
     out.push(format!("  Avg quality score: {avg}"));
-    out.push(format!("  Not-sure windows:  {}", str_field(v, "not_sure_windows")));
-    out.push(format!("  Last phase:        {}", str_field(v, "last_phase")));
+    out.push(format!(
+        "  Not-sure windows:  {}",
+        str_field(v, "not_sure_windows")
+    ));
+    out.push(format!(
+        "  Last phase:        {}",
+        str_field(v, "last_phase")
+    ));
     if let Some(reasons) = v.get("not_sure_reason_counts").and_then(Value::as_object)
         && !reasons.is_empty()
     {
@@ -495,7 +666,9 @@ fn format_models(v: &Value, c: &Palette) -> String {
     let active = v.get("active_pose_model_id").and_then(Value::as_str);
     let rows = extract_array(v, "models");
     if rows.is_empty() {
-        return c.dim("No seeing models registered. Run: motions models catalog").to_string();
+        return c
+            .dim("No seeing models registered. Run: motions models catalog")
+            .to_string();
     }
     let headers = ["MODEL ID", "ACTIVE", "SKELETON", "LICENCE", "COMM_OK"];
     let owned: Vec<Vec<String>> = rows
@@ -556,7 +729,7 @@ fn format_jobs_list(v: &Value, c: &Palette) -> String {
                 str_field(j, "kind"),
                 str_field(j, "status"),
                 format!("{pct:.0}%"),
-                truncate(&str_field(j, "message"), 42),
+                truncate(&job_message(j).0, 42),
             ]
         })
         .collect();
@@ -581,13 +754,15 @@ fn format_job_or_started(v: &Value, c: &Palette) -> String {
         str_field(v, "status"),
         pct
     ));
-    let msg = str_field(v, "message");
+    let (msg, from_logs) = job_message(v);
     if msg != "-" {
         out.push(format!("  {msg}"));
     }
     if let Some(logs) = v.get("logs").and_then(Value::as_array) {
-        let start = logs.len().saturating_sub(10);
-        for line in &logs[start..] {
+        // Avoid printing the newest log line twice when it was used as `msg`.
+        let end = logs.len().saturating_sub(usize::from(from_logs));
+        let start = end.saturating_sub(10);
+        for line in &logs[start..end] {
             out.push(format!("  {}", c.dim(&as_cell(line))));
         }
     }
@@ -598,9 +773,13 @@ fn format_runs_list(v: &Value, c: &Palette) -> String {
     let active = v.get("active_run_id").and_then(Value::as_str);
     let rows = extract_array(v, "runs");
     if rows.is_empty() {
-        return c.dim("No training runs yet. Start one with: motions train --wait").to_string();
+        return c
+            .dim("No training runs yet. Start one with: motions train --wait")
+            .to_string();
     }
-    let headers = ["RUN ID", "ACTIVE", "WINNER", "SCORE", "DEVICE", "STATUS", "GIT"];
+    let headers = [
+        "RUN ID", "ACTIVE", "WINNER", "SCORE", "DEVICE", "STATUS", "GIT", "LINE", "STRATEGY",
+    ];
     let owned: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
@@ -620,11 +799,13 @@ fn format_runs_list(v: &Value, c: &Palette) -> String {
             vec![
                 id,
                 if is_active { "*".into() } else { String::new() },
-                str_field(r, "winner"),
+                str_field_any(r, &["selected_model", "winner"]),
                 score,
                 device,
                 str_field(r, "status"),
                 str_field(r, "git_commit"),
+                str_field(r, "line_id"),
+                str_field(r, "strategy"),
             ]
         })
         .collect();
@@ -670,7 +851,10 @@ fn format_methods_save(v: &Value, c: &Palette) -> String {
     let meta = v.get("metadata").filter(|m| m.is_object()).unwrap_or(v);
     let mut out = vec![c.bold("Saved Training Method").to_string()];
     out.push(format!("  Name:      {}", str_field(meta, "name")));
-    out.push(format!("  Contract:  {}", str_field(meta, "method_contract")));
+    out.push(format!(
+        "  Contract:  {}",
+        str_field(meta, "method_contract")
+    ));
     out.push(format!(
         "  SHA-256:   {}",
         truncate(&str_field(meta, "method_sha256"), 20)
@@ -687,7 +871,9 @@ fn format_labels(v: &Value, c: &Palette) -> String {
     if rows.is_empty() {
         return c.dim("No labels match this filter.").to_string();
     }
-    let headers = ["LABEL ID", "REP", "EXERCISE", "STATUS", "OVERALL", "SOURCE", "TAGS"];
+    let headers = [
+        "LABEL ID", "REP", "EXERCISE", "STATUS", "OVERALL", "SOURCE", "TAGS",
+    ];
     let owned: Vec<Vec<String>> = rows
         .iter()
         .map(|l| {
@@ -706,7 +892,7 @@ fn format_labels(v: &Value, c: &Palette) -> String {
                 str_field(l, "rep_id"),
                 str_field(l, "exercise_id"),
                 str_field(l, "status"),
-                str_field(l, "overall"),
+                str_field_any(l, &["quality", "overall"]),
                 str_field(l, "source"),
                 if tags.is_empty() { "-".into() } else { tags },
             ]
@@ -716,8 +902,16 @@ fn format_labels(v: &Value, c: &Palette) -> String {
 }
 
 fn format_labels_tag(v: &Value, c: &Palette) -> String {
-    let updated = v.get("updated").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
-    let errors = v.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
+    let updated = v
+        .get("updated")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let errors = v
+        .get("errors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut out = vec![format!(
         "{}  {} updated, {} failed",
         c.bold("Label Tags"),
@@ -737,7 +931,9 @@ fn format_labels_tag(v: &Value, c: &Palette) -> String {
 
 fn format_label_summary(v: &Value, c: &Palette) -> String {
     let mut out = vec![c.bold("Label Queue Summary")];
-    for k in ["total", "pending", "leased", "proposed", "accepted", "disputed", "gold"] {
+    for k in [
+        "total", "pending", "leased", "proposed", "accepted", "disputed", "gold",
+    ] {
         if let Some(val) = v.get(k) {
             out.push(format!("  {k:<10} {}", as_cell(val)));
         }
@@ -748,14 +944,22 @@ fn format_label_summary(v: &Value, c: &Palette) -> String {
 fn format_reps(v: &Value, c: &Palette) -> String {
     let rows = extract_array(v, "reps");
     if rows.is_empty() {
-        return c.dim("No rep task cards found. Run: motions reps propose --wait").to_string();
+        return c
+            .dim("No rep task cards found. Run: motions reps propose --wait")
+            .to_string();
     }
     let headers = ["REP ID", "VIDEO", "EXERCISE", "SPLIT", "RANGE_MS"];
     let owned: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
-            let s = r.pointer("/rep/start_ms").map(as_cell).unwrap_or_else(|| "-".into());
-            let e = r.pointer("/rep/end_ms").map(as_cell).unwrap_or_else(|| "-".into());
+            let s = r
+                .pointer("/rep/start_ms")
+                .map(as_cell)
+                .unwrap_or_else(|| "-".into());
+            let e = r
+                .pointer("/rep/end_ms")
+                .map(as_cell)
+                .unwrap_or_else(|| "-".into());
             vec![
                 str_field(r, "rep_id"),
                 str_field(r, "video_id"),
@@ -821,9 +1025,15 @@ fn format_exercise_profile(v: &Value, c: &Palette, hint: &str) -> String {
         })
         .to_string(),
     ];
-    out.push(format!("  Exercise:   {}", str_field(profile, "exercise_id")));
+    out.push(format!(
+        "  Exercise:   {}",
+        str_field(profile, "exercise_id")
+    ));
     out.push(format!("  Title:      {}", str_field(profile, "title")));
-    out.push(format!("  Version:    {}", str_field(profile, "rubric_version")));
+    out.push(format!(
+        "  Version:    {}",
+        str_field(profile, "rubric_version")
+    ));
     if let Some(contract) = profile.get("profile_contract").and_then(Value::as_u64) {
         out.push(format!("  Contract:   {contract}"));
     }
@@ -892,11 +1102,7 @@ fn format_signals_compute(v: &Value, c: &Palette) -> String {
         if let Some(tops) = cmp.get("top_deviations").and_then(Value::as_array) {
             for d in tops {
                 let pct = d.get("diff_pct").and_then(Value::as_f64).unwrap_or(0.0);
-                out.push(format!(
-                    "    - {} ({:.1}%)",
-                    str_field(d, "feature"),
-                    pct
-                ));
+                out.push(format!("    - {} ({:.1}%)", str_field(d, "feature"), pct));
             }
         }
     }
@@ -912,7 +1118,11 @@ fn format_rubrics(v: &Value, c: &Palette) -> String {
     let owned: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
-            let fc = r.get("faults").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+            let fc = r
+                .get("faults")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
             vec![
                 str_field(r, "exercise_id"),
                 str_field(r, "rubric_version"),
@@ -924,7 +1134,10 @@ fn format_rubrics(v: &Value, c: &Palette) -> String {
 }
 
 fn format_mcp_status(v: &Value, c: &Palette) -> String {
-    let unhealthy = v.get("unhealthy_count").and_then(Value::as_u64).unwrap_or(0);
+    let unhealthy = v
+        .get("unhealthy_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let mut header = format!(
         "{}  ({} detected, {} installed",
         c.bold("MCP Client Status"),
@@ -981,13 +1194,24 @@ fn format_update_check(v: &Value, c: &Palette) -> String {
     let cur = v
         .get("desktop_version")
         .and_then(Value::as_str)
-        .unwrap_or_else(|| v.get("current_version").and_then(Value::as_str).unwrap_or("-"));
+        .unwrap_or_else(|| {
+            v.get("current_version")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+        });
     let latest = str_field(v, "latest_tag");
-    let avail = v.get("update_available").and_then(Value::as_bool).unwrap_or(false);
+    let avail = v
+        .get("update_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     out.push(format!("  Installed:  v{cur}"));
     out.push(format!(
         "  Latest:     {}",
-        if avail { c.amber(&latest) } else { c.green(&latest) }
+        if avail {
+            c.amber(&latest)
+        } else {
+            c.green(&latest)
+        }
     ));
     out.push(format!(
         "  Status:     {}",
@@ -1002,22 +1226,451 @@ fn format_update_check(v: &Value, c: &Palette) -> String {
     if let Some(url) = v.get("release_url").and_then(Value::as_str) {
         out.push(format!("  Release:    {url}"));
     }
+    if let Some(auto) = v.get("auto_check").and_then(Value::as_bool) {
+        out.push(format!("  Auto-check: {}", if auto { "on" } else { "off" }));
+    }
+    let dismissed = str_field(v, "dismissed_version");
+    if dismissed != "-" {
+        out.push(format!("  Dismissed:  {dismissed}"));
+    }
     out.join("\n")
 }
 
 fn format_update_install(v: &Value, c: &Palette) -> String {
     let mut out = vec![c.bold("Update Install Result")];
     let dry = v.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    let verified = v.get("verified_sha256").and_then(Value::as_bool).unwrap_or(false);
-    out.push(format!("  Target:     {} ({})", str_field(v, "target"), str_field(v, "tag")));
+    let verified = v
+        .get("verified_sha256")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.push(format!(
+        "  Target:     {} ({})",
+        str_field(v, "target"),
+        str_field(v, "tag")
+    ));
     out.push(format!("  Asset:      {}", str_field(v, "asset_name")));
     out.push(format!(
         "  SHA-256:    {} ({})",
-        if verified { c.green("verified") } else if dry { c.dim("dry-run") } else { c.red("unverified") },
+        if verified {
+            c.green("verified")
+        } else if dry {
+            c.dim("dry-run")
+        } else {
+            c.red("unverified")
+        },
         truncate(&str_field(v, "sha256"), 20)
     ));
     out.push(format!("  Action:     {}", str_field(v, "action_taken")));
     out.push(format!("  Next step:  {}", str_field(v, "next_step")));
+    out.join("\n")
+}
+
+// ---- ADR-038 Wave 3D: --human renderers for sessions / lines ----
+
+fn session_record(v: &Value) -> &Value {
+    for key in ["training_session", "session", "record"] {
+        if let Some(rec) = v.get(key).filter(|x| x.is_object()) {
+            return rec;
+        }
+    }
+    v
+}
+
+fn format_sessions_list(v: &Value, c: &Palette) -> String {
+    let rows = extract_array(v, "sessions");
+    if rows.is_empty() {
+        return c
+            .dim("No Training sessions yet. Create one with: motions sessions create --title \"My study\"")
+            .to_string();
+    }
+    let connected = v.get("connected_session_id").and_then(Value::as_str);
+    let headers = [
+        "SESSION",
+        "TITLE",
+        "STATUS",
+        "CONNECTED",
+        "RUNS",
+        "VIDEOS",
+        "JOBS",
+    ];
+    let owned: Vec<Vec<String>> = rows
+        .iter()
+        .map(|s| {
+            let id = str_field(s, "session_id");
+            let is_conn = s
+                .get("is_connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || connected == Some(id.as_str());
+            vec![
+                id,
+                truncate(&str_field(s, "title"), 26),
+                str_field(s, "status"),
+                if is_conn { "*".into() } else { String::new() },
+                str_field(s, "completed_runs"),
+                str_field(s, "videos_total"),
+                str_field(s, "active_jobs"),
+            ]
+        })
+        .collect();
+    render_table(&headers, &owned, c, envelope_note(v))
+}
+
+fn format_session_card(v: &Value, c: &Palette, hint: &str) -> String {
+    let rec = session_record(v);
+    let title = match hint {
+        "sessions create" => "Created Training Session",
+        "sessions update" => "Updated Training Session",
+        _ => "Training Session",
+    };
+    let mut out = vec![c.bold(title)];
+    out.push(format!("  Session ID: {}", str_field(rec, "session_id")));
+    out.push(format!(
+        "  Title:      {}",
+        truncate(&str_field(rec, "title"), 60)
+    ));
+    out.push(format!("  Status:     {}", str_field(rec, "status")));
+    let dd = str_field(rec, "data_dir");
+    if dd != "-" && !dd.is_empty() {
+        out.push(format!("  Data dir:   {}", truncate(&dd, 60)));
+    }
+    let notes = rec.get("notes").and_then(Value::as_str).unwrap_or("");
+    if !notes.trim().is_empty() {
+        out.push(format!("  Notes:      {}", truncate(notes, 80)));
+    }
+    let conn = v
+        .get("open_instructions")
+        .and_then(|o| o.get("is_connected"))
+        .or_else(|| v.get("is_connected"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if conn {
+        out.push(format!("  Connected:  {}", c.green("yes")));
+    }
+    let last_url = str_field_any(v, &["last_url"]);
+    if last_url != "-" {
+        out.push(format!("  Last URL:   {last_url}"));
+    }
+    let serve = str_field_any(v, &["serve_cmd"]);
+    if serve != "-" {
+        out.push(format!("  Serve:      {serve}"));
+    }
+    out.join("\n")
+}
+
+fn format_session_context(v: &Value, c: &Palette) -> String {
+    let mut out = vec![c.bold("Training Session Context")];
+    if let Some(ts) = v.get("training_session").filter(|x| x.is_object()) {
+        out.push(format!(
+            "  Session:  {} ({})",
+            str_field(ts, "session_id"),
+            truncate(&str_field(ts, "title"), 40)
+        ));
+        out.push(format!("  Status:   {}", str_field(ts, "status")));
+        let dd = str_field(ts, "data_dir");
+        if dd != "-" && !dd.is_empty() {
+            out.push(format!("  Data dir: {}", truncate(&dd, 60)));
+        }
+        if ts.get("is_connected").and_then(Value::as_bool) == Some(true) {
+            out.push(format!("  Connected: {}", c.green("yes")));
+        }
+    }
+    if let Some(cat) = v.get("catalog").filter(|x| x.is_object())
+        && let Some(sessions) = cat.get("sessions").and_then(Value::as_array)
+        && !sessions.is_empty()
+    {
+        out.push(String::new());
+        out.push(c.bold("Catalog:").to_string());
+        let headers = ["SESSION", "TITLE", "STATUS", "CONNECTED"];
+        let owned: Vec<Vec<String>> = sessions
+            .iter()
+            .map(|s| {
+                vec![
+                    str_field(s, "session_id"),
+                    truncate(&str_field(s, "title"), 26),
+                    str_field(s, "status"),
+                    if s.get("is_connected")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "*".into()
+                    } else {
+                        String::new()
+                    },
+                ]
+            })
+            .collect();
+        out.push(render_table(&headers, &owned, c, None));
+    }
+    for key in ["experiment_lines", "runs", "jobs"] {
+        if let Some(arr) = v.get(key).and_then(Value::as_array) {
+            out.push(format!("  {}: {}", key.replace('_', " "), arr.len()));
+        }
+    }
+    if let Some(champ) = v.get("champion").filter(|x| x.is_object()) {
+        let rid = champ.get("run_id").and_then(Value::as_str).unwrap_or("");
+        if !rid.is_empty() {
+            out.push(format!("  Champion: {rid}"));
+        }
+    }
+    if let Some(tools) = v.get("suggested_tools").and_then(Value::as_array)
+        && !tools.is_empty()
+    {
+        out.push(String::new());
+        out.push(c.bold("Suggested next steps:").to_string());
+        for t in tools.iter().take(5) {
+            out.push(format!("  - {}", as_cell(t)));
+        }
+    }
+    out.join("\n")
+}
+
+fn format_session_open(v: &Value, c: &Palette) -> String {
+    let safe = v
+        .get("safe_to_switch_away")
+        .or_else(|| v.get("safe_to_restart"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut out = vec![c.bold("Open Training Session")];
+    out.push(format!(
+        "  Session:   {} ({})",
+        str_field_any(v, &["session_id"]),
+        truncate(&str_field_any(v, &["title"]), 40)
+    ));
+    if v.get("server_running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        out.push(format!("  Server:    {}", c.green("running")));
+    }
+    let last_url = str_field_any(v, &["last_url"]);
+    if last_url != "-" && !last_url.is_empty() {
+        out.push(format!("  URL:       {last_url}"));
+    }
+    let dd = str_field_any(v, &["data_dir"]);
+    if dd != "-" && !dd.is_empty() {
+        out.push(format!("  Data dir:  {}", truncate(&dd, 60)));
+    }
+    out.push(format!(
+        "  Safe to switch away: {}",
+        if safe { c.green("yes") } else { c.amber("no") }
+    ));
+    out.push(format!(
+        "  Active jobs:       {}",
+        str_field_any(v, &["active_jobs"])
+    ));
+    let serve = str_field_any(v, &["serve_cmd"]);
+    if serve != "-" && !serve.is_empty() {
+        out.push(format!("  Serve with:        {serve}"));
+    }
+    if let Some(note) = v
+        .get("note")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(format!("  Note:              {}", truncate(note, 120)));
+    }
+    out.join("\n")
+}
+
+fn line_record(v: &Value) -> &Value {
+    for key in ["deleted", "experiment_line", "line", "record"] {
+        if let Some(rec) = v.get(key).filter(|x| x.is_object()) {
+            return rec;
+        }
+    }
+    v
+}
+
+fn format_lines_list(v: &Value, c: &Palette) -> String {
+    let rows = extract_array(v, "lines");
+    let rows: &[Value] = if rows.is_empty() {
+        extract_array(v, "experiment_lines")
+    } else {
+        rows
+    };
+    if rows.is_empty() {
+        return c
+            .dim("No experiment lines. Create one with: motions lines create --title \"First attempt\"")
+            .to_string();
+    }
+    let headers = [
+        "LINE",
+        "TITLE",
+        "STATUS",
+        "OUTCOME",
+        "DATA MODE",
+        "BASE RUNS",
+        "LATEST RUN",
+    ];
+    let owned: Vec<Vec<String>> = rows
+        .iter()
+        .map(|l| {
+            let bases = l
+                .get("base_run_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            vec![
+                str_field(l, "line_id"),
+                truncate(&str_field(l, "title"), 24),
+                str_field(l, "status"),
+                str_field(l, "outcome"),
+                str_field(l, "data_mode"),
+                if bases.is_empty() {
+                    "-".into()
+                } else {
+                    truncate(&bases, 24)
+                },
+                str_field(l, "latest_run_id"),
+            ]
+        })
+        .collect();
+    render_table(&headers, &owned, c, envelope_note(v))
+}
+
+fn format_line_card(v: &Value, c: &Palette, hint: &str) -> String {
+    let rec = line_record(v);
+    let title = match hint {
+        "lines create" => "Created Experiment Line",
+        "lines update" => "Updated Experiment Line",
+        "lines delete" => "Deleted Experiment Line",
+        _ => "Experiment Line",
+    };
+    let mut out = vec![c.bold(title)];
+    if hint == "lines delete" {
+        out.push(format!("  Deleted:  {}", str_field_any(v, &["line_id"])));
+        out.push(format!(
+            "  Title:    {}",
+            truncate(&str_field_any(v, &["title"]), 60)
+        ));
+        return out.join("\n");
+    }
+    out.push(format!("  Line ID:   {}", str_field(rec, "line_id")));
+    out.push(format!(
+        "  Title:     {}",
+        truncate(&str_field(rec, "title"), 60)
+    ));
+    let goal = rec.get("goal").and_then(Value::as_str).unwrap_or("");
+    if !goal.trim().is_empty() {
+        out.push(format!("  Goal:      {}", truncate(goal, 80)));
+    }
+    out.push(format!("  Status:    {}", str_field(rec, "status")));
+    let outcome = rec.get("outcome").and_then(Value::as_str).unwrap_or("");
+    if !outcome.trim().is_empty() {
+        out.push(format!("  Outcome:   {outcome}"));
+    }
+    out.push(format!("  Data mode: {}", str_field(rec, "data_mode")));
+    if let Some(bases) = rec.get("base_run_ids").and_then(Value::as_array)
+        && !bases.is_empty()
+    {
+        let joined: Vec<String> = bases.iter().map(as_cell).collect();
+        out.push(format!("  Base runs: {}", joined.join(", ")));
+    }
+    let latest = rec
+        .get("latest_run_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !latest.trim().is_empty() {
+        out.push(format!("  Latest run: {latest}"));
+    }
+    if let Some(brief) = rec.get("working_brief").filter(|x| x.is_object()) {
+        let summary = brief.get("summary").and_then(Value::as_str).unwrap_or("");
+        if !summary.trim().is_empty() {
+            out.push(format!("  Brief:     {}", truncate(summary, 80)));
+        }
+        let next = brief
+            .get("next_action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !next.trim().is_empty() {
+            out.push(format!("  Next:      {}", truncate(next, 80)));
+        }
+    }
+    out.join("\n")
+}
+
+fn format_line_context(v: &Value, c: &Palette) -> String {
+    let mut out = vec![c.bold("Experiment Line Context")];
+    if let Some(ts) = v.get("training_session").filter(|x| x.is_object()) {
+        out.push(format!(
+            "  Session: {} ({})",
+            str_field(ts, "session_id"),
+            truncate(&str_field(ts, "title"), 40)
+        ));
+    }
+    if let Some(el) = v.get("experiment_line").filter(|x| x.is_object()) {
+        out.push(format!(
+            "  Line:    {} ({})",
+            str_field(el, "line_id"),
+            truncate(&str_field(el, "title"), 40)
+        ));
+        out.push(format!("  Status:  {}", str_field(el, "status")));
+        let goal = el.get("goal").and_then(Value::as_str).unwrap_or("");
+        if !goal.trim().is_empty() {
+            out.push(format!("  Goal:    {}", truncate(goal, 80)));
+        }
+    }
+    if let Some(sp) = v.get("starting_point").filter(|x| x.is_object()) {
+        if let Some(bases) = sp.get("base_run_ids").and_then(Value::as_array)
+            && !bases.is_empty()
+        {
+            let joined: Vec<String> = bases.iter().map(as_cell).collect();
+            out.push(format!("  Base runs: {}", joined.join(", ")));
+        }
+        out.push(format!("  Data mode: {}", str_field(sp, "data_mode")));
+    }
+    if let Some(brief) = v.get("working_brief").filter(|x| x.is_object()) {
+        let summary = brief.get("summary").and_then(Value::as_str).unwrap_or("");
+        if !summary.trim().is_empty() {
+            out.push(format!("  Brief:     {}", truncate(summary, 100)));
+        }
+        let next = brief
+            .get("next_action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !next.trim().is_empty() {
+            out.push(format!("  Next:      {}", truncate(next, 100)));
+        }
+    }
+    if let Some(decisions) = v.get("recent_decisions").and_then(Value::as_array)
+        && !decisions.is_empty()
+    {
+        out.push(String::new());
+        out.push(c.bold("Recent decisions:").to_string());
+        for d in decisions.iter().rev().take(3) {
+            let rationale = d.get("rationale").and_then(Value::as_str).unwrap_or("");
+            out.push(format!(
+                "  - {} {}",
+                str_field(d, "decision_id"),
+                truncate(rationale, 80)
+            ));
+        }
+    }
+    if let Some(cons) = v.get("constraints").filter(|x| x.is_object())
+        && let Some(warnings) = cons.get("warnings").and_then(Value::as_array)
+        && !warnings.is_empty()
+    {
+        out.push(String::new());
+        out.push(c.bold("Constraints / warnings:").to_string());
+        for w in warnings.iter().take(5) {
+            out.push(format!("  {} {}", c.amber("!"), truncate(&as_cell(w), 100)));
+        }
+    }
+    if let Some(tools) = v.get("suggested_tools").and_then(Value::as_array)
+        && !tools.is_empty()
+    {
+        out.push(String::new());
+        out.push(c.bold("Suggested next steps:").to_string());
+        for t in tools.iter().take(5) {
+            out.push(format!("  - {}", as_cell(t)));
+        }
+    }
     out.join("\n")
 }
 
@@ -1038,9 +1691,18 @@ fn format_generic(v: &Value, c: &Palette, indent: usize) -> String {
             map.iter()
                 .map(|(k, val)| match val {
                     Value::Object(_) | Value::Array(_) if indent < 4 => {
-                        format!("{pad}{}\n{}", c.amber(&format!("{k}:")), format_generic(val, c, indent + 2))
+                        format!(
+                            "{pad}{}\n{}",
+                            c.amber(&format!("{k}:")),
+                            format_generic(val, c, indent + 2)
+                        )
                     }
-                    _ => format!("{pad}{:<width$} {}", format!("{k}:"), as_cell(val), width = max_k + 1),
+                    _ => format!(
+                        "{pad}{:<width$} {}",
+                        format!("{k}:"),
+                        as_cell(val),
+                        width = max_k + 1
+                    ),
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -1058,7 +1720,12 @@ fn format_generic(v: &Value, c: &Palette, indent: usize) -> String {
     }
 }
 
-fn render_table(headers: &[&str], rows: &[Vec<String>], c: &Palette, note: Option<String>) -> String {
+fn render_table(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    c: &Palette,
+    note: Option<String>,
+) -> String {
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
@@ -1109,7 +1776,9 @@ fn envelope_note(v: &Value) -> Option<String> {
     let offset = v.get("offset").and_then(Value::as_u64).unwrap_or(0);
     let has_more = v.get("has_more").and_then(Value::as_bool).unwrap_or(false);
     if has_more {
-        Some(format!("Showing from offset {offset} of {total} total (more available)."))
+        Some(format!(
+            "Showing from offset {offset} of {total} total (more available)."
+        ))
     } else {
         Some(format!("Total: {total}"))
     }
@@ -1120,6 +1789,41 @@ fn str_field(v: &Value, key: &str) -> String {
         .filter(|x| !x.is_null())
         .map(as_cell)
         .unwrap_or_else(|| "-".to_string())
+}
+
+/// First non-null field among `keys`, also looking inside `open_instructions` /
+/// `deleted` wrappers that several session/line endpoints return.
+fn str_field_any(v: &Value, keys: &[&str]) -> String {
+    let nested = ["open_instructions", "deleted", "experiment_line", "line", "record"]
+        .into_iter()
+        .filter_map(|k| v.get(k).filter(|x| x.is_object()));
+    for candidate in std::iter::once(v).chain(nested) {
+        for key in keys {
+            let val = str_field(candidate, key);
+            if val != "-" {
+                return val;
+            }
+        }
+    }
+    "-".to_string()
+}
+
+/// `JobRecord` serializes `logs` + `error` (never `message`); show the error or
+/// newest log line so --human matches TUI/Desktop instead of a blank MESSAGE column.
+fn job_message(j: &Value) -> (String, bool) {
+    if let Some(err) = j.get("error").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        return (err.to_string(), false);
+    }
+    if let Some(last) = j
+        .get("logs")
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return (last.to_string(), true);
+    }
+    (str_field(j, "message"), false)
 }
 
 fn as_cell(v: &Value) -> String {
@@ -1241,6 +1945,87 @@ mod tests {
         assert!(inst.contains("verified") && inst.contains("replaced_cli"));
     }
 
+    #[test]
+    fn human_bindings_match_real_server_json_fields() {
+        // JobRecord serializes logs + error, never `message`.
+        let jobs = format_human(
+            "jobs list",
+            ExitClass::Success,
+            &json!({
+                "jobs": [
+                    { "job_id": "job_1", "kind": "train_benchmark", "status": "failed",
+                      "progress": 0.5, "error": "fault_supervision_guardrail", "logs": ["step 1"] }
+                ]
+            }),
+            false,
+        );
+        assert!(jobs.contains("fault_supervision_guardrail"), "{jobs}");
+
+        let job = format_human(
+            "jobs get",
+            ExitClass::Success,
+            &json!({
+                "job_id": "job_1", "kind": "extract", "status": "running", "progress": 0.5,
+                "logs": ["older line", "newest line"]
+            }),
+            false,
+        );
+        assert!(job.contains("newest line"), "{job}");
+        assert_eq!(job.matches("newest line").count(), 1, "must not duplicate newest log");
+
+        // TrainingRunEntry selected_model, RepLabel quality.
+        let runs = format_human(
+            "runs list",
+            ExitClass::Success,
+            &json!({
+                "runs": [{ "run_id": "run_0007", "selected_model": "baseline_2_supervised_tcn",
+                           "combined_score": 1.86, "status": "promoted" }]
+            }),
+            false,
+        );
+        assert!(runs.contains("baseline_2_supervised_tcn"), "{runs}");
+        let labels = format_human(
+            "labels list",
+            ExitClass::Success,
+            &json!({
+                "labels": [{ "label_id": "lbl_1", "rep_id": "rep_1", "exercise_id": "squat",
+                             "status": "accepted", "quality": "needs_work", "source": "human" }]
+            }),
+            false,
+        );
+        assert!(labels.contains("needs_work"), "{labels}");
+
+        // POST /api/training-sessions/{id}/open-info wraps details in open_instructions.
+        let open = format_human(
+            "sessions open",
+            ExitClass::Success,
+            &json!({
+                "session": { "session_id": "session_0002", "title": "Study B" },
+                "safe_to_switch_away": true,
+                "open_instructions": {
+                    "session_id": "session_0002", "title": "Study B",
+                    "data_dir": "/tmp/study_b", "last_url": "http://127.0.0.1:8766",
+                    "serve_cmd": "motions serve --data-dir \"/tmp/study_b\" --port-fallback",
+                    "active_jobs": 2, "safe_to_restart": false
+                }
+            }),
+            false,
+        );
+        assert!(open.contains("Study B"), "{open}");
+        assert!(open.contains("http://127.0.0.1:8766"), "{open}");
+        assert!(open.contains("Active jobs:       2"), "{open}");
+        assert!(open.contains("Serve with:"), "{open}");
+
+        // DELETE /api/experiment-lines/{id} returns {"deleted": <line>}.
+        let deleted = format_human(
+            "lines delete",
+            ExitClass::Success,
+            &json!({ "deleted": { "line_id": "line_0002", "title": "TCN tweaks" } }),
+            false,
+        );
+        assert!(deleted.contains("line_0002") && deleted.contains("TCN tweaks"), "{deleted}");
+    }
+
     fn detected_not_usable_accelerator() -> Value {
         json!({
             "state": "detected_not_usable",
@@ -1278,9 +2063,15 @@ mod tests {
             "accelerator": acc
         });
         let text = format_human("health", ExitClass::Success, &health, false);
-        assert!(text.contains("NVIDIA GeForce RTX 4070 · detected, not usable — PyTorch is CPU-only"), "{text}");
+        assert!(
+            text.contains("NVIDIA GeForce RTX 4070 · detected, not usable — PyTorch is CPU-only"),
+            "{text}"
+        );
         assert!(text.contains("motions setup check"), "{text}");
-        assert!(text.contains("motions setup python --cuda cuda --cuda-channel auto --wait"), "{text}");
+        assert!(
+            text.contains("motions setup python --cuda cuda --cuda-channel auto --wait"),
+            "{text}"
+        );
         assert!(!text.contains("CUDA/MPS ready"), "{text}");
         assert!(!text.contains("(ready)"), "{text}");
 
@@ -1289,9 +2080,16 @@ mod tests {
             "accelerator": acc
         });
         let status_text = format_human("status", ExitClass::Success, &pipeline, false);
-        assert!(status_text.contains("NVIDIA GeForce RTX 4070 · detected, not usable — PyTorch is CPU-only"), "{status_text}");
+        assert!(
+            status_text
+                .contains("NVIDIA GeForce RTX 4070 · detected, not usable — PyTorch is CPU-only"),
+            "{status_text}"
+        );
         assert!(status_text.contains("motions setup check"), "{status_text}");
-        assert!(status_text.contains("PyTorch is CPU-only — run Set Up Python Env with CUDA"), "{status_text}");
+        assert!(
+            status_text.contains("PyTorch is CPU-only — run Set Up Python Env with CUDA"),
+            "{status_text}"
+        );
 
         let check = json!({
             "ok": true,
@@ -1301,14 +2099,24 @@ mod tests {
         });
         let check_text = format_human("accelerator check", ExitClass::Success, &check, false);
         assert!(check_text.contains("Accelerator Check"), "{check_text}");
-        assert!(check_text.contains("NVIDIA GeForce RTX 4070 · detected, not usable — PyTorch is CPU-only"), "{check_text}");
+        assert!(
+            check_text
+                .contains("NVIDIA GeForce RTX 4070 · detected, not usable — PyTorch is CPU-only"),
+            "{check_text}"
+        );
         assert!(check_text.contains("Self-test:"), "{check_text}");
-        assert!(check_text.contains("Torch:") && check_text.contains("torch 2.16.0+cpu"), "{check_text}");
+        assert!(
+            check_text.contains("Torch:") && check_text.contains("torch 2.16.0+cpu"),
+            "{check_text}"
+        );
         assert!(check_text.contains("motions setup check"), "{check_text}");
 
         // setup status uses the health hint too.
         let setup_status = format_human("health", ExitClass::Success, &health, false);
-        assert!(setup_status.contains("motions setup python --cuda cuda"), "{setup_status}");
+        assert!(
+            setup_status.contains("motions setup python --cuda cuda"),
+            "{setup_status}"
+        );
     }
 
     #[test]
@@ -1336,8 +2144,16 @@ mod tests {
         assert!(!text.contains("Try again:"), "{text}");
         assert!(!text.contains("Fix:"), "{text}");
 
-        let status_text = format_human("status", ExitClass::Success, &json!({ "steps": [], "accelerator": mps }), false);
-        assert!(status_text.contains("Apple M2 Pro · Metal ready"), "{status_text}");
+        let status_text = format_human(
+            "status",
+            ExitClass::Success,
+            &json!({ "steps": [], "accelerator": mps }),
+            false,
+        );
+        assert!(
+            status_text.contains("Apple M2 Pro · Metal ready"),
+            "{status_text}"
+        );
         assert!(!status_text.contains("Try again:"), "{status_text}");
 
         let runs = json!({
@@ -1376,6 +2192,9 @@ mod tests {
         assert!(text.contains("--recreate"), "{text}");
         assert!(text.contains("--allow-downgrade"), "{text}");
         assert!(text.contains("no kernel image"), "{text}");
-        assert!(!text.contains("ready"), "must not claim usable when state is detected_not_usable: {text}");
+        assert!(
+            !text.contains("ready"),
+            "must not claim usable when state is detected_not_usable: {text}"
+        );
     }
 }

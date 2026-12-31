@@ -41,10 +41,132 @@ static HANDOFF_TO_BROWSER: AtomicBool = AtomicBool::new(false);
 struct ManagedServer {
     child: Child,
     url: String,
+    data_dir: PathBuf,
 }
 
 #[derive(Default)]
 struct ServerState(Mutex<Option<ManagedServer>>);
+
+/// The session and directory selected for this launcher process (ADR-038 Slice 1A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionLaunchTarget {
+    session_id: Option<String>,
+    data_dir: PathBuf,
+    title: Option<String>,
+}
+
+#[derive(Default)]
+struct LauncherArgs {
+    data_dir_override: Option<PathBuf>,
+    requested_session_id: Option<String>,
+}
+
+/// Parse only the launcher options; unknown arguments are ignored so normal
+/// double-click launches and platform-supplied arguments keep working.
+fn parse_launcher_args() -> LauncherArgs {
+    let mut parsed = LauncherArgs::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                if let Some(value) = args.next() {
+                    parsed.data_dir_override = Some(PathBuf::from(value));
+                }
+            }
+            "--session" => {
+                parsed.requested_session_id = args.next();
+            }
+            _ => {
+                if let Some(value) = arg.strip_prefix("--data-dir=") {
+                    parsed.data_dir_override = Some(PathBuf::from(value));
+                } else if let Some(value) = arg.strip_prefix("--session=") {
+                    parsed.requested_session_id = Some(value.to_string());
+                }
+            }
+        }
+    }
+    parsed
+}
+
+fn find_session_record<'a>(catalog: &'a Value, session_id: &str) -> Option<&'a Value> {
+    catalog
+        .get("sessions")?
+        .as_array()?
+        .iter()
+        .find(|record| record.get("session_id").and_then(Value::as_str) == Some(session_id))
+}
+
+/// Resolve a launch target without ever trusting a missing or malformed catalog.
+/// An explicit data-dir override wins; otherwise an explicitly requested session
+/// wins, followed by the last opened active session and then the default session.
+fn resolve_initial_session_data_dir(
+    base_data_dir: &Path,
+    cli_data_dir_override: Option<&Path>,
+    requested_session_id: Option<&str>,
+) -> SessionLaunchTarget {
+    if let Some(path) = cli_data_dir_override {
+        return SessionLaunchTarget {
+            session_id: None,
+            data_dir: path.to_path_buf(),
+            title: None,
+        };
+    }
+
+    let fallback = || SessionLaunchTarget {
+        session_id: None,
+        data_dir: base_data_dir.to_path_buf(),
+        title: None,
+    };
+    let Ok(raw) = fs::read_to_string(base_data_dir.join("sessions.json")) else {
+        return fallback();
+    };
+    let Ok(catalog) = serde_json::from_str::<Value>(&raw) else {
+        return fallback();
+    };
+
+    let requested = requested_session_id.and_then(|id| find_session_record(&catalog, id));
+    let last_opened = catalog
+        .get("last_opened_session_id")
+        .and_then(Value::as_str)
+        .and_then(|id| find_session_record(&catalog, id))
+        .filter(|record| record.get("status").and_then(Value::as_str) != Some("archived"));
+    let default = catalog
+        .get("default_session_id")
+        .and_then(Value::as_str)
+        .and_then(|id| find_session_record(&catalog, id));
+    let Some(record) = requested.or(last_opened).or(default) else {
+        return fallback();
+    };
+    let Some(raw_data_dir) = record.get("data_dir").and_then(Value::as_str) else {
+        return fallback();
+    };
+    if raw_data_dir.is_empty() {
+        return fallback();
+    }
+
+    let path = PathBuf::from(raw_data_dir);
+    let data_dir = if path.is_absolute() {
+        path
+    } else {
+        base_data_dir.join(path)
+    };
+    SessionLaunchTarget {
+        session_id: record
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        data_dir,
+        title: record
+            .get("title")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    }
+}
+
+/// A session with active work must never be restarted or switched away from.
+fn can_restart_or_switch_safely(active_jobs: u64) -> bool {
+    active_jobs == 0
+}
 
 fn now_ms() -> u128 {
     SystemTime::now()
@@ -77,7 +199,9 @@ fn default_log_data_dir() -> PathBuf {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
             .unwrap_or_else(|| PathBuf::from("."))
     };
     resolve_shared_data_dir(root.join("org.motions.lab"))
@@ -203,7 +327,21 @@ var p=document.getElementById('splash-detail');if(p){{p.textContent={};p.style.d
     )
 }
 
+fn is_loopback_server_url(server_url: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(server_url) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1") | Some("::1") | Some("[::1]")
+        )
+}
+
 fn fetch_health(server_url: &str) -> Option<Value> {
+    if !is_loopback_server_url(server_url) {
+        return None;
+    }
     let url = format!("{}/api/health", server_url.trim().trim_end_matches('/'));
     let cfg = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -221,10 +359,6 @@ fn fetch_health(server_url: &str) -> Option<Value> {
     let text = resp.body_mut().read_to_string().ok()?;
     let val: Value = serde_json::from_str(&text).ok()?;
     (val.get("ok").and_then(Value::as_bool) == Some(true)).then_some(val)
-}
-
-fn is_workbench_healthy(server_url: &str) -> bool {
-    fetch_health(server_url).is_some()
 }
 
 struct SemVer {
@@ -297,12 +431,21 @@ fn is_newer_version(current: &str, candidate: &str) -> bool {
 }
 
 fn should_restart_server_for_upgrade(health: &Value, app_version: &str) -> bool {
-    let active_jobs = health
+    // Unknown job state is not permission to interrupt a session.
+    let Some(active_jobs) = health
         .pointer("/counts/active_jobs")
         .and_then(Value::as_u64)
-        .unwrap_or(0);
-    // Never interrupt an active training/extraction job just to refresh engine version.
-    if active_jobs > 0 {
+    else {
+        return false;
+    };
+    let Some(active_mcp) = health
+        .pointer("/counts/active_mcp_sessions")
+        .and_then(Value::as_u64)
+    else {
+        return false;
+    };
+    // Never interrupt an active training/extraction job or MCP session.
+    if !can_restart_or_switch_safely(active_jobs) || active_mcp > 0 {
         return false;
     }
     let server_ver = health.get("version").and_then(Value::as_str).unwrap_or("");
@@ -314,61 +457,176 @@ fn should_restart_server_for_upgrade(health: &Value, app_version: &str) -> bool 
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    if !bin_path.is_empty()
-        && (bin_path.ends_with(" (deleted)") || !Path::new(bin_path).is_file())
+    if !bin_path.is_empty() && (bin_path.ends_with(" (deleted)") || !Path::new(bin_path).is_file())
     {
         return true;
     }
     false
 }
 
-fn try_restart_stale_server(url: &str, health: &Value, app_version: &str) -> Option<String> {
+fn try_restart_stale_server(
+    url: &str,
+    health: &Value,
+    app_version: &str,
+    data_dir: &Path,
+) -> Result<Option<String>, String> {
     if !should_restart_server_for_upgrade(health, app_version) {
-        return Some(url.to_string());
+        return Ok(Some(url.to_string()));
     }
     let old_pid = health.get("pid").and_then(Value::as_u64);
+    let record_path = data_dir.join("server.json");
+    let had_record = record_path.is_file();
     if !request_graceful_shutdown(url) {
-        // Server declined shutdown (e.g. started an active job meanwhile) -> reuse it.
-        return Some(url.to_string());
+        // A declined shutdown is never a reason to kill or replace the engine.
+        return match fetch_health_for_data_dir(url, data_dir) {
+            Some(_) => Ok(Some(url.to_string())),
+            None => Err("server shutdown was declined but its health could not be verified; leaving it running".to_string()),
+        };
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
-        match fetch_health(url) {
-            None => {
-                // Confirm it stayed down briefly so one slow request never spawns a duplicate.
-                std::thread::sleep(Duration::from_millis(400));
-                if fetch_health(url).is_none() {
-                    return None;
-                }
-            }
+        match fetch_health_for_data_dir(url, data_dir) {
             Some(new_h) => {
                 let new_pid = new_h.get("pid").and_then(Value::as_u64);
-                if new_pid.is_some() && new_pid != old_pid && !should_restart_server_for_upgrade(&new_h, app_version) {
-                    return Some(url.to_string());
+                if new_pid.is_some()
+                    && new_pid != old_pid
+                    && !should_restart_server_for_upgrade(&new_h, app_version)
+                {
+                    return Ok(Some(url.to_string()));
+                }
+            }
+            None => {
+                // The workbench removes its record on clean process exit. Only that
+                // explicit evidence permits a spawn; refused connections alone do not.
+                if had_record && !record_path.exists() {
+                    return Ok(None);
                 }
             }
         }
     }
-    Some(url.to_string())
+    // Never return an unverified URL, even at the deadline.
+    match fetch_health_for_data_dir(url, data_dir) {
+        Some(_) => Ok(Some(url.to_string())),
+        None => {
+            Err("server health could not be verified after restart; leaving it running".to_string())
+        }
+    }
 }
 
-fn discover_running_server(data_dir: &Path) -> Option<(String, Value)> {
-    let path = data_dir.join("server.json");
-    let raw = fs::read_to_string(&path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let url = val.get("url").and_then(Value::as_str)?.trim().to_string();
-    if !url.is_empty()
-        && let Some(health) = fetch_health(&url)
-    {
-        return Some((url, health));
+fn same_data_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
     }
-    // Stale server record from a crashed process — remove safely.
-    let _ = fs::remove_file(&path);
-    None
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn health_data_dir(health: &Value) -> Option<&str> {
+    health
+        .pointer("/environment/data_dir")
+        .or_else(|| health.get("data_dir"))
+        .and_then(Value::as_str)
+}
+
+/// A discovered engine must prove which data directory it serves.
+fn health_matches_data_dir(health: &Value, data_dir: &Path) -> bool {
+    health_data_dir(health).is_some_and(|dir| same_data_dir(Path::new(dir), data_dir))
+}
+
+/// A generic port probe must identify the session; no identity is not enough.
+fn fetch_health_for_data_dir(server_url: &str, data_dir: &Path) -> Option<Value> {
+    let health = fetch_health(server_url)?;
+    health_matches_data_dir(&health, data_dir).then_some(health)
+}
+
+/// Read a session's server record without doing network I/O on the UI thread.
+fn recorded_server_url(data_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(data_dir.join("server.json")).ok()?;
+    let record: Value = serde_json::from_str(&raw).ok()?;
+    let record_matches = record
+        .get("data_dir")
+        .and_then(Value::as_str)
+        .map(|dir| same_data_dir(Path::new(dir), data_dir))
+        .unwrap_or(true);
+    if !record_matches {
+        return None;
+    }
+    record
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && is_loopback_server_url(url))
+        .map(ToOwned::to_owned)
+}
+
+fn discover_running_server(data_dir: &Path) -> Result<Option<(String, Value)>, String> {
+    let path = data_dir.join("server.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("could not parse {}: {e}", path.display()))?;
+    let url = val
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("server record {} has no URL", path.display()))?;
+    if !is_loopback_server_url(&url) {
+        return Err(format!(
+            "server record {} has a non-loopback URL",
+            path.display()
+        ));
+    }
+    let record_matches = val
+        .get("data_dir")
+        .and_then(Value::as_str)
+        .map(|dir| same_data_dir(Path::new(dir), data_dir))
+        .unwrap_or(true);
+    if !record_matches {
+        return Err(format!(
+            "server record {} belongs to a different data directory; leaving it untouched",
+            path.display()
+        ));
+    }
+
+    match fetch_health(&url) {
+        Some(health) if health_matches_data_dir(&health, data_dir) => Ok(Some((url, health))),
+        Some(_) => Err(format!(
+            "server at {url} belongs to a different session; leaving its record untouched"
+        )),
+        None => Err(format!(
+            "existing server at {url} could not be verified; leaving its record untouched"
+        )),
+    }
+}
+
+fn log_active_job_protection(log_path: &Path, data_dir: &Path, health: &Value) {
+    let active_jobs = health
+        .pointer("/counts/active_jobs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if active_jobs > 0 {
+        append_launcher_log(
+            log_path,
+            &format!(
+                "Training session at {} has {active_jobs} active job(s); reopening/reusing its engine without restart or shutdown",
+                data_dir.display()
+            ),
+        );
+    }
 }
 
 fn request_graceful_shutdown(server_url: &str) -> bool {
+    if !is_loopback_server_url(server_url) {
+        return false;
+    }
     let url = format!("{}/api/shutdown", server_url.trim().trim_end_matches('/'));
     let cfg = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -407,6 +665,18 @@ fn read_log_tail(path: &Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
+fn recorded_server_url_for_child(data_dir: &Path, child_id: u32) -> Option<String> {
+    let raw = fs::read_to_string(data_dir.join("server.json")).ok()?;
+    let record: Value = serde_json::from_str(&raw).ok()?;
+    if record.get("pid").and_then(Value::as_u64) != Some(u64::from(child_id)) {
+        return None;
+    }
+    record
+        .get("url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
 fn spawn_and_wait(
     workbench_bin: &Path,
     port: u16,
@@ -439,6 +709,8 @@ fn spawn_and_wait(
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
+        // Each training session owns a data dir and may need its own engine/port.
+        .arg("--port-fallback")
         .arg("--repo-root")
         .arg(data_dir)
         .arg("--data-dir")
@@ -469,8 +741,12 @@ fn spawn_and_wait(
     let deadline = started + START_TIMEOUT;
     let mut last_progress = Instant::now();
     loop {
-        if is_workbench_healthy(&server_url) {
-            return Ok((server_url, child));
+        // Only the child's own server record proves which process we manage.
+        // This also handles --port-fallback without attaching to another engine.
+        if let Some(url) = recorded_server_url_for_child(data_dir, child.id())
+            && fetch_health_for_data_dir(&url, data_dir).is_some()
+        {
+            return Ok((url, child));
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -630,11 +906,17 @@ fn try_build_window_once(
 
     match built {
         Ok(Ok(())) => {
-            append_launcher_log(log_path, &format!("webview window '{label_for_res}' built at {url_str}"));
+            append_launcher_log(
+                log_path,
+                &format!("webview window '{label_for_res}' built at {url_str}"),
+            );
             Ok(label_for_res)
         }
         Ok(Err(e)) => {
-            append_launcher_log(log_path, &format!("webview build attempt '{label_for_res}' error: {e}"));
+            append_launcher_log(
+                log_path,
+                &format!("webview build attempt '{label_for_res}' error: {e}"),
+            );
             Err(e)
         }
         Err(payload) => {
@@ -685,7 +967,10 @@ fn build_window_with_recovery(
     ) {
         append_launcher_log(
             log_path,
-            &format!("recovered WebView2 using clean data directory {}", recovery_dir.display()),
+            &format!(
+                "recovered WebView2 using clean data directory {}",
+                recovery_dir.display()
+            ),
         );
         return Some(label);
     }
@@ -715,12 +1000,23 @@ fn build_window_with_recovery(
 }
 
 fn main() {
-    let boot_data_dir = default_log_data_dir();
-    let boot_log = boot_data_dir.join("desktop_launcher.log");
+    let launcher_args = parse_launcher_args();
+    let env_data_dir = std::env::var_os("MOTIONS_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    let base_data_dir = launcher_args
+        .data_dir_override
+        .clone()
+        .or_else(|| env_data_dir.clone())
+        .unwrap_or_else(default_log_data_dir);
+    let boot_log = base_data_dir.join("desktop_launcher.log");
     install_panic_log_hook(boot_log.clone());
     append_launcher_log(
         &boot_log,
-        &format!("motions-lab {} launcher starting", env!("CARGO_PKG_VERSION")),
+        &format!(
+            "motions-lab {} launcher starting",
+            env!("CARGO_PKG_VERSION")
+        ),
     );
 
     let app_result = tauri::Builder::default()
@@ -729,23 +1025,43 @@ fn main() {
             let raw_data_dir = app
                 .path()
                 .app_data_dir()
-                .unwrap_or_else(|_| boot_data_dir.clone());
-            let data_dir = resolve_shared_data_dir(raw_data_dir);
+                .unwrap_or_else(|_| base_data_dir.clone());
+            let catalog_base = if launcher_args.data_dir_override.is_some() || env_data_dir.is_some() {
+                base_data_dir.clone()
+            } else {
+                resolve_shared_data_dir(raw_data_dir)
+            };
+            let SessionLaunchTarget {
+                session_id,
+                data_dir,
+                title,
+            } = resolve_initial_session_data_dir(
+                &catalog_base,
+                launcher_args.data_dir_override.as_deref(),
+                launcher_args.requested_session_id.as_deref(),
+            );
             let log_path = data_dir.join("desktop_launcher.log");
+            let session_label = match (session_id.as_deref(), title.as_deref()) {
+                (Some(id), Some(title)) => format!("{id} ({title})"),
+                (Some(id), None) => id.to_string(),
+                (None, Some(title)) => title.to_string(),
+                (None, None) => "default".to_string(),
+            };
+            append_launcher_log(
+                &log_path,
+                &format!(
+                    "resolved Training session launch target {session_label}; data_dir={}",
+                    data_dir.display()
+                ),
+            );
             append_launcher_log(&log_path, "setup entered (manual window build enabled)");
 
             let default_url = format!("http://127.0.0.1:{DEFAULT_PORT}");
-            // Quick non-mutating probe only for the browser fallback hint.
-            let early_fallback_url = discover_running_server(&data_dir)
-                .map(|(u, _)| u)
-                .or_else(|| {
-                    if fetch_health(&default_url).is_some() {
-                        Some(default_url.clone())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| default_url.clone());
+            let preferred_port = pick_loopback_port(DEFAULT_PORT).unwrap_or(DEFAULT_PORT);
+            // Read only the record here; network discovery stays off the UI thread.
+            // If no record exists, use the port selected for this session's engine.
+            let early_fallback_url = recorded_server_url(&data_dir)
+                .unwrap_or_else(|| format!("http://127.0.0.1:{preferred_port}"));
 
             let main_cfg: WindowConfig = match app
                 .config()
@@ -793,13 +1109,27 @@ fn main() {
             let app_handle = app.handle().clone();
             std::thread::spawn(move || {
                 let resolve_result: Result<String, String> = (|| {
-                    let reused_url = if let Some((discovered, health)) = discover_running_server(&data_dir)
-                    {
-                        try_restart_stale_server(&discovered, &health, env!("CARGO_PKG_VERSION"))
-                    } else if let Some(health) = fetch_health(&default_url) {
-                        try_restart_stale_server(&default_url, &health, env!("CARGO_PKG_VERSION"))
+                    let discovered = discover_running_server(&data_dir)?;
+                    let reused_url = if let Some((discovered, health)) = discovered {
+                        log_active_job_protection(&log_path, &data_dir, &health);
+                        try_restart_stale_server(
+                            &discovered,
+                            &health,
+                            env!("CARGO_PKG_VERSION"),
+                            &data_dir,
+                        )?
                     } else {
-                        None
+                        if let Some(health) = fetch_health_for_data_dir(&default_url, &data_dir) {
+                            log_active_job_protection(&log_path, &data_dir, &health);
+                            try_restart_stale_server(
+                                &default_url,
+                                &health,
+                                env!("CARGO_PKG_VERSION"),
+                                &data_dir,
+                            )?
+                        } else {
+                            None
+                        }
                     };
 
                     if let Some(url) = reused_url {
@@ -810,11 +1140,10 @@ fn main() {
                         return Ok(url);
                     }
 
-                    // No healthy server to reuse -> start bundled engine.
-                    let port = match pick_loopback_port(DEFAULT_PORT) {
-                        Ok(p) => p,
-                        Err(e) => return Err(format!("could not find a free loopback port: {e}")),
-                    };
+                    // No healthy server to reuse -> start this session's bundled engine.
+                    // The port was selected before the window was built; --port-fallback
+                    // covers a race with another session engine starting at the same time.
+                    let port = preferred_port;
                     let workbench_bin = match find_workbench_bin() {
                         Some(b) => b,
                         None => {
@@ -840,7 +1169,11 @@ fn main() {
                     })
                     .map(|(url, child)| {
                         *app_handle.state::<ServerState>().0.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(ManagedServer { child, url: url.clone() });
+                            Some(ManagedServer {
+                                child,
+                                url: url.clone(),
+                                data_dir: data_dir.clone(),
+                            });
                         url
                     })
                 })();
@@ -921,34 +1254,223 @@ fn main() {
                 .ok()
                 .and_then(|mut g| g.take())
             {
-                // Never kill the shared engine while CLI/MCP/training work is active.
-                if let Some(health) = fetch_health(&managed.url) {
-                    let active_jobs = health
-                        .pointer("/counts/active_jobs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let active_mcp = health
-                        .pointer("/counts/active_mcp_sessions")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    if active_jobs > 0 || active_mcp > 0 {
-                        return;
-                    }
+                let log_path = managed.data_dir.join("desktop_launcher.log");
+                // Never kill an engine when its state cannot be proven safe.
+                let Some(health) = fetch_health_for_data_dir(&managed.url, &managed.data_dir) else {
+                    append_launcher_log(
+                        &log_path,
+                        "switch/exit blocked: engine health or session identity is unavailable; leaving it running",
+                    );
+                    return;
+                };
+                if health.get("pid").and_then(Value::as_u64) != Some(u64::from(managed.child.id())) {
+                    append_launcher_log(
+                        &log_path,
+                        "switch/exit blocked: engine PID does not match the managed child; leaving it running",
+                    );
+                    return;
                 }
-                if request_graceful_shutdown(&managed.url) {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while Instant::now() < deadline {
-                        if matches!(managed.child.try_wait(), Ok(Some(_))) {
+                let Some(active_jobs) = health
+                    .pointer("/counts/active_jobs")
+                    .and_then(Value::as_u64)
+                else {
+                    append_launcher_log(
+                        &log_path,
+                        "switch/exit blocked: active-job count is unknown; leaving the engine running",
+                    );
+                    return;
+                };
+                let Some(active_mcp) = health
+                    .pointer("/counts/active_mcp_sessions")
+                    .and_then(Value::as_u64)
+                else {
+                    append_launcher_log(
+                        &log_path,
+                        "switch/exit blocked: MCP session count is unknown; leaving the engine running",
+                    );
+                    return;
+                };
+                if !can_restart_or_switch_safely(active_jobs) || active_mcp > 0 {
+                    append_launcher_log(
+                        &log_path,
+                        &format!(
+                            "switch/exit blocked: {active_jobs} active job(s) and {active_mcp} MCP session(s); engine was not killed or restarted"
+                        ),
+                    );
+                    return;
+                }
+                if !request_graceful_shutdown(&managed.url) {
+                    append_launcher_log(
+                        &log_path,
+                        "switch/exit blocked: graceful shutdown was declined; leaving the engine running",
+                    );
+                    return;
+                }
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    match managed.child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => {}
+                        Err(e) => {
+                            append_launcher_log(
+                                &log_path,
+                                &format!("could not check engine process after shutdown: {e}"),
+                            );
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(50));
                     }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                let _ = managed.child.kill();
-                let _ = managed.child.wait();
+                // Do not force-kill a server that is still alive after a graceful request.
+                append_launcher_log(
+                    &log_path,
+                    "graceful shutdown did not finish; leaving the engine running",
+                );
             }
         }
     });
+}
+
+#[cfg(test)]
+mod adr038_session_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_base(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "motions_adr038_{name}_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn session_record(id: &str, data_dir: &Path, status: &str) -> serde_json::Value {
+        json!({
+            "session_id": id,
+            "title": format!("{id} title"),
+            "data_dir": data_dir.display().to_string(),
+            "status": status,
+            "created_at_ms": 0,
+            "updated_at_ms": 0
+        })
+    }
+
+    fn write_catalog(base: &Path, catalog: serde_json::Value) {
+        fs::write(
+            base.join("sessions.json"),
+            serde_json::to_string(&catalog).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn missing_catalog_falls_back_to_base() {
+        let base = test_base("missing");
+        let target = resolve_initial_session_data_dir(&base, None, None);
+        assert_eq!(target.data_dir, base);
+        assert!(target.session_id.is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn last_opened_selects_its_data_dir() {
+        let base = test_base("last_opened");
+        let second = base.join("sessions/session_0002");
+        write_catalog(
+            &base,
+            json!({
+                "version": 1,
+                "sessions": [
+                    session_record("session_0001", &base, "active"),
+                    session_record("session_0002", &second, "active")
+                ],
+                "default_session_id": "session_0001",
+                "last_opened_session_id": "session_0002"
+            }),
+        );
+        let target = resolve_initial_session_data_dir(&base, None, None);
+        assert_eq!(target.data_dir, second);
+        assert_eq!(target.session_id.as_deref(), Some("session_0002"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explicit_session_overrides_last_opened() {
+        let base = test_base("explicit");
+        let second = base.join("sessions/session_0002");
+        let third = base.join("sessions/session_0003");
+        write_catalog(
+            &base,
+            json!({
+                "version": 1,
+                "sessions": [
+                    session_record("session_0001", &base, "active"),
+                    session_record("session_0002", &second, "active"),
+                    session_record("session_0003", &third, "active")
+                ],
+                "default_session_id": "session_0001",
+                "last_opened_session_id": "session_0002"
+            }),
+        );
+        let target = resolve_initial_session_data_dir(&base, None, Some("session_0003"));
+        assert_eq!(target.data_dir, third);
+        assert_eq!(target.session_id.as_deref(), Some("session_0003"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archived_last_opened_falls_back_to_default_or_base() {
+        let base = test_base("archived");
+        let archived = base.join("sessions/session_0002");
+        write_catalog(
+            &base,
+            json!({
+                "version": 1,
+                "sessions": [
+                    session_record("session_0001", &base, "active"),
+                    session_record("session_0002", &archived, "archived")
+                ],
+                "default_session_id": "session_0001",
+                "last_opened_session_id": "session_0002"
+            }),
+        );
+        let target = resolve_initial_session_data_dir(&base, None, None);
+        assert_eq!(target.data_dir, base);
+
+        write_catalog(
+            &base,
+            json!({
+                "version": 1,
+                "sessions": [session_record("session_0002", &archived, "archived")],
+                "default_session_id": "missing",
+                "last_opened_session_id": "session_0002"
+            }),
+        );
+        let target = resolve_initial_session_data_dir(&base, None, None);
+        assert_eq!(target.data_dir, base);
+        let explicit = resolve_initial_session_data_dir(&base, None, Some("session_0002"));
+        assert_eq!(explicit.data_dir, archived);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_catalog_falls_back_gracefully() {
+        let base = test_base("corrupt");
+        fs::write(base.join("sessions.json"), "{not valid JSON").unwrap();
+        let target = resolve_initial_session_data_dir(&base, None, None);
+        assert_eq!(target.data_dir, base);
+        assert!(target.session_id.is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn active_jobs_block_restart_or_switch() {
+        assert!(!can_restart_or_switch_safely(1));
+        assert!(can_restart_or_switch_safely(0));
+    }
 }
 
 #[cfg(test)]
@@ -962,10 +1484,17 @@ mod tests {
         assert!(!is_newer_version("0.1.1", "0.1.1"));
         let running_job = json!({"version": "0.1.0-beta", "counts": {"active_jobs": 1}, "pid": 42});
         assert!(!should_restart_server_for_upgrade(&running_job, "0.1.1"));
-        let idle_old = json!({"version": "0.1.0-beta", "counts": {"active_jobs": 0}, "pid": 42, "bin_path": "/nonexistent/place/motions-workbench.exe"});
+        let unknown_jobs = json!({"version": "0.1.0-beta", "counts": {"active_mcp_sessions": 0}});
+        assert!(!should_restart_server_for_upgrade(&unknown_jobs, "0.1.1"));
+        let unknown_mcp = json!({"version": "0.1.0-beta", "counts": {"active_jobs": 0}});
+        assert!(!should_restart_server_for_upgrade(&unknown_mcp, "0.1.1"));
+        let idle_old = json!({"version": "0.1.0-beta", "counts": {"active_jobs": 0, "active_mcp_sessions": 0}, "pid": 42, "bin_path": "/nonexistent/place/motions-workbench.exe"});
         assert!(should_restart_server_for_upgrade(&idle_old, "0.1.1"));
-        let idle_same_missing_bin = json!({"version": "0.1.2", "counts": {"active_jobs": 0}, "pid": 42});
-        assert!(!should_restart_server_for_upgrade(&idle_same_missing_bin, "0.1.2"));
+        let idle_same_missing_bin = json!({"version": "0.1.3", "counts": {"active_jobs": 0, "active_mcp_sessions": 0}, "pid": 42});
+        assert!(!should_restart_server_for_upgrade(
+            &idle_same_missing_bin,
+            "0.1.3"
+        ));
     }
 
     #[test]
@@ -977,14 +1506,21 @@ mod tests {
         let js = splash_write_js(&html);
         assert!(js.starts_with("document.open();document.write("));
         let up = splash_update_js(evil, evil, true);
-        assert!(up.contains(".textContent="), "uses textContent (never innerHTML) so raw tags never parse");
-        assert!(up.contains(&js_str(evil)), "value is JSON-string-escaped into JS literal");
+        assert!(
+            up.contains(".textContent="),
+            "uses textContent (never innerHTML) so raw tags never parse"
+        );
+        assert!(
+            up.contains(&js_str(evil)),
+            "value is JSON-string-escaped into JS literal"
+        );
         assert!(up.contains("\\\"quotes\\\""));
     }
 
     #[test]
     fn shared_data_dir_prefers_existing_legacy_index() {
-        let base = std::env::temp_dir().join(format!("motions_desktop_test_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("motions_desktop_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("org.motions.workbench")).unwrap();
         fs::write(base.join("org.motions.workbench/project_index.json"), "{}").unwrap();

@@ -31,7 +31,8 @@ pub fn render_logo_lines(
         return render_fallback_wordmark(height_rows);
     }
 
-    let Some((png_bytes, _)) = motions_workbench::embedded::lookup_ui_asset("assets/logo.png") else {
+    let Some((png_bytes, _)) = motions_workbench::embedded::lookup_ui_asset("assets/logo.png")
+    else {
         return render_fallback_wordmark(height_rows);
     };
     let Ok(decoded) = image::load_from_memory(png_bytes) else {
@@ -133,7 +134,12 @@ fn render_fallback_wordmark(height_rows: u16) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = FALLBACK_WORDMARK
         .iter()
         .take(height_rows as usize)
-        .map(|row| Line::from(Span::styled((*row).to_string(), Style::default().add_modifier(Modifier::BOLD))))
+        .map(|row| {
+            Line::from(Span::styled(
+                (*row).to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ))
+        })
         .collect();
     while lines.len() < height_rows as usize {
         lines.push(Line::from(""));
@@ -150,13 +156,18 @@ mod tests {
         for mode in [ColorMode::TrueColor, ColorMode::Ansi256, ColorMode::NoColor] {
             let lines = render_logo_lines(22, 8, (0x1e, 0x1c, 0x1a), mode);
             assert_eq!(lines.len(), 8, "mode={mode:?}");
-            let has_content = lines.iter().any(|l| l.spans.iter().any(|s| !s.content.trim().is_empty()));
+            let has_content = lines
+                .iter()
+                .any(|l| l.spans.iter().any(|s| !s.content.trim().is_empty()));
             assert!(has_content, "expected non-blank logo output in {mode:?}");
         }
         let tc = render_logo_lines(22, 8, (0x1e, 0x1c, 0x1a), ColorMode::TrueColor);
         let has_half_block = tc
             .iter()
             .any(|l| l.spans.iter().any(|s| s.content.contains('▀')));
-        assert!(has_half_block, "TrueColor logo should use half-block glyphs");
+        assert!(
+            has_half_block,
+            "TrueColor logo should use half-block glyphs"
+        );
     }
 }

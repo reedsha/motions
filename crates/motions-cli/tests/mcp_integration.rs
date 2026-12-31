@@ -236,7 +236,7 @@ async fn mcp_tools_call_over_memory_transport_with_images_and_submit() {
 
     // tools/list
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 70);
+    assert_eq!(tools.len(), 80);
 
     // pipeline_status
     assert_eq!(response_by_id(&responses, 3)["result"]["isError"], json!(false));
@@ -1681,7 +1681,7 @@ async fn mcp_slice_1b_label_create_status_labels_tag_tags_filters_and_extract_fl
     let tools = response_by_id(&responses, 1)["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 70);
+    assert_eq!(tools.len(), 80);
     assert!(tools.iter().any(|t| t["name"] == json!("labels_tag")));
     assert!(tools.iter().any(|t| {
         t["name"] == json!("label_create")
@@ -1912,7 +1912,7 @@ async fn mcp_slice_1a_exercises_save_and_signals_compute() {
     let tools = response_by_id(&responses, 1)["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 70);
+    assert_eq!(tools.len(), 80);
     assert!(tools.iter().any(|t| t["name"] == json!("exercises_save")));
     assert!(tools.iter().any(|t| t["name"] == json!("signals_compute")));
 
@@ -2009,6 +2009,7 @@ async fn mcp_slice_2_3_methods_evaluate_dots_import_and_joint_map() {
                 kind: Some("cuda".to_string()),
                 name: Some("Test GPU".to_string()),
             }),
+            ..Default::default()
         });
         idx.save_atomic(&state.index_path).unwrap();
     }
@@ -2111,7 +2112,7 @@ async fn mcp_slice_2_3_methods_evaluate_dots_import_and_joint_map() {
     let tools = response_by_id(&responses, 1)["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 70);
+    assert_eq!(tools.len(), 80);
     for name in ["methods_save", "methods_list", "runs_evaluate", "dots_import"] {
         assert!(tools.iter().any(|t| t["name"] == json!(name)), "missing MCP tool {name}");
     }

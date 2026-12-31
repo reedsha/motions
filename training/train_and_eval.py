@@ -1128,6 +1128,11 @@ def select_and_refit(
         "selection_video_ids": selection_plan.get("selection_video_ids", []),
         "fit_samples": len(fit_pool),
         "fit_person_ids": selection_plan.get("fit_person_ids", []),
+        "train_person_ids": sorted(
+            set(selection_plan.get("fit_person_ids", []) or [])
+            | set(refit_meta.get("refit_person_ids", []) or [])
+            | set(train_all_people)
+        ),
         "internal_holdout_person_ids": selection_plan.get(
             "internal_holdout_person_ids", []
         ),
@@ -1153,6 +1158,506 @@ def select_and_refit(
 
 
 _ONNX_OUTPUT_ORDER = ["embedding", "phase_logits", "quality_logit", "joint_fault_logits"]
+
+
+# --------------------------------------------------------------------------- #
+# ADR-038 v2 Slice 2: single-parent `continue` (weight continuation)
+# --------------------------------------------------------------------------- #
+
+
+def _continue_fail(reason_code: str, message: str, details: dict[str, Any] | None = None) -> None:
+    """Prints ONE compact JSON line on stderr, then exits non-zero (SystemExit)."""
+    payload: dict[str, Any] = {"error": message, "reason_code": reason_code}
+    if details is not None:
+        payload["details"] = details
+    sys.stdout.flush()
+    print(json.dumps(payload, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+    raise SystemExit(message)
+
+
+def _resolve_parent_checkpoint(
+    parent_run_dir: Path | None, parent_encoder: Path | None
+) -> Path:
+    if parent_encoder is not None:
+        return Path(parent_encoder)
+    if parent_run_dir is not None:
+        run_dir = Path(parent_run_dir)
+        for candidate in (
+            run_dir / "artifacts" / "best_encoder.pt",
+            run_dir / "best_encoder.pt",
+        ):
+            if candidate.is_file():
+                return candidate
+        return run_dir / "artifacts" / "best_encoder.pt"
+    return Path("best_encoder.pt")
+
+
+def _load_parent_state_dict(checkpoint: Path, run_id: str) -> dict[str, Any]:
+    """Loads a parent checkpoint; any failure is `incompatible_parent_models`."""
+    try:
+        obj = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    except Exception:
+        try:
+            obj = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        except Exception as exc:
+            _continue_fail(
+                "incompatible_parent_models",
+                f"Parent checkpoint {checkpoint} for run {run_id} could not be loaded: {exc}",
+                {"parent_run_id": run_id, "checkpoint": str(checkpoint), "error_detail": str(exc)},
+            )
+    if not isinstance(obj, dict) or not obj or not all(
+        isinstance(v, torch.Tensor) for v in obj.values()
+    ):
+        _continue_fail(
+            "incompatible_parent_models",
+            f"Parent checkpoint {checkpoint} for run {run_id} is not a MovementEncoder state_dict.",
+            {"parent_run_id": run_id, "checkpoint": str(checkpoint)},
+        )
+    return obj
+
+
+def _infer_parent_encoder_dims(state_dict: dict[str, Any], run_id: str, checkpoint: Path) -> dict[str, int]:
+    try:
+        w0 = state_dict["backbone.net.0.weight"]
+        proj = state_dict["backbone.proj.weight"]
+        fault_w = state_dict["fault_head.weight"]
+        phase_w = state_dict["phase_head.weight"]
+    except KeyError as exc:
+        _continue_fail(
+            "incompatible_parent_models",
+            f"Parent checkpoint {checkpoint} for run {run_id} is not a MovementEncoder "
+            f"state_dict (missing {exc}); cannot infer encoder dimensions.",
+            {"parent_run_id": run_id, "checkpoint": str(checkpoint), "missing_key": str(exc)},
+        )
+    hidden_dim = int(w0.shape[0])
+    in_channels = int(w0.shape[1])
+    if (in_channels - 1) % 3 != 0:
+        _continue_fail(
+            "incompatible_parent_models",
+            f"Parent checkpoint {checkpoint} for run {run_id} has backbone input "
+            f"channels {in_channels}, expected 3*num_joints+1.",
+            {"parent_run_id": run_id, "checkpoint": str(checkpoint), "in_channels": in_channels},
+        )
+    return {
+        "num_joints": (in_channels - 1) // 3,
+        "hidden_dim": hidden_dim,
+        "embed_dim": int(proj.shape[0]),
+        "num_phases": int(phase_w.shape[0]),
+        "num_faults": int(fault_w.shape[0]),
+    }
+
+
+def _parent_report_best_row(report: dict[str, Any]) -> dict[str, Any] | None:
+    results = report.get("results") if isinstance(report.get("results"), list) else []
+    selected = report.get("selected_model")
+    fallback: dict[str, Any] | None = None
+    for row in results or []:
+        if not isinstance(row, dict):
+            continue
+        if fallback is None:
+            fallback = row
+        if selected is not None and row.get("model") != selected:
+            continue
+        try:
+            budget = float(row.get("label_budget", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            budget = 0.0
+        if budget == 1.0:
+            return row
+    if selected is not None:
+        for row in results or []:
+            if isinstance(row, dict) and row.get("model") == selected:
+                return row
+    return fallback
+
+
+def _row_metrics(row: dict[str, Any] | None) -> dict[str, float]:
+    if not isinstance(row, dict):
+        return {"phase_accuracy": 0.0, "rep_count_mae": 0.0, "quality_f1": 0.0, "fault_f1": 0.0}
+    def _f(key: str) -> float:
+        try:
+            return float(row.get(key, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    return {
+        "phase_accuracy": _f("phase_accuracy"),
+        "rep_count_mae": _f("rep_count_mae"),
+        "quality_f1": _f("quality_f1"),
+        "fault_f1": _f("fault_f1"),
+    }
+
+
+def _row_val_metrics(row: dict[str, Any] | None) -> dict[str, float]:
+    if not isinstance(row, dict):
+        return {"phase_accuracy": 0.0, "rep_count_mae": 0.0, "quality_f1": 0.0, "fault_f1": 0.0}
+    def _f(key: str, alt: str) -> float:
+        try:
+            raw = row.get(key, row.get(alt, 0.0))
+            return float(raw or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    return {
+        "phase_accuracy": _f("val_phase_accuracy", "phase_accuracy"),
+        "rep_count_mae": _f("val_rep_count_mae", "rep_count_mae"),
+        "quality_f1": _f("val_quality_f1", "quality_f1"),
+        "fault_f1": _f("val_fault_f1", "fault_f1"),
+    }
+
+
+def load_parent_continue_context(
+    parent_run_dir: Path | None, parent_encoder: Path | None
+) -> dict[str, Any]:
+    """Resolves + reads the single-parent `continue` context (ADR-038 Slice 2).
+
+    Resolves the checkpoint (`parent_encoder` override, else
+    `<parent-run-dir>/artifacts/best_encoder.pt`, else
+    `<parent-run-dir>/best_encoder.pt`), failing cleanly with one-line
+    stderr JSON `{"error": ..., "reason_code": "incompatible_parent_models", ...}`
+    when the checkpoint is missing or invalid. Reads the parent
+    `benchmark_report.json` (when present) for lineage: `parent_run_id`
+    (folder name fallback), `parent_selected_model`, inherited epochs
+    (`parent_epochs + parent_inherited_epochs`, where the parent's own
+    epochs come from `report["epochs"]` / `selection.epochs` /
+    `selection.train_epochs` / `#results` budget-1.0 row fallback and its
+    inherited epochs from `report["inherited_epochs"]` /
+    `selection.inherited_epochs`), the union of recorded train people
+    (`selection.refit_person_ids`, `selection.train_person_ids`,
+    `selection.fit_person_ids`, `label_summary.train_person_ids`), and
+    the parent's recorded best-budget-1.0 `val_*`/`test` metrics.
+    Returns the context dict (including the loaded `state_dict`, inferred
+    encoder `dims`, resolved `checkpoint_path`, and the raw `report`).
+    """
+    checkpoint = _resolve_parent_checkpoint(parent_run_dir, parent_encoder)
+    if parent_run_dir is not None:
+        run_dir = Path(parent_run_dir)
+        run_id_candidates = [run_dir.name]
+        if run_dir.name == "artifacts" and run_dir.parent.name:
+            run_id_candidates.append(run_dir.parent.name)
+        parent_run_id = run_id_candidates[-1] if len(run_id_candidates) > 1 else run_id_candidates[0]
+    elif checkpoint.parent.name == "artifacts":
+        parent_run_id = checkpoint.parent.parent.name or checkpoint.stem
+    else:
+        parent_run_id = checkpoint.stem or "parent"
+    if not parent_run_id:
+        parent_run_id = "parent"
+
+    report: dict[str, Any] = {}
+    if parent_run_dir is not None:
+        run_dir = Path(parent_run_dir)
+        for candidate in (
+            run_dir / "artifacts" / "benchmark_report.json",
+            run_dir / "benchmark_report.json",
+        ):
+            if candidate.is_file():
+                try:
+                    doc = json.loads(candidate.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    doc = {}
+                if isinstance(doc, dict):
+                    report = doc
+                break
+
+    report_run_id = report.get("run_id")
+    if isinstance(report_run_id, str) and report_run_id.strip():
+        parent_run_id = report_run_id.strip()
+    elif isinstance(report.get("parent_run_id"), str) and str(report["parent_run_id"]).strip():
+        parent_run_id = str(report["parent_run_id"]).strip()
+
+    if not checkpoint.is_file():
+        _continue_fail(
+            "incompatible_parent_models",
+            f"Parent checkpoint not found for run {parent_run_id}: {checkpoint}. "
+            "Pass --parent-run-dir pointing at a completed run (with artifacts/best_encoder.pt) "
+            "or --parent-encoder with an explicit checkpoint path.",
+            {
+                "parent_run_id": parent_run_id,
+                "checkpoint": str(checkpoint),
+                "parent_run_dir": str(parent_run_dir) if parent_run_dir is not None else None,
+            },
+        )
+
+    state_dict = _load_parent_state_dict(checkpoint, parent_run_id)
+    dims = _infer_parent_encoder_dims(state_dict, parent_run_id, checkpoint)
+
+    selection = report.get("selection") if isinstance(report.get("selection"), dict) else {}
+    label_summary = report.get("label_summary") if isinstance(report.get("label_summary"), dict) else {}
+    parent_selected_model = report.get("selected_model")
+    if not isinstance(parent_selected_model, str) or not parent_selected_model.strip():
+        parent_selected_model = None
+
+    def _int_or_zero(value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    parent_epochs = 0
+    for source in (report, selection):
+        for key in ("epochs", "parent_epochs", "train_epochs"):
+            if source.get(key) is not None:
+                parent_epochs = _int_or_zero(source.get(key))
+                break
+        if parent_epochs:
+            break
+    parent_inherited = 0
+    for source in (report, selection):
+        for key in ("inherited_epochs", "parent_inherited_epochs", "inherited_epochs_total"):
+            if source.get(key) is not None:
+                parent_inherited = _int_or_zero(source.get(key))
+                break
+        if parent_inherited:
+            break
+    best_row = _parent_report_best_row(report)
+    inherited_epochs_total = parent_epochs + parent_inherited
+
+    parent_train_people: set[str] = set()
+    for source, keys in (
+        (selection, ("refit_person_ids", "train_person_ids", "fit_person_ids")),
+        (label_summary, ("train_person_ids",)),
+        (report, ("train_person_ids",)),
+    ):
+        for key in keys:
+            vals = source.get(key)
+            if isinstance(vals, list):
+                parent_train_people.update(str(v) for v in vals if str(v).strip())
+
+    parent_val_metrics = _row_val_metrics(best_row)
+    parent_test_metrics = _row_metrics(best_row)
+    recorded_val_combined = None
+    if isinstance(best_row, dict) and best_row.get("val_combined_score") is not None:
+        try:
+            recorded_val_combined = float(best_row["val_combined_score"])
+        except (TypeError, ValueError):
+            recorded_val_combined = None
+    if recorded_val_combined is not None:
+        parent_val_metrics_out = {**parent_val_metrics, "combined_score": float(recorded_val_combined)}
+    else:
+        parent_val_metrics_out = {**parent_val_metrics, "combined_score": float(_combined(parent_val_metrics))}
+    parent_test_metrics_out = {**parent_test_metrics, "combined_score": float(_combined(parent_test_metrics))}
+
+    return {
+        "parent_run_id": parent_run_id,
+        "parent_run_dir": Path(parent_run_dir) if parent_run_dir is not None else None,
+        "checkpoint_path": checkpoint,
+        "state_dict": state_dict,
+        "dims": dims,
+        "report": report,
+        "parent_selected_model": parent_selected_model,
+        "parent_epochs": int(parent_epochs),
+        "parent_inherited_epochs": int(parent_inherited),
+        "inherited_epochs_total": int(inherited_epochs_total),
+        "parent_train_person_ids": sorted(parent_train_people),
+        "parent_val_metrics": parent_val_metrics_out,
+        "parent_test_metrics": parent_test_metrics_out,
+    }
+
+
+def _build_parent_encoder(ctx: dict[str, Any], device: torch.device) -> MovementEncoder:
+    """Builds a `MovementEncoder` from the parent context (strict loadDict)."""
+    dims = ctx["dims"]
+    model = MovementEncoder(
+        num_joints=int(dims["num_joints"]),
+        hidden_dim=int(dims["hidden_dim"]),
+        embed_dim=int(dims["embed_dim"]),
+    )
+    try:
+        model.load_state_dict(ctx["state_dict"], strict=True)
+    except (RuntimeError, KeyError, ValueError) as exc:
+        _continue_fail(
+            "incompatible_parent_models",
+            f"Parent checkpoint {ctx['checkpoint_path']} for run {ctx['parent_run_id']} "
+            f"does not match the inferred MovementEncoder architecture: {exc}",
+            {
+                "parent_run_id": ctx["parent_run_id"],
+                "checkpoint": str(ctx["checkpoint_path"]),
+                "dims": dims,
+                "error_detail": str(exc),
+            },
+        )
+    model.to(device)
+    return model
+
+
+def _validate_continue_untouched_val(
+    val_samples: list[dict[str, Any]], ctx: dict[str, Any]
+) -> None:
+    """Zero-val / parent-train-overlap guard (before any fit or test eval)."""
+    val_people = sorted({str(s["person_id"]) for s in val_samples or [] if s.get("person_id") is not None})
+    parent_people = sorted(ctx.get("parent_train_person_ids") or [])
+    overlap = sorted(set(val_people) & set(parent_people))
+    if not val_samples:
+        _continue_fail(
+            "validation_required_for_lineage",
+            "Strategy 'continue' requires a non-empty untouched val split for "
+            "candidate selection; the current index has no val samples. Assign "
+            "val people (person-level splits) from people no parent trained on, "
+            "then retry. No locked-test evaluations were consumed.",
+            {
+                "strategy": "continue",
+                "parent_run_id": ctx.get("parent_run_id"),
+                "val_samples": 0,
+                "val_person_ids": val_people,
+                "parent_train_person_ids": parent_people,
+                "inherited_train_person_ids": parent_people,
+                "overlapping_person_ids": overlap,
+                "test_evaluations_consumed": 0,
+            },
+        )
+    if overlap:
+        _continue_fail(
+            "validation_required_for_lineage",
+            "Validation person(s) "
+            f"{overlap} were already trained on by the parent run and cannot pose "
+            "as an untouched holdout for strategy 'continue'. No locked-test "
+            "evaluations were consumed.",
+            {
+                "strategy": "continue",
+                "parent_run_id": ctx.get("parent_run_id"),
+                "val_person_ids": val_people,
+                "parent_train_person_ids": parent_people,
+                "inherited_train_person_ids": parent_people,
+                "overlapping_person_ids": overlap,
+                "person_ids": overlap,
+                "test_evaluations_consumed": 0,
+            },
+        )
+
+
+def _eval_split_metrics(model: MovementEncoder, samples: list[dict[str, Any]], device: torch.device) -> dict[str, float]:
+    if not samples:
+        return {"phase_accuracy": 0.0, "rep_count_mae": 0.0, "quality_f1": 0.0, "fault_f1": 0.0}
+    loader = DataLoader(WindowDataset(samples), batch_size=min(32, len(samples)), shuffle=False)
+    return evaluate_encoder(model, loader, device=device)
+
+
+def _continue_parent_comparisons(
+    ctx: dict[str, Any],
+    parent_model: MovementEncoder,
+    val_samples: list[dict[str, Any]],
+    test_samples: list[dict[str, Any]],
+    device: torch.device,
+) -> list[dict[str, Any]]:
+    p_val = _eval_split_metrics(parent_model, val_samples, device)
+    p_test = _eval_split_metrics(parent_model, test_samples, device)
+    return [
+        {
+            "parent_run_id": ctx["parent_run_id"],
+            "parent_dir": str(ctx["parent_run_dir"]) if ctx.get("parent_run_dir") is not None else None,
+            "selected_model": ctx.get("parent_selected_model"),
+            "val": {**p_val, "combined_score": float(_combined(p_val))},
+            "test": {**p_test, "combined_score": float(_combined(p_test))},
+            "val_combined_score": float(_combined(p_val)),
+            "recorded_val_metrics": ctx.get("parent_val_metrics"),
+            "recorded_test_metrics": ctx.get("parent_test_metrics"),
+        }
+    ]
+
+
+def run_continue_training(
+    *,
+    ctx: dict[str, Any],
+    train_samples: list[dict[str, Any]],
+    val_samples: list[dict[str, Any]],
+    test_samples: list[dict[str, Any]],
+    epochs: int,
+    seed: int,
+    device: torch.device,
+    results: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Trains ONE continued model from the loaded parent weights.
+
+    Selection is strictly on untouched `val` (`selected_on="val"`): the
+    continued model is fine-tuned from the parent `state_dict` on `train`
+    (warm start; fresh optimizer — `optimizer_resume=False`,
+    `weight_init_from_parent=True`), then evaluated on val. The single
+    val-selected continued model is evaluated ONCE on locked `test`
+    (plus parent val/test metrics recomputed on identical current splits
+    for a fair `parent_comparisons` entry). Never uses
+    `internal_train_holdout` / `single_train_person_no_holdout`.
+    """
+    dev = device or torch.device("cpu")
+    results = results if results is not None else []
+
+    # Parent model on identical current splits (fair comparison) + a pristine
+    # pre-training snapshot proving the warm start came from the parent.
+    parent_model = _build_parent_encoder(ctx, dev)
+    parent_comparisons = _continue_parent_comparisons(ctx, parent_model, val_samples, test_samples, dev)
+    parent_initial_state = {k: v.detach().cpu().clone() for k, v in parent_model.state_dict().items()}
+
+    # Warm-start continued training from the loaded parent weights.
+    continued = _build_parent_encoder(ctx, dev)
+    torch.manual_seed(int(seed))
+    train_loader = DataLoader(
+        WindowDataset(list(train_samples)),
+        batch_size=min(16, len(train_samples)),
+        shuffle=True,
+        drop_last=(len(train_samples) > 16 and len(train_samples) % 16 == 1),
+    )
+    train_supervised(continued, train_loader, epochs=int(epochs), device=dev)
+    continued = continued.to("cpu")
+    continued.eval()
+
+    val_metrics = _eval_split_metrics(continued, val_samples, torch.device("cpu"))
+    test_metrics = _eval_split_metrics(continued, test_samples, torch.device("cpu"))
+    per_exercise = evaluate_encoder_per_exercise(continued, test_samples, device=torch.device("cpu"))
+    per_tag = evaluate_encoder_per_tag(continued, test_samples, device=torch.device("cpu"))
+
+    selected_model = str(ctx.get("parent_selected_model") or "parent_continued")
+    row: dict[str, Any] = {
+        "model": selected_model,
+        "label_budget": 1.0,
+        **test_metrics,
+        "val_phase_accuracy": float(val_metrics["phase_accuracy"]),
+        "val_quality_f1": float(val_metrics["quality_f1"]),
+        "val_fault_f1": float(val_metrics["fault_f1"]),
+        "val_combined_score": float(_combined(val_metrics)),
+        "per_exercise": per_exercise,
+        "metrics_by_tag": per_tag,
+        "strategy": "continue",
+        "parent_run_id": ctx["parent_run_id"],
+    }
+    results.append(row)
+    attach_selected_metrics_by_tag(results, selected_model, per_tag)
+
+    train_people = sorted({str(s["person_id"]) for s in train_samples})
+    val_people = sorted({str(s["person_id"]) for s in val_samples})
+    selection = {
+        "selected_on": "val",
+        "strategy": "continue",
+        "selection_samples": len(val_samples),
+        "selection_person_ids": val_people,
+        "selection_video_ids": sorted({str(s["video_id"]) for s in val_samples}),
+        "fit_samples": len(train_samples),
+        "fit_person_ids": train_people,
+        "train_person_ids": train_people,
+        "internal_holdout_person_ids": [],
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "test_samples": len(test_samples),
+        "refit_on_full_train": False,
+        "refit_fit_samples": len(train_samples),
+        "refit_person_ids": train_people,
+        "pre_refit_test_metrics": None,
+        "parent_run_id": ctx["parent_run_id"],
+        "parent_train_person_ids": list(ctx.get("parent_train_person_ids") or []),
+        "optimizer_resume": False,
+        "weight_init_from_parent": True,
+    }
+    return {
+        "best_model": continued,
+        "best_name": selected_model,
+        "best_score": float(_combined(val_metrics)),
+        "selected_on": "val",
+        "results": results,
+        "selection": selection,
+        "selected_per_exercise": per_exercise,
+        "selected_per_tag": per_tag,
+        "parent_comparisons": parent_comparisons,
+        "parent_initial_state": parent_initial_state,
+        "val_metrics": val_metrics,
+        "test_metrics": test_metrics,
+    }
+
 
 
 def evaluate_onnx_samples(
@@ -1541,6 +2046,37 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "cpu", "cuda", "mps"),
         help="Device for --selftest (default: auto -> cuda -> mps -> cpu).",
     )
+    parser.add_argument(
+        "--strategy",
+        type=str,
+        default="from_scratch",
+        choices=["from_scratch", "continue"],
+        help="Training strategy (ADR-038 Slice 2): 'from_scratch' (default, unchanged) or single-parent 'continue' (warm start from --parent-run-dir).",
+    )
+    parser.add_argument(
+        "--parent-run-dir",
+        type=Path,
+        default=None,
+        help="Parent run directory for --strategy continue (requires artifacts/best_encoder.pt).",
+    )
+    parser.add_argument(
+        "--parent-encoder",
+        type=Path,
+        default=None,
+        help="Explicit parent checkpoint path; overrides <parent-run-dir>/artifacts/best_encoder.pt.",
+    )
+    parser.add_argument(
+        "--line-id",
+        type=str,
+        default=None,
+        help="Experiment line id recorded in benchmark_report.json (ADR-038).",
+    )
+    parser.add_argument(
+        "--session-id",
+        type=str,
+        default=None,
+        help="Training session id recorded in benchmark_report.json (ADR-038).",
+    )
     return parser
 
 
@@ -1603,6 +2139,26 @@ def main() -> None:
         samples, label_summary, config, rubrics_dir=args.rubrics_dir
     )
 
+    strategy = str(getattr(args, "strategy", "from_scratch") or "from_scratch")
+    line_id = getattr(args, "line_id", None)
+    session_id = getattr(args, "session_id", None)
+    parent_ctx: dict[str, Any] | None = None
+    val_all = [s for s in samples if s["split"] == "val"]
+    if strategy == "continue":
+        parent_run_dir = getattr(args, "parent_run_dir", None)
+        parent_encoder = getattr(args, "parent_encoder", None)
+        if parent_run_dir is None and parent_encoder is None:
+            _continue_fail(
+                "incompatible_parent_models",
+                "Strategy 'continue' requires --parent-run-dir (or --parent-encoder) "
+                "pointing at a completed parent run with artifacts/best_encoder.pt.",
+                {"strategy": "continue", "parent_run_dir": None, "parent_encoder": None},
+            )
+        parent_ctx = load_parent_continue_context(parent_run_dir, parent_encoder)
+        # Untouched-val + lineage person-leakage guardrail: BEFORE any model
+        # fit and BEFORE any locked-test evaluation (0 fits, 0 test evals on fail).
+        _validate_continue_untouched_val(val_all, parent_ctx)
+
     train_all = [s for s in samples if s["split"] == "train"]
     test_samples = [s for s in samples if s["split"] == "test"]
     if len(train_all) < 2 or len(test_samples) < 1:
@@ -1612,53 +2168,82 @@ def main() -> None:
             "Import recordings from multiple people and click Auto-Assign Splits."
         )
 
-    # Protocol P3: selection is fixed BEFORE any locked-test evaluation and
-    # NEVER touches `test` (see `determine_selection_split`).
-    selection_plan = determine_selection_split(samples, seed=seed)
-    selected_on = selection_plan["selected_on"]
-    selection_samples = selection_plan["selection_samples"]
-    fit_pool = selection_plan["fit_samples"] or train_all
-    print(
-        f"Selection (Protocol P3): selected_on={selected_on} "
-        f"selection_samples={len(selection_samples)} fit_samples={len(fit_pool)} "
-        f"test_samples={len(test_samples)} (test used only for locked reporting)"
-    )
-
     out_dir.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
-    # Baseline 1: Compiled Rust Angle Rules (locked-test reporting + val_* on selection split)
-    b1 = evaluate_rust_baseline(test_samples)
-    if selection_samples:
-        b1_sel = evaluate_rust_baseline(selection_samples)
-        b1["val_phase_accuracy"] = float(b1_sel["phase_accuracy"])
-        b1["val_quality_f1"] = float(b1_sel["quality_f1"])
-        b1["val_fault_f1"] = float(b1_sel["fault_f1"])
-        b1["val_combined_score"] = _combined(b1_sel)
-    else:  # pragma: no cover
-        b1["val_phase_accuracy"] = 0.0
-        b1["val_quality_f1"] = 0.0
-        b1["val_fault_f1"] = 0.0
-        b1["val_combined_score"] = 0.0
-    results.append(b1)
-    print(f"[baseline_1_rust_angle_rules] phase_acc={b1['phase_accuracy']:.3f} quality_f1={b1['quality_f1']:.3f}")
+    parent_comparisons: list[dict[str, Any]] = []
 
-    outcome = select_and_refit(
-        train_all=train_all,
-        test_samples=test_samples,
-        selection_plan=selection_plan,
-        epochs=epochs,
-        seed=seed,
-        device=device,
-        results=results,
-        val_samples_count=len([s for s in samples if s["split"] == "val"]),
-    )
-    best_model = outcome["best_model"]
-    best_name = outcome["best_name"]
-    selected_on = outcome["selected_on"]
-    results = outcome["results"]
-    selected_per_exercise = outcome["selected_per_exercise"]
-    selected_per_tag = outcome["selected_per_tag"]
-    selection_report = outcome["selection"]
+    if strategy == "continue":
+        assert parent_ctx is not None
+        print(
+            f"Continue (ADR-038 Slice 2): parent_run_id={parent_ctx['parent_run_id']} "
+            f"checkpoint={parent_ctx['checkpoint_path']} "
+            f"inherited_epochs={parent_ctx['inherited_epochs_total']} "
+            f"val_samples={len(val_all)} (selection strictly on untouched val)"
+        )
+        outcome = run_continue_training(
+            ctx=parent_ctx,
+            train_samples=train_all,
+            val_samples=val_all,
+            test_samples=test_samples,
+            epochs=epochs,
+            seed=seed,
+            device=device,
+            results=results,
+        )
+        best_model = outcome["best_model"]
+        best_name = outcome["best_name"]
+        selected_on = outcome["selected_on"]
+        results = outcome["results"]
+        selected_per_exercise = outcome["selected_per_exercise"]
+        selected_per_tag = outcome["selected_per_tag"]
+        selection_report = outcome["selection"]
+        parent_comparisons = outcome["parent_comparisons"]
+    else:
+        # Protocol P3: selection is fixed BEFORE any locked-test evaluation and
+        # NEVER touches `test` (see `determine_selection_split`).
+        selection_plan = determine_selection_split(samples, seed=seed)
+        selected_on = selection_plan["selected_on"]
+        selection_samples = selection_plan["selection_samples"]
+        fit_pool = selection_plan["fit_samples"] or train_all
+        print(
+            f"Selection (Protocol P3): selected_on={selected_on} "
+            f"selection_samples={len(selection_samples)} fit_samples={len(fit_pool)} "
+            f"test_samples={len(test_samples)} (test used only for locked reporting)"
+        )
+
+        # Baseline 1: Compiled Rust Angle Rules (locked-test reporting + val_* on selection split)
+        b1 = evaluate_rust_baseline(test_samples)
+        if selection_samples:
+            b1_sel = evaluate_rust_baseline(selection_samples)
+            b1["val_phase_accuracy"] = float(b1_sel["phase_accuracy"])
+            b1["val_quality_f1"] = float(b1_sel["quality_f1"])
+            b1["val_fault_f1"] = float(b1_sel["fault_f1"])
+            b1["val_combined_score"] = _combined(b1_sel)
+        else:  # pragma: no cover
+            b1["val_phase_accuracy"] = 0.0
+            b1["val_quality_f1"] = 0.0
+            b1["val_fault_f1"] = 0.0
+            b1["val_combined_score"] = 0.0
+        results.append(b1)
+        print(f"[baseline_1_rust_angle_rules] phase_acc={b1['phase_accuracy']:.3f} quality_f1={b1['quality_f1']:.3f}")
+
+        outcome = select_and_refit(
+            train_all=train_all,
+            test_samples=test_samples,
+            selection_plan=selection_plan,
+            epochs=epochs,
+            seed=seed,
+            device=device,
+            results=results,
+            val_samples_count=len(val_all),
+        )
+        best_model = outcome["best_model"]
+        best_name = outcome["best_name"]
+        selected_on = outcome["selected_on"]
+        results = outcome["results"]
+        selected_per_exercise = outcome["selected_per_exercise"]
+        selected_per_tag = outcome["selected_per_tag"]
+        selection_report = outcome["selection"]
 
     torch.save(best_model.state_dict(), out_dir / "best_encoder.pt")
 
@@ -1675,6 +2260,9 @@ def main() -> None:
 
     report = {
         "note": "Evaluated on local accepted/gold-labeled recordings using strict person-level splits.",
+        "strategy": strategy,
+        "line_id": line_id,
+        "session_id": session_id,
         "device": str(device),
         "bridge_version": bridge.bridge_version(),
         "split_summary": split_summary,
@@ -1687,6 +2275,19 @@ def main() -> None:
         "selected_per_tag": selected_per_tag,
         "results": results,
     }
+    if strategy == "continue":
+        assert parent_ctx is not None
+        report["parent_run_ids"] = [parent_ctx["parent_run_id"]]
+        report["parent_run_id"] = parent_ctx["parent_run_id"]
+        report["inherited_epochs"] = int(parent_ctx["inherited_epochs_total"])
+        report["parent_comparisons"] = parent_comparisons
+        report["parent_epochs"] = int(parent_ctx["parent_epochs"])
+        report["parent_inherited_epochs"] = int(parent_ctx["parent_inherited_epochs"])
+        report["optimizer_resume"] = False
+        report["weight_init_from_parent"] = True
+    else:
+        report["parent_run_ids"] = []
+        report["inherited_epochs"] = 0
     (out_dir / "benchmark_report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
