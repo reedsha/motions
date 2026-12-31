@@ -174,10 +174,14 @@ pub struct RubricFault {
     #[serde(default = "default_auto_label_enabled")]
     pub auto_label_enabled: bool,
     /// Joint fault targets this rubric fault maps to during training (`yes` verdict).
-    /// Must be a subset of `TARGET_JOINT_NAMES`. An explicit empty array means the fault
-    /// intentionally has no joint target; legacy files that omit the key use the starter fallback.
-    #[serde(default)]
-    pub target_joints: Vec<String>,
+    /// - `None` (key omitted): legacy/unset mapping — training falls back to `RUBRIC_FAULT_TO_JOINTS`
+    ///   (and reports unmapped custom fault IDs).
+    /// - `Some(vec![])` (explicit `[]`): intentional zero-joint target.
+    /// - `Some(joints)`: explicit canonical joint targets (subset of `TARGET_JOINT_NAMES`).
+    ///
+    /// `None` is skipped on serialization so an omitted key is never turned into `[]` on round-trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_joints: Option<Vec<String>>,
 }
 
 /// Versioned form rubric for one exercise.
@@ -222,21 +226,23 @@ impl Rubric {
                     );
                 }
             }
-            let mut seen_joints = BTreeSet::new();
-            for joint in &fault.target_joints {
-                if !TARGET_JOINT_NAMES.contains(&joint.as_str()) {
-                    bail!(
-                        "fault '{}' target_joints contains invalid joint '{}' (expected one of the 12 core body joints)",
-                        fault.id,
-                        joint
-                    );
-                }
-                if !seen_joints.insert(joint.as_str()) {
-                    bail!(
-                        "fault '{}' target_joints has duplicate joint '{}'",
-                        fault.id,
-                        joint
-                    );
+            if let Some(joints) = &fault.target_joints {
+                let mut seen_joints = BTreeSet::new();
+                for joint in joints {
+                    if !TARGET_JOINT_NAMES.contains(&joint.as_str()) {
+                        bail!(
+                            "fault '{}' target_joints contains invalid joint '{}' (expected one of the 12 core body joints)",
+                            fault.id,
+                            joint
+                        );
+                    }
+                    if !seen_joints.insert(joint.as_str()) {
+                        bail!(
+                            "fault '{}' target_joints has duplicate joint '{}'",
+                            fault.id,
+                            joint
+                        );
+                    }
                 }
             }
             if fault.decided_by == FaultDecider::Code
@@ -1248,8 +1254,12 @@ mod tests {
             assert!(llm_count >= 2, "{id} needs >=2 llm faults, got {llm_count}");
             assert!(!rubric.active_llm_fault_ids().is_empty());
             for f in &rubric.faults {
-                assert!(!f.target_joints.is_empty(), "starter fault {} has target_joints", f.id);
-                for j in &f.target_joints {
+                let joints = f
+                    .target_joints
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("starter fault {} has target_joints", f.id));
+                assert!(!joints.is_empty(), "starter fault {} has non-empty target_joints", f.id);
+                for j in joints {
                     assert!(TARGET_JOINT_NAMES.contains(&j.as_str()));
                 }
             }
@@ -1269,18 +1279,61 @@ mod tests {
         }))
         .expect("auto_label_enabled defaults to true");
         assert!(auto_default.auto_label_enabled);
-        assert!(auto_default.target_joints.is_empty());
+        assert_eq!(auto_default.target_joints, None);
+    }
+
+    #[test]
+    fn target_joints_tristate_serde_roundtrip_preserves_omitted_vs_explicit_empty() {
+        let omitted_json = serde_json::json!({
+            "id": "legacy_heel_lift",
+            "title": "Heel lift",
+            "description": "Heels rise off the floor.",
+            "decided_by": "llm"
+        });
+        let omitted: RubricFault = serde_json::from_value(omitted_json).unwrap();
+        assert_eq!(omitted.target_joints, None);
+        let ser_omitted = serde_json::to_value(&omitted).unwrap();
+        assert!(ser_omitted.get("target_joints").is_none(), "omitted target_joints must stay omitted: {ser_omitted}");
+
+        let explicit_empty: RubricFault = serde_json::from_value(serde_json::json!({
+            "id": "qualitative_only",
+            "title": "Qualitative only",
+            "description": "Intentionally unmapped.",
+            "decided_by": "llm",
+            "target_joints": []
+        }))
+        .unwrap();
+        assert_eq!(explicit_empty.target_joints, Some(Vec::new()));
+        let ser_empty = serde_json::to_value(&explicit_empty).unwrap();
+        assert_eq!(ser_empty["target_joints"], serde_json::json!([]));
+
+        let explicit_list: RubricFault = serde_json::from_value(serde_json::json!({
+            "id": "knee_cave",
+            "title": "Knee cave",
+            "description": "Knees cave inward.",
+            "decided_by": "llm",
+            "target_joints": ["left_knee"]
+        }))
+        .unwrap();
+        assert_eq!(explicit_list.target_joints.as_deref(), Some(&["left_knee".to_string()][..]));
+        let ser_list = serde_json::to_value(&explicit_list).unwrap();
+        assert_eq!(ser_list["target_joints"], serde_json::json!(["left_knee"]));
     }
 
     #[test]
     fn target_joints_rejects_unknown_and_duplicate_joints() {
         let base = valid_squat_rubric();
         let mut r = base.clone();
-        r.faults[0].target_joints = vec!["torso_magic".to_string()];
+        r.faults[0].target_joints = Some(vec!["torso_magic".to_string()]);
         assert!(r.validate().is_err());
 
+        r.faults[0].target_joints = None;
+        assert!(r.validate().is_ok(), "omitted target_joints is valid");
+        r.faults[0].target_joints = Some(Vec::new());
+        assert!(r.validate().is_ok(), "explicit empty target_joints is valid");
+
         let mut r = base;
-        r.faults[0].target_joints = vec!["left_knee".to_string(), "left_knee".to_string()];
+        r.faults[0].target_joints = Some(vec!["left_knee".to_string(), "left_knee".to_string()]);
         let err = r.validate().expect_err("duplicate target joint rejected");
         assert!(err.to_string().contains("duplicate joint"), "{err}");
     }
@@ -1319,7 +1372,10 @@ mod tests {
         // Unrelated broken file does not break single-rubric loads or list.
         assert!(load_rubric(&dir, "squat").unwrap().is_some());
         let custom = load_rubric(&dir, "custom_pose").unwrap().expect("found by inner exercise_id");
-        assert_eq!(custom.faults[0].target_joints, vec!["left_wrist".to_string()]);
+        assert_eq!(
+            custom.faults[0].target_joints,
+            Some(vec!["left_wrist".to_string()])
+        );
 
         let (map, errors) = load_rubrics_resilient(&dir);
         assert_eq!(map.len(), 2);
@@ -1521,7 +1577,7 @@ mod tests {
                 good_example: None,
                 bad_example: None,
                 auto_label_enabled: true,
-                target_joints: Vec::new(),
+                target_joints: None,
             }],
         };
         rubric.validate().expect("reference rubric valid");
@@ -1681,7 +1737,7 @@ mod tests {
                     good_example: None,
                     bad_example: None,
                     auto_label_enabled: true,
-                    target_joints: Vec::new(),
+                    target_joints: None,
                 },
                 RubricFault {
                     id: "primary_range_low".to_string(),
@@ -1700,7 +1756,7 @@ mod tests {
                     good_example: None,
                     bad_example: None,
                     auto_label_enabled: true,
-                    target_joints: Vec::new(),
+                    target_joints: None,
                 },
             ],
         };

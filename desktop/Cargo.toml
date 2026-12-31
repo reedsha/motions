@@ -2,7 +2,7 @@
 
 [package]
 name = "motions-desktop"
-version = "0.1.0-beta"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Tauri v2 desktop launcher for motions-lab (internal training & evaluation workstation)."

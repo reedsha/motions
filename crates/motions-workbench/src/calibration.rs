@@ -405,15 +405,9 @@ fn write_typed_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-/// Sets `auto_label_enabled = false` on LLM faults in `rubrics` whose check-half
-/// calibration failed the threshold with `n_evaluated >= min_samples`.
-/// Only edits `auto_label_enabled` inside fault objects (other fields are untouched),
-/// validates the resulting rubric, and writes atomically.
-pub fn apply_calibration_to_rubric_dir(
-    rubrics_dir: &Path,
-    report: &CalibrationReport,
-) -> Result<Vec<DisabledFaultRecord>> {
-    let failing: Vec<&CalibrationMetric> = report
+/// Shared deterministic filter for metrics recommended for `auto_label_enabled = false`.
+fn failing_calibration_metrics(report: &CalibrationReport) -> Vec<&CalibrationMetric> {
+    report
         .metrics
         .iter()
         .filter(|m| {
@@ -423,7 +417,22 @@ pub fn apply_calibration_to_rubric_dir(
                 && m.n_evaluated >= report.min_samples
                 && !m.recommended_enabled
         })
-        .collect();
+        .collect()
+}
+
+/// Sets `auto_label_enabled = false` on LLM faults in `rubrics` whose check-half
+/// calibration failed the threshold with `n_evaluated >= min_samples`.
+/// Only edits `auto_label_enabled` inside fault objects (other fields are untouched),
+/// validates the resulting rubric, and writes atomically.
+///
+/// Offline directory helper (unit tests / explicit directory tooling). Live server
+/// endpoints use `apply_calibration_to_layered_profiles` so overrides land in
+/// `<data_dir>/exercises/` and never mutate `repo_root/rubrics/` or create Layer 2 files.
+pub fn apply_calibration_to_rubric_dir(
+    rubrics_dir: &Path,
+    report: &CalibrationReport,
+) -> Result<Vec<DisabledFaultRecord>> {
+    let failing = failing_calibration_metrics(report);
     if failing.is_empty() {
         return Ok(Vec::new());
     }
@@ -484,6 +493,83 @@ pub fn apply_calibration_to_rubric_dir(
         });
     }
 
+    Ok(disabled)
+}
+
+/// Applies calibration auto-disables through the layered exercise profile store
+/// (`<data_dir>/exercises/<exercise_id>.json` via `profiles::save_profile_atomic`),
+/// matching `rubrics_set_fault` (`PATCH /api/rubrics/{id}/faults/{fault_id}`).
+///
+/// Never writes to `repo_root/rubrics/` (which would mutate repo files, fail on read-only
+/// install directories, or create Layer 2 `<data_dir>/rubrics/` overrides that shadow
+/// starter rubrics). `target_joints` is preserved on every fault.
+pub fn apply_calibration_to_layered_profiles(
+    data_dir: &Path,
+    repo_root: &Path,
+    report: &CalibrationReport,
+) -> anyhow::Result<Vec<DisabledFaultRecord>> {
+    let failing = failing_calibration_metrics(report);
+    if failing.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut by_exercise: BTreeMap<String, Vec<&CalibrationMetric>> = BTreeMap::new();
+    for m in failing {
+        by_exercise
+            .entry(m.exercise_id.clone())
+            .or_default()
+            .push(m);
+    }
+
+    let mut disabled = Vec::new();
+    for (exercise_id, metrics_for_ex) in by_exercise {
+        let Some((mut profile, _source)) =
+            crate::profiles::load_profile_layered(data_dir, repo_root, &exercise_id)
+                .map_err(|e| anyhow::anyhow!(e))?
+        else {
+            continue;
+        };
+
+        let mut profile_changed = false;
+        for m in metrics_for_ex {
+            let Some(fault) = profile.faults.iter_mut().find(|f| f.id == m.fault_id) else {
+                continue;
+            };
+            // Never disable code-decided faults (same rule as apply_calibration_to_rubric_dir).
+            if fault.decided_by != FaultDecider::Llm {
+                continue;
+            }
+            let was_enabled = fault.auto_label_enabled;
+            if was_enabled {
+                fault.auto_label_enabled = false;
+                profile_changed = true;
+            }
+            disabled.push(DisabledFaultRecord {
+                exercise_id: m.exercise_id.clone(),
+                fault_id: m.fault_id.clone(),
+                cohen_kappa: m.cohen_kappa,
+                n_evaluated: m.n_evaluated,
+                kappa_threshold: report.kappa_threshold,
+                reason: if was_enabled {
+                    format!(
+                        "Disabled auto-labeling: check-half Cohen's kappa {:.3} < threshold {:.3} (n_evaluated={}, min_samples={})",
+                        m.cohen_kappa, report.kappa_threshold, m.n_evaluated, report.min_samples
+                    )
+                } else {
+                    "Already auto_label_enabled=false; check-half calibration also failed threshold".to_string()
+                },
+            });
+        }
+
+        if profile_changed {
+            crate::profiles::save_profile_atomic(data_dir, repo_root, profile)
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+    }
+
+    disabled.sort_by(|a, b| {
+        (&a.exercise_id, &a.fault_id).cmp(&(&b.exercise_id, &b.fault_id))
+    });
     Ok(disabled)
 }
 
@@ -955,9 +1041,15 @@ pub async fn calibrate_labels(
             .collect()
     };
 
-    let rubrics_dir = state.repo_root.join("rubrics");
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
     let rubrics = match tokio::task::spawn_blocking(move || {
-        let (map, _) = crate::rubrics::load_rubrics_resilient(&rubrics_dir);
+        let (profiles, _errors) =
+            crate::profiles::list_profiles_layered(&data_dir, &repo_root);
+        let map: BTreeMap<String, Rubric> = profiles
+            .into_iter()
+            .map(|(p, _)| (p.exercise_id.clone(), p.to_rubric()))
+            .collect();
         Ok::<_, anyhow::Error>(map)
     })
     .await
@@ -984,16 +1076,20 @@ pub async fn calibrate_labels(
     report.exercise_id = exercise_filter;
 
     if req.apply {
-        let dir = state.repo_root.join("rubrics");
+        let data_dir = state.data_dir.clone();
+        let repo_root = state.repo_root.clone();
         let rep_clone = report.clone();
         let disabled = tokio::task::spawn_blocking(move || {
-            apply_calibration_to_rubric_dir(&dir, &rep_clone)
+            apply_calibration_to_layered_profiles(&data_dir, &repo_root, &rep_clone)
         })
         .await;
         match disabled {
             Ok(Ok(list)) => {
                 report.disabled_faults = list;
                 report.applied = true;
+                let mut idx = state.index.write().await;
+                idx.mark_step_updated("labels");
+                let _ = idx.save_atomic(&state.index_path);
             }
             Ok(Err(e)) => {
                 return (

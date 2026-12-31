@@ -321,7 +321,7 @@ fn rubric_fault_schema() -> Value {
             "good_example": prop_str("Optional good-form example note"),
             "bad_example": prop_str("Optional bad-form example note"),
             "auto_label_enabled": { "type": "boolean", "description": "Whether LLM auto-labeling includes this fault (default true)" },
-            "target_joints": { "type": "array", "items": { "type": "string" }, "description": "Canonical target joints for training loss mapping" }
+            "target_joints": { "type": "array", "items": { "type": "string" }, "description": "Canonical 12-body-joint targets for training fault loss. Omit (or null) on an existing fault id to inherit its current mapping; omit on a new legacy-named fault to use the built-in starter fallback; pass [] explicitly for an intentional zero-joint target." }
         },
         "required": ["id", "title", "description", "decided_by"],
         "additionalProperties": false
@@ -692,13 +692,13 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_rw(
             "exercises_save",
-            "Create or update a versioned exercise profile (cycle, hold, or intervals segmentation, named signals, rubric faults, tags, phase labels) saved atomically to <data_dir>/exercises/{exercise_id}.json via PUT /api/exercises/{exercise_id}. Never modifies repo rubrics/.",
+            "Create or update a versioned exercise profile (cycle, hold, or intervals segmentation, named signals, rubric faults, tags, phase labels) saved atomically to <data_dir>/exercises/{exercise_id}.json via PUT /api/exercises/{exercise_id}. Never modifies repo rubrics/. Per-fault target_joints: omitted/null inherits the existing mapping for that fault id (or starter fallback on legacy IDs); explicit [] intentionally maps to zero joints.",
             schema(
                 json!({
                     "exercise_id": prop_str("Exercise ID to create or update (ASCII letters, digits, '-' or '_')"),
                     "faults": {
                         "type": "array",
-                        "description": "Rubric fault checklist for this exercise",
+                        "description": "Rubric fault checklist for this exercise (omitting target_joints on an existing fault id preserves its current target_joints; explicit [] clears them)",
                         "items": rubric_fault_schema()
                     },
                     "segmentation": segmentation_spec_schema(),
@@ -748,7 +748,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_destructive(
             "rubrics_set_fault",
-            "Enable or disable auto_label_enabled on one LLM-decided rubric fault in rubrics/<exercise_id>.json on disk (PATCH /api/rubrics/{exercise_id}/faults/{fault_id}). Useful to re-enable a fault disabled by label_calibrate(apply=true).",
+            "Enable or disable auto_label_enabled on one LLM-decided rubric fault via a layered profile override in <data_dir>/exercises/<exercise_id>.json (PATCH /api/rubrics/{exercise_id}/faults/{fault_id}); never mutates repo rubrics/. Useful to re-enable a fault disabled by label_calibrate(apply=true).",
             schema(
                 json!({
                     "exercise_id": prop_str("Exercise ID that has a rubric file (call rubrics_list to see loaded rubrics)"),
@@ -1015,7 +1015,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_destructive(
             "label_calibrate",
-            "Compute (and optionally apply) calibration of agent labels against expert gold labels (POST /api/label-tasks/calibrate). Warning: apply=true writes auto_label_enabled=false into tracked rubrics/<exercise>.json files on disk (reversible via rubrics_set_fault).",
+            "Compute (and optionally apply) calibration of agent labels against expert gold labels (POST /api/label-tasks/calibrate). Warning: apply=true writes auto_label_enabled=false overrides into <data_dir>/exercises/<exercise_id>.json via the layered profile store (reversible via rubrics_set_fault) and never mutates repo rubrics/<exercise>.json files.",
             schema(
                 json!({
                     "exercise_id": prop_str("Optional exercise_id filter"),

@@ -439,6 +439,36 @@ async fn api_put_exercise(
         .into_response();
     }
     profile.exercise_id = exercise_id.clone();
+
+    // Inherit per-fault `target_joints` for matching fault IDs when omitted (`None`), so
+    // partial edits (e.g. Protocol P1 description/required_views changes via `exercises_save`)
+    // never silently drop existing joint supervision. Explicit `[]` (`Some(vec![])`) still clears.
+    let data_dir = state.data_dir.clone();
+    let repo_root = state.repo_root.clone();
+    let existing_profile = {
+        let data_dir = data_dir.clone();
+        let repo_root = repo_root.clone();
+        let id = exercise_id.clone();
+        tokio::task::spawn_blocking(move || {
+            profiles::load_profile_layered(&data_dir, &repo_root, &id)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .map(|(p, _)| p)
+    };
+    if let Some(existing) = existing_profile {
+        for fault in &mut profile.faults {
+            if fault.target_joints.is_none()
+                && let Some(old_fault) = existing.faults.iter().find(|f| f.id == fault.id)
+                && let Some(old_joints) = &old_fault.target_joints
+            {
+                fault.target_joints = Some(old_joints.clone());
+            }
+        }
+    }
+
     if let Err(e) = profile.validate() {
         return guardrail_error(
             StatusCode::BAD_REQUEST,
@@ -450,8 +480,6 @@ async fn api_put_exercise(
         .into_response();
     }
 
-    let data_dir = state.data_dir.clone();
-    let repo_root = state.repo_root.clone();
     let saved = tokio::task::spawn_blocking(move || {
         profiles::save_profile_atomic(&data_dir, &repo_root, profile)
     })
@@ -1233,7 +1261,7 @@ async fn inspect_rep_card(
             format!("invalid rep_id '{rep_id}': must be a task card folder name like '<video_id>_r0'"),
         );
     }
-    let (task_val, task, card_metrics) =
+    let (mut task_val, task, card_metrics) =
         match labeling::load_card_files(state.data_dir.clone(), rep_id.clone()).await {
             Ok(v) => v,
             Err(msg) => {
@@ -1254,7 +1282,21 @@ async fn inspect_rep_card(
             );
         }
     };
-    let min_score = state.index.read().await.settings.bridge.min_keypoint_score;
+    let (min_score, current_split) = {
+        let idx = state.index.read().await;
+        let split = idx
+            .videos
+            .iter()
+            .find(|v| v.video_id == task.video_id)
+            .map(|v| v.split);
+        (idx.settings.bridge.min_keypoint_score, split)
+    };
+    if let Some(sp) = current_split
+        && let Ok(val) = serde_json::to_value(sp)
+        && let Some(obj) = task_val.as_object_mut()
+    {
+        obj.insert("split".to_string(), val);
+    }
 
     let mut map = serde_json::Map::new();
     map.insert("rep_id".to_string(), serde_json::json!(rep_id));
@@ -7637,11 +7679,24 @@ async fn list_reps_cards(
         evidence::list_task_cards(&data_dir, video_id.as_deref())
     })
     .await;
-    let cards = match res {
+    let mut cards = match res {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    // `split` filter and returned metadata use each video's current `project_index.json` split,
+    // not the build-time snapshot frozen inside on-disk `task.json`.
+    {
+        let idx = state.index.read().await;
+        let video_splits: std::collections::BTreeMap<String, Split> = idx
+            .videos
+            .iter()
+            .map(|v| (v.video_id.clone(), v.split))
+            .collect();
+        for c in &mut cards {
+            evidence::refresh_card_split(c, &video_splits);
+        }
+    }
 
     let filtered: Vec<_> = cards
         .into_iter()
@@ -8583,7 +8638,7 @@ async fn start_train_job(
     // Guardrail: freeze test split once a training run passes pre-flight checks and is accepted,
     // and reserve a sequential snapshot run_id under <data_dir>/runs/<run_id>/.
     let runs_root = state.data_dir.join("runs");
-    let (run_id, videos_total, train_videos, test_videos) = {
+    let (run_id, videos_total, train_videos, test_videos, val_videos) = {
         let mut idx = state.index.write().await;
         if !idx.test_split_locked {
             idx.test_split_locked = true;
@@ -8600,7 +8655,8 @@ async fn start_train_job(
         let total = idx.videos.len();
         let tr = idx.videos.iter().filter(|v| v.split == Split::Train).count();
         let te = idx.videos.iter().filter(|v| v.split == Split::Test).count();
-        (rid, total, tr, te)
+        let va = idx.videos.iter().filter(|v| v.split == Split::Val).count();
+        (rid, total, tr, te, va)
     };
     let mut initial_stats = serde_json::Map::new();
     initial_stats.insert("run_id".to_string(), serde_json::json!(run_id));
@@ -8742,6 +8798,13 @@ async fn start_train_job(
         let snapshot_rubrics_dir = rubrics_snapshot_dir.clone();
         let snapshot_profiles_dir = profiles_snapshot_dir.clone();
         let snap_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            // Defensive: archive any legacy `<data_dir>/rubrics/*.json` before freezing snapshots so
+            // stale pre-`target_joints` files never enter `rubrics_snapshot/`.
+            let migration =
+                profiles::migrate_legacy_data_rubrics(&snapshot_data_dir, &snapshot_repo_root);
+            for w in &migration.warnings {
+                eprintln!("warning: legacy rubric migration before snapshot: {w}");
+            }
             let (profiles_list, errors) =
                 profiles::list_profiles_layered(&snapshot_data_dir, &snapshot_repo_root);
             for (file, err) in errors {
@@ -8785,6 +8848,16 @@ async fn start_train_job(
             }
         }
 
+        if val_videos == 0 && method_name_bg == "builtin" {
+            state_bg
+                .push_job_log(
+                    &job_id_bg,
+                    JobStatus::Running,
+                    0.09,
+                    "Protocol P3 note: val has 0 clips (split_val_ratio=0.15 rounds to 0 for exercise groups of <=5 people). Winner will be selected on a person-level internal holdout from train and then refit on 100% of train for export. For a fixed val split instead, run splits_auto with a larger val_ratio before locking test.".to_string(),
+                )
+                .await;
+        }
         if !missing_test_exercises.is_empty() {
             state_bg
                 .push_job_log(
@@ -8831,12 +8904,23 @@ async fn start_train_job(
             }
         };
 
+        let last_reason_code_json: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
         let stderr_handle = child.stderr.take().map(|stderr| {
             let st = state_bg.clone();
             let jid = job_id_bg.clone();
+            let reason_slot = last_reason_code_json.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('{')
+                        && trimmed.contains("\"reason_code\"")
+                        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+                        && let Ok(mut slot) = reason_slot.lock()
+                    {
+                        *slot = Some(trimmed.to_string());
+                    }
                     st.push_job_log(&jid, JobStatus::Running, 0.5, line).await;
                 }
             })
@@ -8873,9 +8957,37 @@ async fn start_train_job(
         match wait_res {
             Ok(s) if s.success() => {}
             Ok(s) => {
+                let reason_json = last_reason_code_json
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(ref j) = reason_json
+                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(j)
+                {
+                    // Merge reason_code/details into existing job.stats (set_job_stats replaces,
+                    // so read-modify-write keeps run_id/device intact).
+                    let mut merged = state_bg
+                        .jobs
+                        .read()
+                        .await
+                        .get(&job_id_bg)
+                        .and_then(|job| job.stats.clone())
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    if let Some(rc) = parsed.get("reason_code") {
+                        merged.insert("reason_code".to_string(), rc.clone());
+                    }
+                    if let Some(d) = parsed.get("details") {
+                        merged.insert("details".to_string(), d.clone());
+                    }
+                    state_bg
+                        .set_job_stats(&job_id_bg, serde_json::Value::Object(merged))
+                        .await;
+                }
+                let detail = reason_json.map(|j| format!(": {j}")).unwrap_or_default();
                 let _ = fs::remove_dir_all(&run_dir);
                 state_bg
-                    .fail_job(&job_id_bg, format!("train_and_eval.py exited with {s}"))
+                    .fail_job(&job_id_bg, format!("train_and_eval.py exited with {s}{detail}"))
                     .await;
                 return;
             }

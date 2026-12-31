@@ -1574,6 +1574,29 @@ pub fn list_task_cards(data_dir: &Path, video_id: Option<&str>) -> Result<Vec<se
     Ok(cards)
 }
 
+/// Stamps the current `project_index.json` split onto a served task card JSON.
+///
+/// On-disk `task.json` keeps the `split` captured at card build time (and skips rebuilds
+/// without `overwrite`), which becomes stale after `splits_auto` or video split updates.
+/// Serving refreshes `split` from the current video entry; `card_sha256` hashes only
+/// grid/chart/metrics and is unaffected.
+pub fn refresh_card_split(
+    card: &mut serde_json::Value,
+    video_splits: &BTreeMap<String, motions_core::Split>,
+) {
+    let Some(obj) = card.as_object_mut() else {
+        return;
+    };
+    let Some(video_id) = obj.get("video_id").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if let Some(split) = video_splits.get(video_id)
+        && let Ok(val) = serde_json::to_value(split)
+    {
+        obj.insert("split".to_string(), val);
+    }
+}
+
 fn brief_err(err: &anyhow::Error) -> String {
     let s = format!("{err:#}").replace(['\n', '\r'], " ");
     s.chars().take(240).collect()

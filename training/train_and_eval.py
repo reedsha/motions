@@ -33,7 +33,9 @@ from dataset import (  # noqa: E402
     FAULT_INDEX,
     JOINT_FAULT_NAMES,
     WindowDataset,
+    _effective_positive_fault_tokens,
     encode_fault_vector,
+    fault_target_stats,
     filter_and_summarize_labels,
     label_fault_joints,
     label_fault_supervision,
@@ -155,6 +157,7 @@ def load_samples_with_summary(
                     "quality_good": quality_good,
                     "fault": fault_vec,
                     "fault_mask": fault_mask,
+                    "label": label,
                     "window": window,
                 }
             )
@@ -615,6 +618,114 @@ def train_supervised(
             opt.step()
 
 
+def fit_candidate(
+    model_kind: str,
+    train_samples_for_supervised: list[dict[str, Any]],
+    pretrain_samples_for_ssl: list[dict[str, Any]],
+    epochs: int,
+    seed: int,
+    device: torch.device | None = None,
+) -> MovementEncoder:
+    """Trains and returns a fresh `MovementEncoder` on `device` for `model_kind`.
+
+    Preserves the exact per-candidate seeding (`torch.manual_seed(seed)` before
+    model instantiation) and hyperparameters of the original selection loop:
+    - `baseline_2_supervised_tcn`: `MovementEncoder` + `train_supervised`
+      (`epochs`, default `lr=2e-3`, `freeze_backbone=False`).
+    - `candidate_3a_jepa_sigreg`: `SkeletonJEPA` SSL pretraining with AdamW
+      `lr=2e-3` over `pretrain_samples_for_ssl` for `max(4, epochs // 2)` epochs,
+      then `train_supervised(jepa.encoder, epochs=epochs, lr=1.5e-3,
+      freeze_backbone=False)`; returns `jepa.encoder`.
+    - `candidate_3b_mae`: `SkeletonMAE` with the same pretrain/fine-tune recipe;
+      returns `mae.encoder`.
+
+    DataLoader construction matches the previous inline semantics: supervised
+    `batch_size=min(16, len(train_sub))` and pretrain
+    `batch_size=min(32, len(pre_pool))`, both `shuffle=True` with
+    `drop_last=(n > bs and n % bs == 1)`.
+    """
+    dev = device or torch.device("cpu")
+    train_sub = list(train_samples_for_supervised or [])
+    if not train_sub:
+        raise ValueError(
+            f"fit_candidate({model_kind!r}) requires non-empty train_samples_for_supervised"
+        )
+    pre_pool = list(pretrain_samples_for_ssl or []) or train_sub
+
+    tr_bs = min(16, len(train_sub))
+    train_loader = DataLoader(
+        WindowDataset(train_sub),
+        batch_size=tr_bs,
+        shuffle=True,
+        drop_last=(len(train_sub) > tr_bs and len(train_sub) % tr_bs == 1),
+    )
+    pre_bs = min(32, len(pre_pool))
+    pretrain_loader = DataLoader(
+        WindowDataset(pre_pool),
+        batch_size=pre_bs,
+        shuffle=True,
+        drop_last=(len(pre_pool) > pre_bs and len(pre_pool) % pre_bs == 1),
+    )
+
+    if model_kind == "baseline_2_supervised_tcn":
+        torch.manual_seed(seed)
+        sup = MovementEncoder().to(dev)
+        train_supervised(sup, train_loader, epochs=epochs, device=dev)
+        return sup
+
+    if model_kind == "candidate_3a_jepa_sigreg":
+        torch.manual_seed(seed)
+        jepa = SkeletonJEPA().to(dev)
+        opt_j = torch.optim.AdamW(jepa.parameters(), lr=2e-3)
+        jepa.train()
+        for _ in range(max(4, epochs // 2)):
+            for batch in pretrain_loader:
+                opt_j.zero_grad()
+                loss = jepa.pretrain_loss(
+                    batch["coords"].to(dev),
+                    batch["visibility"].to(dev),
+                    batch["torso_angle"].to(dev),
+                )
+                loss.backward()
+                opt_j.step()
+        train_supervised(
+            jepa.encoder,
+            train_loader,
+            epochs=epochs,
+            lr=1.5e-3,
+            freeze_backbone=False,
+            device=dev,
+        )
+        return jepa.encoder
+
+    if model_kind == "candidate_3b_mae":
+        torch.manual_seed(seed)
+        mae = SkeletonMAE().to(dev)
+        opt_m = torch.optim.AdamW(mae.parameters(), lr=2e-3)
+        mae.train()
+        for _ in range(max(4, epochs // 2)):
+            for batch in pretrain_loader:
+                opt_m.zero_grad()
+                loss = mae.pretrain_loss(
+                    batch["coords"].to(dev),
+                    batch["visibility"].to(dev),
+                    batch["torso_angle"].to(dev),
+                )
+                loss.backward()
+                opt_m.step()
+        train_supervised(
+            mae.encoder,
+            train_loader,
+            epochs=epochs,
+            lr=1.5e-3,
+            freeze_backbone=False,
+            device=dev,
+        )
+        return mae.encoder
+
+    raise ValueError(f"Unknown candidate model_kind: {model_kind!r}")
+
+
 def compute_references(
     model: MovementEncoder,
     ref_samples: list[dict[str, Any]],
@@ -805,6 +916,242 @@ def _combined(metrics: dict[str, float]) -> float:
     )
 
 
+def select_and_refit(
+    train_all: list[dict[str, Any]],
+    test_samples: list[dict[str, Any]],
+    selection_plan: dict[str, Any],
+    epochs: int,
+    seed: int,
+    device: torch.device | None = None,
+    results: list[dict[str, Any]] | None = None,
+    val_samples_count: int | None = None,
+) -> dict[str, Any]:
+    """Runs Protocol P3 budget-ladder candidate selection and full-train refit.
+
+    Selection (`best_name`) uses ONLY `val_combined_score` on
+    `selection_plan["selection_samples"]` at `budget == 1.0` — never `test`.
+
+    Refit rule (Protocol P3):
+    - `needs_refit = selected_on != "val" and len(fit_pool) < len(train_all)`
+      (where `fit_pool = selection_plan["fit_samples"] or train_all`).
+    - When `needs_refit` is True, a FRESH model of kind `best_name` is trained
+      from scratch on 100% of `train_all` for both supervised fine-tuning and
+      SSL pretraining (same `epochs` and `seed`). Its locked-test metrics
+      (`phase_accuracy`, `rep_count_mae`, `quality_f1`, `fault_f1` and
+      `per_exercise`) replace those on the selected `budget == 1.0` row of
+      `results` (`refit_on_full_train=True`), while that row's `val_*` scores
+      remain the pre-refit selection/holdout metrics. `selection["fit_samples"]`,
+      `fit_person_ids`, `selection_person_ids`, and `internal_holdout_person_ids`
+      continue to describe selection; `refit_fit_samples` and `refit_person_ids`
+      describe the exported model's training pool, and `pre_refit_test_metrics`
+      records the pre-refit winner's locked-test metrics.
+    - When `needs_refit` is False, the budget-1.0 winner is exported unchanged,
+      `refit_fit_samples` is `len(train_all)`, `refit_person_ids` is all train
+      person IDs, and `pre_refit_test_metrics` is `None`.
+
+    Downstream `selected_per_exercise`, `selected_per_tag`, and `best_model`
+    (returned on CPU) all come from the exported `best_model`.
+    """
+    dev = device or torch.device("cpu")
+    train_all = list(train_all or selection_plan.get("train_samples") or [])
+    test_samples = list(test_samples or [])
+    results = results if results is not None else []
+
+    selected_on = str(selection_plan["selected_on"])
+    selection_samples = list(selection_plan.get("selection_samples") or [])
+    fit_pool = selection_plan.get("fit_samples") or train_all
+    train_all_people = sorted({str(s["person_id"]) for s in train_all})
+
+    test_loader = DataLoader(
+        WindowDataset(test_samples), batch_size=min(32, len(test_samples)), shuffle=False
+    )
+    selection_loader = (
+        DataLoader(
+            WindowDataset(selection_samples),
+            batch_size=min(32, len(selection_samples)),
+            shuffle=False,
+        )
+        if selection_samples
+        else None
+    )
+
+    def _contender_row(
+        model_name: str, budget: float, model: MovementEncoder
+    ) -> dict[str, Any]:
+        """Locked-test metrics (reporting/promotion) + P3 selection metrics (`val_*`)."""
+        test_metrics = evaluate_encoder(model, test_loader, device=dev)
+        if selection_loader is not None:
+            sel_metrics = evaluate_encoder(model, selection_loader, device=dev)
+        else:  # pragma: no cover - selection_samples is non-empty whenever train is
+            sel_metrics = {
+                "phase_accuracy": 0.0,
+                "quality_f1": 0.0,
+                "fault_f1": 0.0,
+                "rep_count_mae": 0.0,
+            }
+        row: dict[str, Any] = {
+            "model": model_name,
+            "label_budget": budget,
+            **test_metrics,
+            "val_phase_accuracy": float(sel_metrics["phase_accuracy"]),
+            "val_quality_f1": float(sel_metrics["quality_f1"]),
+            "val_fault_f1": float(sel_metrics["fault_f1"]),
+            "val_combined_score": _combined(sel_metrics),
+        }
+        if budget == 1.0:
+            row["per_exercise"] = evaluate_encoder_per_exercise(
+                model, test_samples, device=dev
+            )
+        return row
+
+    short_labels = {
+        "baseline_2_supervised_tcn": "supervised_tcn",
+        "candidate_3a_jepa_sigreg": "jepa_sigreg",
+        "candidate_3b_mae": "mae",
+    }
+    best_score = -1.0
+    best_model: MovementEncoder | None = None
+    best_name = ""
+
+    for budget in (1.0, 0.5, 0.25):
+        n_keep = min(len(fit_pool), max(2, int(round(len(fit_pool) * budget))))
+        train_sub = fit_pool[:n_keep]
+        for model_kind in (
+            "baseline_2_supervised_tcn",
+            "candidate_3a_jepa_sigreg",
+            "candidate_3b_mae",
+        ):
+            cand_model = fit_candidate(
+                model_kind,
+                train_sub,
+                fit_pool,
+                epochs=epochs,
+                seed=seed,
+                device=dev,
+            )
+            row = _contender_row(model_kind, budget, cand_model)
+            results.append(row)
+            print(
+                f"[{short_labels[model_kind]} budget={budget}] "
+                f"phase_acc={row['phase_accuracy']:.3f} fault_f1={row['fault_f1']:.3f} "
+                f"val_combined={row['val_combined_score']:.3f}"
+            )
+            # Protocol P3: winner chosen on selection metrics only, never test.
+            selection_combined = float(row.get("val_combined_score", 0.0))
+            if budget == 1.0 and selection_combined > best_score:
+                best_score = selection_combined
+                best_model = cand_model
+                best_name = model_kind
+
+    assert best_model is not None
+
+    needs_refit = selected_on != "val" and len(fit_pool) < len(train_all)
+    if needs_refit:
+        refit_model = fit_candidate(
+            best_name,
+            train_all,
+            train_all,
+            epochs=epochs,
+            seed=seed,
+            device=dev,
+        )
+        best_model = refit_model.to("cpu")
+        eval_dev = torch.device("cpu")
+        print(
+            f"Refitting selected candidate '{best_name}' on 100% of train "
+            f"({len(train_all)} windows, {len(train_all_people)} people) after "
+            f"{selected_on} selection; val_* scores remain pre-refit holdout metrics."
+        )
+        refit_test_metrics = evaluate_encoder(best_model, test_loader, device=eval_dev)
+        selected_per_exercise = evaluate_encoder_per_exercise(
+            best_model, test_samples, device=eval_dev
+        )
+
+        target_row: dict[str, Any] | None = None
+        for row in results:
+            if row.get("model") != best_name:
+                continue
+            try:
+                budget_val = float(row.get("label_budget", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                budget_val = 0.0
+            if budget_val == 1.0:
+                target_row = row
+                break
+
+        pre_refit_test_metrics: dict[str, float] | None = None
+        if target_row is not None:
+            pre_refit_test_metrics = {
+                k: float(target_row.get(k, 0.0) or 0.0)
+                for k in ("phase_accuracy", "rep_count_mae", "quality_f1", "fault_f1")
+            }
+            pre_refit_test_metrics["combined_score"] = _combined(pre_refit_test_metrics)
+            for k in ("phase_accuracy", "rep_count_mae", "quality_f1", "fault_f1"):
+                target_row[k] = float(refit_test_metrics[k])
+            if "per_exercise" in target_row:
+                target_row["per_exercise"] = selected_per_exercise
+            target_row["refit_on_full_train"] = True
+
+        refit_meta = {
+            "refit_on_full_train": True,
+            "refit_fit_samples": len(train_all),
+            "refit_person_ids": train_all_people,
+            "pre_refit_test_metrics": pre_refit_test_metrics,
+        }
+    else:
+        best_model = best_model.to("cpu")
+        selected_per_exercise = next(
+            (
+                r.get("per_exercise", {})
+                for r in results
+                if r.get("model") == best_name and r.get("label_budget") == 1.0
+            ),
+            {},
+        )
+        refit_meta = {
+            "refit_on_full_train": False,
+            "refit_fit_samples": len(train_all),
+            "refit_person_ids": train_all_people,
+            "pre_refit_test_metrics": None,
+        }
+
+    # Locked-test per-tag slicing on the exported model only.
+    selected_per_tag = evaluate_encoder_per_tag(
+        best_model, test_samples, device=torch.device("cpu")
+    )
+    attach_selected_metrics_by_tag(results, best_name, selected_per_tag)
+
+    selection = {
+        "selected_on": selected_on,
+        "selection_samples": len(selection_samples),
+        "selection_person_ids": selection_plan.get("selection_person_ids", []),
+        "selection_video_ids": selection_plan.get("selection_video_ids", []),
+        "fit_samples": len(fit_pool),
+        "fit_person_ids": selection_plan.get("fit_person_ids", []),
+        "internal_holdout_person_ids": selection_plan.get(
+            "internal_holdout_person_ids", []
+        ),
+        "train_samples": len(train_all),
+        "val_samples": (
+            int(val_samples_count)
+            if val_samples_count is not None
+            else len(selection_plan.get("val_samples") or [])
+        ),
+        "test_samples": len(test_samples),
+        **refit_meta,
+    }
+    return {
+        "best_model": best_model,
+        "best_name": best_name,
+        "best_score": best_score,
+        "selected_on": selected_on,
+        "results": results,
+        "selection": selection,
+        "selected_per_exercise": selected_per_exercise,
+        "selected_per_tag": selected_per_tag,
+    }
+
+
 _ONNX_OUTPUT_ORDER = ["embedding", "phase_logits", "quality_logit", "joint_fault_logits"]
 
 
@@ -889,6 +1236,178 @@ def validate_eval_split(split: str) -> str:
     return normalized
 
 
+def validate_fault_supervision_preflight(
+    samples: list[dict[str, Any]],
+    label_summary: dict[str, Any] | None,
+    config: dict[str, Any] | None,
+    rubrics_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Pre-flight guardrail on fault supervision before test evaluation or training.
+
+    Fails (`SystemExit` non-zero + one compact single-line JSON object on
+    `sys.stderr` with `error`, `reason_code="fault_supervision_guardrail"`,
+    and `details`) when ANY of:
+    1. `label_summary["unmapped_fault_ids"]` is non-empty and
+       `config["allow_unmapped_faults"]` is not `True`.
+    2. `train` has `needs_work_with_yes > 0` and `pos_masked == 0` (zero positive
+       supervised joint targets) and `config["allow_zero_fault_supervision"]`
+       is not `True`.
+    3. `test` has `needs_work_with_yes > 0` and `pos_masked == 0` and
+       `config["allow_zero_fault_supervision"]` is not `True`.
+
+    When a triggered condition IS allowed via its config flag, prints a loud
+    `WARNING: ...` line to `sys.stderr` and records it in the returned stats
+    dict under `"warnings"`. The returned dict also carries `"splits"` (per-split
+    stats from `dataset.fault_target_stats`) and `"unmapped_fault_ids"`.
+    """
+    config = config or {}
+    label_summary = label_summary or {}
+    unmapped = sorted(
+        {str(x) for x in (label_summary.get("unmapped_fault_ids") or []) if str(x).strip()}
+    )
+    split_stats = fault_target_stats(samples, rubrics_dir=rubrics_dir)
+    allow_unmapped = bool(config.get("allow_unmapped_faults", False))
+    allow_zero = bool(config.get("allow_zero_fault_supervision", False))
+
+    warnings: list[str] = []
+    failures: list[str] = []
+    failure_msgs: list[str] = []
+
+    sample_tokens: list[tuple[dict[str, Any], list[str]]] = []
+    flags_cache: dict[str, dict[str, bool]] = {}
+    for s in samples or []:
+        if not isinstance(s, dict):
+            continue
+        lbl = s.get("label") if isinstance(s.get("label"), dict) else (
+            s if ("fault_verdicts" in s or "quality" in s) else None
+        )
+        ex_id = str(s.get("exercise_id") or (lbl or {}).get("exercise_id") or "") or None
+        toks = (
+            _effective_positive_fault_tokens(
+                lbl,
+                exercise_id=ex_id,
+                rubrics_dir=rubrics_dir,
+                flags_cache=flags_cache,
+            )
+            if lbl is not None
+            else []
+        )
+        sample_tokens.append((s, toks))
+
+    offending_fault_ids: set[str] = set()
+    offending_exercises: set[str] = set()
+
+    if unmapped:
+        if not allow_unmapped:
+            failures.append("unmapped_fault_ids")
+            failure_msgs.append(f"unmapped fault IDs {unmapped}")
+            offending_fault_ids.update(unmapped)
+            unmapped_set = set(unmapped)
+            for s, toks in sample_tokens:
+                if unmapped_set.intersection(toks):
+                    lbl = s.get("label") if isinstance(s.get("label"), dict) else s
+                    ex = s.get("exercise_id") or (lbl or {}).get("exercise_id")
+                    if ex:
+                        offending_exercises.add(str(ex))
+        else:
+            warnings.append(
+                f"WARNING: allow_unmapped_faults=True override — unmapped fault IDs {unmapped} "
+                "have effective 'yes' labels but contribute zero joint targets."
+            )
+
+    zero_splits: list[str] = []
+    for split in ("train", "test"):
+        st = split_stats.get(split) or {}
+        nw_yes = int(st.get("needs_work_with_yes", 0) or 0)
+        pos_masked = float(st.get("pos_masked", 0.0) or 0.0)
+        if nw_yes > 0 and pos_masked == 0:
+            zero_splits.append(split)
+            if not allow_zero:
+                failures.append(f"{split}_zero_fault_supervision")
+                failure_msgs.append(
+                    f"split '{split}' has needs_work_with_yes={nw_yes} needs_work window "
+                    f"samples with effective 'yes' faults but pos_masked=0 positive "
+                    f"supervised joint targets (pos_masked_samples=0)"
+                )
+            else:
+                warnings.append(
+                    f"WARNING: allow_zero_fault_supervision=True override — split '{split}' "
+                    f"has needs_work_with_yes={nw_yes} but pos_masked=0 "
+                    f"(pos_masked_samples={st.get('pos_masked_samples', 0)}); fault supervision "
+                    "has zero positive targets on this split."
+                )
+
+    for s, toks in sample_tokens:
+        sp = str(s.get("split") or "").strip().lower()
+        if sp in zero_splits and toks:
+            lbl = s.get("label") if isinstance(s.get("label"), dict) else (
+                s if ("fault_verdicts" in s or "quality" in s) else None
+            )
+            is_nw = (
+                label_quality(lbl) == "needs_work"
+                if lbl is not None
+                else int(s.get("quality_good", 1)) == 0
+            )
+            if is_nw:
+                offending_fault_ids.update(toks)
+                ex = s.get("exercise_id") or (lbl or {}).get("exercise_id")
+                if ex:
+                    offending_exercises.add(str(ex))
+
+    for w in warnings:
+        print(w, file=sys.stderr, flush=True)
+
+    if failures:
+        if not offending_exercises:
+            offending_exercises.update(
+                str(s["exercise_id"]) for s in samples or []
+                if isinstance(s, dict) and s.get("exercise_id")
+            )
+        msg = "Fault supervision guardrail failed: " + "; ".join(failure_msgs) + "."
+        overrides = []
+        if "unmapped_fault_ids" in failures:
+            overrides.append("allow_unmapped_faults")
+        if any(f.endswith("_zero_fault_supervision") for f in failures):
+            overrides.append("allow_zero_fault_supervision")
+        short_exit = (
+            f"{msg} Fix rubric target_joints / labels, or explicitly set "
+            f"{', '.join(overrides)} in method config (override not recommended). "
+            "See single-line JSON on stderr (reason_code=fault_supervision_guardrail)."
+        )
+        payload = {
+            "error": msg,
+            "reason_code": "fault_supervision_guardrail",
+            "details": {
+                "failures": failures,
+                "unmapped_fault_ids": unmapped,
+                "offending_fault_ids": sorted(offending_fault_ids),
+                "offending_exercises": sorted(offending_exercises),
+                "zero_supervision_splits": zero_splits,
+                "splits": split_stats,
+                "allow_unmapped_faults": allow_unmapped,
+                "allow_zero_fault_supervision": allow_zero,
+                "warnings": warnings,
+            },
+        }
+        sys.stdout.flush()
+        print(
+            json.dumps(payload, separators=(",", ":"), sort_keys=True),
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(short_exit)
+
+    return {
+        "ok": True,
+        "reason_code": "fault_supervision_guardrail",
+        "allow_unmapped_faults": allow_unmapped,
+        "allow_zero_fault_supervision": allow_zero,
+        "unmapped_fault_ids": unmapped,
+        "splits": split_stats,
+        "warnings": warnings,
+    }
+
+
 def run_eval_only_bundle(
     bundle_dir: Path,
     index_path: Path,
@@ -925,6 +1444,21 @@ def run_eval_only_bundle(
         "bridge_version": bridge.bridge_version(),
         **metrics,
     }
+    split_fault_stats = fault_target_stats(samples, rubrics_dir=rubrics_dir).get(split, {})
+    report["fault_supervision_stats"] = split_fault_stats
+    if (
+        int(split_fault_stats.get("needs_work_with_yes", 0) or 0) > 0
+        and float(split_fault_stats.get("pos_masked", 0.0) or 0.0) == 0.0
+    ):
+        warning = (
+            f"Split '{split}' has "
+            f"needs_work_with_yes={split_fault_stats['needs_work_with_yes']} needs_work window "
+            f"samples with effective 'yes' fault tokens but pos_masked=0 positive supervised "
+            "joint targets; masked fault_f1 on this split is degenerate (check rubric "
+            "target_joints and unmapped fault IDs)."
+        )
+        report["fault_supervision_warning"] = warning
+        print(f"WARNING: {warning}", file=sys.stderr, flush=True)
     (out_dir / "eval_report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
@@ -1064,6 +1598,10 @@ def main() -> None:
     )
     split_summary = verify_no_person_leakage(samples)
     print(f"Split health verified (0 leakage): {split_summary['unique_people']} unique people")
+    # Fail-fast fault supervision guardrail BEFORE any locked-test evaluation or training.
+    guardrail_stats = validate_fault_supervision_preflight(
+        samples, label_summary, config, rubrics_dir=args.rubrics_dir
+    )
 
     train_all = [s for s in samples if s["split"] == "train"]
     test_samples = [s for s in samples if s["split"] == "test"]
@@ -1087,53 +1625,6 @@ def main() -> None:
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    test_loader = DataLoader(WindowDataset(test_samples), batch_size=min(32, len(test_samples)), shuffle=False)
-    selection_loader = (
-        DataLoader(
-            WindowDataset(selection_samples),
-            batch_size=min(32, len(selection_samples)),
-            shuffle=False,
-        )
-        if selection_samples
-        else None
-    )
-    pre_bs = min(32, len(fit_pool))
-    pretrain_loader = DataLoader(
-        WindowDataset(fit_pool),
-        batch_size=pre_bs,
-        shuffle=True,
-        drop_last=(len(fit_pool) > pre_bs and len(fit_pool) % pre_bs == 1),
-    )
-
-    def _contender_row(
-        model_name: str, budget: float, model: MovementEncoder
-    ) -> dict[str, Any]:
-        """Locked-test metrics (reporting/promotion) + P3 selection metrics (`val_*`)."""
-        test_metrics = evaluate_encoder(model, test_loader, device=device)
-        if selection_loader is not None:
-            sel_metrics = evaluate_encoder(model, selection_loader, device=device)
-        else:  # pragma: no cover - selection_samples is non-empty whenever train is
-            sel_metrics = {
-                "phase_accuracy": 0.0,
-                "quality_f1": 0.0,
-                "fault_f1": 0.0,
-                "rep_count_mae": 0.0,
-            }
-        row: dict[str, Any] = {
-            "model": model_name,
-            "label_budget": budget,
-            **test_metrics,
-            "val_phase_accuracy": float(sel_metrics["phase_accuracy"]),
-            "val_quality_f1": float(sel_metrics["quality_f1"]),
-            "val_fault_f1": float(sel_metrics["fault_f1"]),
-            "val_combined_score": _combined(sel_metrics),
-        }
-        if budget == 1.0:
-            row["per_exercise"] = evaluate_encoder_per_exercise(
-                model, test_samples, device=device
-            )
-        return row
-
     results: list[dict[str, Any]] = []
     # Baseline 1: Compiled Rust Angle Rules (locked-test reporting + val_* on selection split)
     b1 = evaluate_rust_baseline(test_samples)
@@ -1151,92 +1642,23 @@ def main() -> None:
     results.append(b1)
     print(f"[baseline_1_rust_angle_rules] phase_acc={b1['phase_accuracy']:.3f} quality_f1={b1['quality_f1']:.3f}")
 
-    best_score = -1.0
-    best_model: MovementEncoder | None = None
-    best_name = ""
-
-    for budget in (1.0, 0.5, 0.25):
-        n_keep = min(len(fit_pool), max(2, int(round(len(fit_pool) * budget))))
-        train_sub = fit_pool[:n_keep]
-        tr_bs = min(16, len(train_sub))
-        train_loader = DataLoader(
-            WindowDataset(train_sub),
-            batch_size=tr_bs,
-            shuffle=True,
-            drop_last=(len(train_sub) > tr_bs and len(train_sub) % tr_bs == 1),
-        )
-
-        # Baseline 2: Supervised TCN
-        torch.manual_seed(seed)
-        sup = MovementEncoder().to(device)
-        train_supervised(sup, train_loader, epochs=epochs, device=device)
-        m_sup = _contender_row("baseline_2_supervised_tcn", budget, sup)
-        results.append(m_sup)
-        print(f"[supervised_tcn budget={budget}] phase_acc={m_sup['phase_accuracy']:.3f} fault_f1={m_sup['fault_f1']:.3f} val_combined={m_sup['val_combined_score']:.3f}")
-
-        # Candidate 3A: JEPA (SIGReg)
-        torch.manual_seed(seed)
-        jepa = SkeletonJEPA().to(device)
-        opt_j = torch.optim.AdamW(jepa.parameters(), lr=2e-3)
-        jepa.train()
-        for _ in range(max(4, epochs // 2)):
-            for batch in pretrain_loader:
-                opt_j.zero_grad()
-                loss = jepa.pretrain_loss(
-                    batch["coords"].to(device),
-                    batch["visibility"].to(device),
-                    batch["torso_angle"].to(device),
-                )
-                loss.backward()
-                opt_j.step()
-        train_supervised(jepa.encoder, train_loader, epochs=epochs, lr=1.5e-3, freeze_backbone=False, device=device)
-        m_jepa = _contender_row("candidate_3a_jepa_sigreg", budget, jepa.encoder)
-        results.append(m_jepa)
-        print(f"[jepa_sigreg budget={budget}] phase_acc={m_jepa['phase_accuracy']:.3f} fault_f1={m_jepa['fault_f1']:.3f} val_combined={m_jepa['val_combined_score']:.3f}")
-
-        # Candidate 3B: Masked Autoencoder (MAE)
-        torch.manual_seed(seed)
-        mae = SkeletonMAE().to(device)
-        opt_m = torch.optim.AdamW(mae.parameters(), lr=2e-3)
-        mae.train()
-        for _ in range(max(4, epochs // 2)):
-            for batch in pretrain_loader:
-                opt_m.zero_grad()
-                loss = mae.pretrain_loss(
-                    batch["coords"].to(device),
-                    batch["visibility"].to(device),
-                    batch["torso_angle"].to(device),
-                )
-                loss.backward()
-                opt_m.step()
-        train_supervised(mae.encoder, train_loader, epochs=epochs, lr=1.5e-3, freeze_backbone=False, device=device)
-        m_mae = _contender_row("candidate_3b_mae", budget, mae.encoder)
-        results.append(m_mae)
-        print(f"[mae budget={budget}] phase_acc={m_mae['phase_accuracy']:.3f} fault_f1={m_mae['fault_f1']:.3f} val_combined={m_mae['val_combined_score']:.3f}")
-
-        # Protocol P3: the winner is chosen on the SELECTION split only
-        # (`val_*` / internal-holdout metrics), never on locked-test metrics.
-        for cand_name, cand_model, metrics in (
-            ("baseline_2_supervised_tcn", sup, m_sup),
-            ("candidate_3a_jepa_sigreg", jepa.encoder, m_jepa),
-            ("candidate_3b_mae", mae.encoder, m_mae),
-        ):
-            selection_combined = float(metrics.get("val_combined_score", 0.0))
-            if budget == 1.0 and selection_combined > best_score:
-                best_score = selection_combined
-                best_model = cand_model
-                best_name = cand_name
-
-    assert best_model is not None
-    best_model = best_model.to("cpu")
-
-    # Slice 3: locked-test per-tag slicing on the selected model only.
-    # `test_samples` already carries the merged label+video tags and the
-    # gold/test preference from `filter_and_summarize_labels`.
-    selected_per_tag = evaluate_encoder_per_tag(
-        best_model, test_samples, device=torch.device("cpu")
+    outcome = select_and_refit(
+        train_all=train_all,
+        test_samples=test_samples,
+        selection_plan=selection_plan,
+        epochs=epochs,
+        seed=seed,
+        device=device,
+        results=results,
+        val_samples_count=len([s for s in samples if s["split"] == "val"]),
     )
-    attach_selected_metrics_by_tag(results, best_name, selected_per_tag)
+    best_model = outcome["best_model"]
+    best_name = outcome["best_name"]
+    selected_on = outcome["selected_on"]
+    results = outcome["results"]
+    selected_per_exercise = outcome["selected_per_exercise"]
+    selected_per_tag = outcome["selected_per_tag"]
+    selection_report = outcome["selection"]
 
     torch.save(best_model.state_dict(), out_dir / "best_encoder.pt")
 
@@ -1251,30 +1673,16 @@ def main() -> None:
     refs = compute_references(best_model, ref_samples, device=torch.device("cpu"))
     (out_dir / "references.json").write_text(json.dumps(refs, indent=2) + "\n", encoding="utf-8")
 
-    selected_per_exercise = next(
-        (r.get("per_exercise", {}) for r in results if r.get("model") == best_name and r.get("label_budget") == 1.0),
-        {},
-    )
     report = {
         "note": "Evaluated on local accepted/gold-labeled recordings using strict person-level splits.",
         "device": str(device),
         "bridge_version": bridge.bridge_version(),
         "split_summary": split_summary,
         "label_summary": label_summary,
+        "fault_supervision_guardrail": guardrail_stats,
         "selected_model": best_name,
         "selected_on": selected_on,
-        "selection": {
-            "selected_on": selected_on,
-            "selection_samples": len(selection_samples),
-            "selection_person_ids": selection_plan["selection_person_ids"],
-            "selection_video_ids": selection_plan["selection_video_ids"],
-            "fit_samples": len(fit_pool),
-            "fit_person_ids": selection_plan["fit_person_ids"],
-            "internal_holdout_person_ids": selection_plan["internal_holdout_person_ids"],
-            "train_samples": len(train_all),
-            "val_samples": len([s for s in samples if s["split"] == "val"]),
-            "test_samples": len(test_samples),
-        },
+        "selection": selection_report,
         "selected_per_exercise": selected_per_exercise,
         "selected_per_tag": selected_per_tag,
         "results": results,

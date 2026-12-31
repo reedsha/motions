@@ -447,14 +447,31 @@ async fn gold_import_calibration_apply_and_report_end_to_end() {
     assert!(disabled.iter().any(|d| d["fault_id"] == json!("heel_lift")), "heel_lift recorded in disabled_faults: {disabled:?}");
     assert!(!disabled.iter().any(|d| d["fault_id"] == json!("knee_valgus")));
 
-    let updated_rubric_text = fs::read_to_string(&dst_rubric).unwrap();
-    let updated_rubric: Rubric = serde_json::from_str(&updated_rubric_text).unwrap();
+    // apply=true writes layered overrides to <data_dir>/exercises/, never mutating repo_root/rubrics/.
+    assert_eq!(
+        fs::read_to_string(&dst_rubric).unwrap(),
+        original_rubric_text,
+        "apply=true must leave repo_root/rubrics/squat.json byte-identical"
+    );
+    assert!(!repo_dir.join("rubrics").join("squat.json.tmp").exists());
+    let override_profile_path = data_dir.join("exercises/squat.json");
+    assert!(override_profile_path.is_file(), "layered profile override written to <data_dir>/exercises/");
+    let updated_rubric: Rubric = serde_json::from_str(&fs::read_to_string(&override_profile_path).unwrap()).unwrap();
     updated_rubric.validate().unwrap();
     assert!(!updated_rubric.fault("heel_lift").unwrap().auto_label_enabled);
     assert!(updated_rubric.fault("knee_valgus").unwrap().auto_label_enabled);
     assert!(updated_rubric.fault("rounded_back").unwrap().auto_label_enabled);
-    assert_eq!(updated_rubric.rubric_version, "1.0.0");
     assert_eq!(updated_rubric.faults.len(), 6);
+    for f in &updated_rubric.faults {
+        assert!(f.target_joints.as_ref().is_some_and(|j| !j.is_empty()), "target_joints preserved on {}", f.id);
+    }
+    // Effective rubric via layered GET /api/rubrics/squat reflects the override.
+    let get_r = http_req(addr, "GET", "/api/rubrics/squat", None).await;
+    assert_eq!(get_r.status, 200);
+    let get_r_json = get_r.json();
+    let heel_json = get_r_json["faults"].as_array().unwrap().iter().find(|f| f["id"] == json!("heel_lift")).unwrap();
+    assert_eq!(heel_json["auto_label_enabled"], json!(false));
+    assert!(!data_dir.join("rubrics/squat.json").exists(), "apply=true must not create Layer 2 data_dir/rubrics files");
 
     // 8. GET /api/label-tasks/calibration returns saved report identical to last calibrate response.
     let get_cal = http_req(addr, "GET", "/api/label-tasks/calibration", None).await;

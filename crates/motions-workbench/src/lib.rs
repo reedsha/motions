@@ -39,9 +39,10 @@ pub use labeling::{
     resolve_consensus, validate_submission,
 };
 pub use profiles::{
-    BodyRegion, ExerciseProfile, ProfileSource, SaveProfileOutcome, TagFieldSpec,
-    bump_minor_version, list_profiles_layered, load_profile_layered, normalize_and_validate_tags,
-    save_profile_atomic, starter_profile, starter_segmentation, validate_tags_against_profile,
+    BodyRegion, ExerciseProfile, LegacyRubricMigrationReport, ProfileSource, SaveProfileOutcome,
+    TagFieldSpec, bump_minor_version, list_profiles_layered, load_profile_layered,
+    migrate_legacy_data_rubrics, normalize_and_validate_tags, save_profile_atomic, starter_profile,
+    starter_segmentation, validate_tags_against_profile,
 };
 pub use routes::{
     PipelineStatus, build_router, compute_pipeline_status, compute_test_lock_fingerprint,
@@ -149,6 +150,22 @@ pub async fn run_server(opts: ServeOptions) -> anyhow::Result<()> {
             && repo_root.join("training").join("train_and_eval.py").is_file())
     {
         embedded::materialize_runtime_files(&repo_root)?;
+    }
+
+    // Migrate any legacy `<data_dir>/rubrics/*.json` seeded by older builds out of the Layer 2
+    // project-override slot so stale files (e.g. missing `target_joints`) never shadow starter rubrics.
+    let migration = profiles::migrate_legacy_data_rubrics(&data_dir, &repo_root);
+    if !migration.migrated_to_exercises.is_empty() || !migration.archived_only.is_empty() {
+        println!(
+            "motions: migrated {} legacy rubric(s) from {} into layered profiles (archived {}); originals backed up in {}",
+            migration.migrated_to_exercises.len(),
+            data_dir.join("rubrics").display(),
+            migration.archived_only.len(),
+            data_dir.join("migrated_rubrics").display()
+        );
+    }
+    for w in &migration.warnings {
+        eprintln!("warning: legacy rubric migration: {w}");
     }
 
     let ui_source = if ui_dir.join("index.html").is_file() {

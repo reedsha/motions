@@ -790,6 +790,196 @@ pub fn save_profile_atomic(
     })
 }
 
+/// Writes an already-validated `ExerciseProfile` to `<data_dir>/exercises/<id>.json` atomically
+/// without running `save_profile_atomic`'s structural version auto-bump. Used only by internal
+/// migrations where `rubric_version` must stay unchanged for in-flight cards and labels.
+fn write_profile_direct_atomic(exercises_dir: &Path, profile: &ExerciseProfile) -> Result<(), String> {
+    profile.validate()?;
+    fs::create_dir_all(exercises_dir)
+        .map_err(|e| format!("create profiles dir {}: {e}", exercises_dir.display()))?;
+    let path = exercises_dir.join(format!("{}.json", profile.exercise_id));
+    let tmp = exercises_dir.join(format!("{}.json.migrate.tmp", profile.exercise_id));
+    let bytes = serde_json::to_vec_pretty(profile)
+        .map_err(|e| format!("serialize profile '{}': {e}", profile.exercise_id))?;
+    fs::write(&tmp, bytes)
+        .map_err(|e| format!("write temp profile {}: {e}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
+/// Summary of migrating legacy `<data_dir>/rubrics/*.json` files out of the Layer 2
+/// override slot into `<data_dir>/exercises/` (or archiving them when Layer 1 already exists).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LegacyRubricMigrationReport {
+    pub migrated_to_exercises: Vec<String>,
+    pub archived_only: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// One-time / idempotent migration for legacy plain rubrics materialized into `<data_dir>/rubrics/`
+/// by older builds (`materialize_runtime_files` used to write them only when missing, so starter
+/// files from before `target_joints` survived upgrades and shadowed fixed built-in rubrics at Layer 2).
+///
+/// - Never deletes anything: every processed `<data_dir>/rubrics/*.json` is moved into
+///   `<data_dir>/migrated_rubrics/` (unique target name if already present).
+/// - Existing `<data_dir>/exercises/<id>.json` (Layer 1) is never overwritten; the legacy Layer 2
+///   file is only archived.
+/// - Starter exercises whose legacy fault IDs match the starter fault IDs are rebuilt on top of the
+///   current embedded starter profile (restoring `target_joints` and current rules), carrying over
+///   per-fault `auto_label_enabled` and preserving `rubric_version` so existing cards/labels stay valid.
+/// - Custom exercises or custom fault sets are preserved via `profile_from_rubric` (`None` `target_joints`
+///   stays omitted thanks to `skip_serializing_if`). Invalid unparseable files are archived only with a warning.
+pub fn migrate_legacy_data_rubrics(
+    data_dir: &Path,
+    _repo_root: &Path,
+) -> LegacyRubricMigrationReport {
+    let mut report = LegacyRubricMigrationReport::default();
+    let legacy_dir = data_dir.join("rubrics");
+    if !legacy_dir.is_dir() {
+        return report;
+    }
+    let Ok(entries) = fs::read_dir(&legacy_dir) else {
+        report
+            .warnings
+            .push(format!("failed to read {}", legacy_dir.display()));
+        return report;
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+
+    let exercises_dir = data_dir.join("exercises");
+    let archive_dir = data_dir.join("migrated_rubrics");
+    let mut archive_counter = 0usize;
+
+    for path in paths {
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rubric.json")
+            .to_string();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let parsed: Result<Rubric, String> = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| serde_json::from_str::<Rubric>(&raw).map_err(|e| e.to_string()))
+            .and_then(|r| {
+                r.validate()
+                    .map(|()| r)
+                    .map_err(|e| format!("{e:#}"))
+            });
+
+        let archive_legacy = |archive_dir: &Path,
+                              archive_counter: &mut usize|
+         -> Result<std::path::PathBuf, String> {
+            fs::create_dir_all(archive_dir)
+                .map_err(|e| format!("create archive dir {}: {e}", archive_dir.display()))?;
+            let mut dest = archive_dir.join(&file_name);
+            while dest.exists() {
+                *archive_counter += 1;
+                let stem_clean = file_name.strip_suffix(".json").unwrap_or(&file_name);
+                dest = archive_dir.join(format!("{stem_clean}.migrated-{archive_counter}.json"));
+            }
+            match fs::rename(&path, &dest) {
+                Ok(()) => Ok(dest),
+                Err(rename_err) => {
+                    fs::copy(&path, &dest).map_err(|e| {
+                        format!("archive {} -> {} failed ({rename_err}; copy: {e})", path.display(), dest.display())
+                    })?;
+                    fs::remove_file(&path)
+                        .map_err(|e| format!("remove archived legacy {}: {e}", path.display()))?;
+                    Ok(dest)
+                }
+            }
+        };
+
+        let rubric = match parsed {
+            Ok(r) => r,
+            Err(err) => {
+                match archive_legacy(&archive_dir, &mut archive_counter) {
+                    Ok(_) => report.warnings.push(format!(
+                        "archived invalid legacy rubric {file_name} without migrating ({err})"
+                    )),
+                    Err(e) => report.warnings.push(e),
+                }
+                continue;
+            }
+        };
+
+        let target_id = if is_safe_rubric_id(&rubric.exercise_id) {
+            rubric.exercise_id.clone()
+        } else if is_safe_rubric_id(&stem) {
+            stem.clone()
+        } else {
+            report.warnings.push(format!(
+                "archiving legacy rubric {file_name} with unsafe exercise_id '{}' (not migrating)",
+                rubric.exercise_id
+            ));
+            let _ = archive_legacy(&archive_dir, &mut archive_counter);
+            continue;
+        };
+
+        let target_profile_path = exercises_dir.join(format!("{target_id}.json"));
+        if target_profile_path.is_file() {
+            // Layer 1 profile already exists and always wins; never overwrite it.
+            match archive_legacy(&archive_dir, &mut archive_counter) {
+                Ok(_) => report.archived_only.push(target_id),
+                Err(e) => report.warnings.push(e),
+            }
+            continue;
+        }
+
+        let legacy_ids: BTreeSet<&str> = rubric.faults.iter().map(|f| f.id.as_str()).collect();
+        let starter_opt = starter_profile(&target_id, None);
+        let is_matching_starter = starter_opt.as_ref().is_some_and(|sp| {
+            let starter_ids: BTreeSet<&str> = sp.faults.iter().map(|f| f.id.as_str()).collect();
+            starter_ids == legacy_ids
+        });
+
+        let mut profile_to_save = if let Some(mut base) =
+            starter_opt.filter(|_| is_matching_starter)
+        {
+            // Rebuild on current starter (fresh target_joints + rules); preserve calibration toggles
+            // and rubric_version for in-flight cards/labels.
+            for fault in &mut base.faults {
+                if let Some(legacy_f) = rubric.fault(&fault.id) {
+                    fault.auto_label_enabled = legacy_f.auto_label_enabled;
+                }
+            }
+            base
+        } else {
+            profile_from_rubric(rubric.clone())
+        };
+
+        profile_to_save.exercise_id = target_id.clone();
+        profile_to_save.rubric_version = rubric.rubric_version.clone();
+
+        if let Err(e) = write_profile_direct_atomic(&exercises_dir, &profile_to_save) {
+            report.warnings.push(format!(
+                "failed to write migrated profile for {target_id} (legacy file left in place): {e}"
+            ));
+            continue;
+        }
+
+        match archive_legacy(&archive_dir, &mut archive_counter) {
+            Ok(_) => report.migrated_to_exercises.push(target_id),
+            Err(e) => report.warnings.push(e),
+        }
+    }
+
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,7 +1015,7 @@ mod tests {
             good_example: None,
             bad_example: None,
             auto_label_enabled: true,
-            target_joints: vec!["left_hip".to_string()],
+            target_joints: Some(vec!["left_hip".to_string()]),
         }
     }
 
@@ -1409,5 +1599,90 @@ mod tests {
         assert_eq!(rubric.summary, profile.summary);
         assert_eq!(rubric.faults, profile.faults);
         rubric.validate().expect("converted rubric valid");
+    }
+
+    #[test]
+    fn migrate_legacy_rubrics_never_overwrites_layer1_and_archives_broken_files() {
+        let root = temp_dir("migrate_layer1");
+        let data_dir = root.join("data");
+        let repo_root = root.join("repo");
+        fs::create_dir_all(data_dir.join("rubrics")).unwrap();
+
+        // Existing Layer 1 profile with custom title + explicit target_joints.
+        let mut l1 = starter_profile("squat", None).unwrap();
+        l1.title = "My Custom Squat Layer 1".to_string();
+        save_profile_atomic(&data_dir, &repo_root, l1).unwrap();
+        let l1_before = fs::read_to_string(data_dir.join("exercises/squat.json")).unwrap();
+
+        // Legacy Layer 2 seeded copy without target_joints.
+        let repo_squat = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rubrics/squat.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(repo_squat).unwrap()).unwrap();
+        for f in legacy["faults"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("target_joints");
+        }
+        fs::write(
+            data_dir.join("rubrics/squat.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        fs::write(data_dir.join("rubrics/broken.json"), "{ not valid json").unwrap();
+
+        let rep = migrate_legacy_data_rubrics(&data_dir, &repo_root);
+        assert!(rep.migrated_to_exercises.is_empty(), "must not overwrite Layer 1: {rep:?}");
+        assert_eq!(rep.archived_only, vec!["squat".to_string()]);
+        assert_eq!(rep.warnings.len(), 1, "broken.json produces one warning: {:?}", rep.warnings);
+        assert_eq!(
+            fs::read_to_string(data_dir.join("exercises/squat.json")).unwrap(),
+            l1_before
+        );
+        assert!(data_dir.join("migrated_rubrics/squat.json").is_file());
+        assert!(data_dir.join("migrated_rubrics/broken.json").is_file());
+        assert!(!data_dir.join("rubrics/squat.json").exists());
+        assert!(!data_dir.join("rubrics/broken.json").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_legacy_custom_rubric_preserves_omitted_target_joints() {
+        let root = temp_dir("migrate_custom_omit");
+        let data_dir = root.join("data");
+        let repo_root = root.join("repo");
+        fs::create_dir_all(data_dir.join("rubrics")).unwrap();
+        fs::write(
+            data_dir.join("rubrics/custom_pose.json"),
+            serde_json::json!({
+                "exercise_id": "custom_pose",
+                "rubric_version": "1.0.3",
+                "title": "Custom Pose",
+                "summary": "Custom.",
+                "faults": [
+                    {"id": "custom_a", "title": "A", "description": "Fault A.", "decided_by": "llm"},
+                    {"id": "custom_b", "title": "B", "description": "Fault B.", "decided_by": "llm", "target_joints": ["left_hip"]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rep = migrate_legacy_data_rubrics(&data_dir, &repo_root);
+        assert!(rep.warnings.is_empty(), "{rep:?}");
+        assert_eq!(rep.migrated_to_exercises, vec!["custom_pose".to_string()]);
+
+        let (loaded, _) = load_profile_layered(&data_dir, &repo_root, "custom_pose")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.rubric_version, "1.0.3", "rubric_version must be preserved");
+        assert_eq!(loaded.faults[0].target_joints, None);
+        assert_eq!(
+            loaded.faults[1].target_joints,
+            Some(vec!["left_hip".to_string()])
+        );
+        let rubric_val = serde_json::to_value(loaded.to_rubric()).unwrap();
+        assert!(rubric_val["faults"][0].get("target_joints").is_none());
+        assert_eq!(rubric_val["faults"][1]["target_joints"], json!(["left_hip"]));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1327,9 +1327,20 @@ pub async fn next_label_task(
                 is_read: true,
             });
             state.emit_leases_snapshot().await;
-            let files_urls = files_urls_for(&lt.lease.rep_id, &lt.task_json);
+            let mut task_json = lt.task_json;
+            if let Some(vid) = task_json
+                .get("video_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                let idx = state.index.read().await;
+                if let Some(v) = idx.videos.iter().find(|v| v.video_id == vid) {
+                    task_json["split"] = json!(v.split);
+                }
+            }
+            let files_urls = files_urls_for(&lt.lease.rep_id, &task_json);
             Json(json!({
-                "task": lt.task_json,
+                "task": task_json,
                 "lease": {
                     "rep_id": lt.lease.rep_id,
                     "actor": lt.lease.actor,

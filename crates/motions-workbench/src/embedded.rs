@@ -3,8 +3,10 @@
 //! When running from a source checkout where `ui/index.html` exists on disk,
 //! the server serves `ui/` directly so frontend edits show up immediately on
 //! browser refresh. Outside a checkout (the standalone `motions` binary), these
-//! compile-time assets power the full browser UI and seed writable `rubrics/`
-//! and `training/` folders under the user data directory.
+//! compile-time assets power the full browser UI and refresh writable `training/`
+//! scripts under the user data directory (starter rubrics come from embedded
+//! starter profiles or `<repo_root>/rubrics/` in a checkout, never seeded into
+//! `<data_dir>/rubrics/`).
 
 use std::fs;
 use std::path::Path;
@@ -58,27 +60,20 @@ pub fn lookup_ui_asset(raw_path: &str) -> Option<(&'static [u8], &'static str)> 
         .map(|(rel, bytes)| (*bytes, content_type_for_path(rel)))
 }
 
-/// Materializes embedded starter rubrics and training scripts under `target_root`.
+/// Materializes embedded training scripts under `target_root`.
 ///
-/// - `rubrics/*.json` are written **only when missing**, preserving any user or
-///   calibration edits (such as `auto_label_enabled` toggles).
+/// - Starter rubrics are **not** written to `<target_root>/rubrics/`: in non-dev installs
+///   `target_root` is `data_dir`, where `<data_dir>/rubrics/` is the Layer 2 project-override
+///   directory in `profiles::load_profile_layered`, so write-once seeded files used to shadow
+///   fixed starter rubrics forever. Starter rubrics resolve from `<repo_root>/rubrics/` in a
+///   dev checkout or the compiled-in starter profiles (`profiles::starter_profile`).
+///   Previously seeded files are archived by `profiles::migrate_legacy_data_rubrics`.
 /// - `training/*.py` and `requirements.txt` are refreshed whenever missing or
 ///   different from the embedded version, without touching `.venv/` or `artifacts/`.
 pub fn materialize_runtime_files(target_root: &Path) -> Result<()> {
-    let rubrics_dir = target_root.join("rubrics");
     let training_dir = target_root.join("training");
-    fs::create_dir_all(&rubrics_dir)
-        .with_context(|| format!("failed to create rubrics dir {}", rubrics_dir.display()))?;
     fs::create_dir_all(&training_dir)
         .with_context(|| format!("failed to create training dir {}", training_dir.display()))?;
-
-    for (name, bytes) in EMBEDDED_RUBRIC_FILES {
-        let dst = rubrics_dir.join(name);
-        if !dst.exists() {
-            fs::write(&dst, bytes)
-                .with_context(|| format!("failed to write rubric {}", dst.display()))?;
-        }
-    }
 
     for (name, bytes) in EMBEDDED_TRAINING_FILES {
         let dst = training_dir.join(name);
@@ -177,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn materialize_preserves_rubric_edits_and_refreshes_training_scripts() {
+    fn materialize_never_seeds_layer2_rubrics_and_refreshes_training_scripts() {
         let base = std::env::temp_dir().join(format!(
             "motions_embedded_mat_{}",
             std::process::id()
@@ -187,10 +182,14 @@ mod tests {
         materialize_runtime_files(&base).expect("first materialize");
         let squat_path = base.join("rubrics/squat.json");
         let train_path = base.join("training/train_and_eval.py");
-        assert!(squat_path.is_file());
+        assert!(
+            !squat_path.exists(),
+            "materialize must NOT seed rubrics/*.json into data_dir (Layer 2 override collision)"
+        );
         assert!(train_path.is_file());
 
-        // Simulate user/calibration edit on a rubric and stale training script.
+        // Pre-existing user file in rubrics/ is never touched, while stale training scripts refresh.
+        fs::create_dir_all(base.join("rubrics")).unwrap();
         let custom_rubric = r#"{"exercise_id":"squat","custom":true}"#;
         fs::write(&squat_path, custom_rubric).unwrap();
         fs::write(&train_path, "# stale").unwrap();

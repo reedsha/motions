@@ -4519,3 +4519,350 @@ async fn adr036_runs_list_and_get_expose_device_and_accelerator() {
     server.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v011_rubric_target_joints_roundtrip_migration_and_card_split_freshness() {
+    use std::fs;
+    use motions_core::Split;
+    use motions_workbench::migrate_legacy_data_rubrics;
+    use motions_workbench::state::VideoEntry;
+
+    let work = std::env::temp_dir().join(format!(
+        "motions_v011_rubric_it_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&work);
+    // Simulate Desktop install where repo_root == data_dir and older versions seeded rubrics/.
+    let data_dir = work.join("data");
+    fs::create_dir_all(data_dir.join("rubrics")).unwrap();
+
+    // Legacy v0.0.6-style starter rubric copy: omits target_joints, has a calibration toggle.
+    let mut legacy_squat: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo_root().join("rubrics/squat.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(legacy_squat["rubric_version"], json!("1.0.0"));
+    for f in legacy_squat["faults"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("target_joints");
+        if f["id"] == json!("knee_valgus") {
+            f["auto_label_enabled"] = json!(false);
+        }
+    }
+    fs::write(
+        data_dir.join("rubrics/squat.json"),
+        serde_json::to_vec_pretty(&legacy_squat).unwrap(),
+    )
+    .unwrap();
+
+    // Legacy custom plain rubric omitting target_joints on a custom fault ID.
+    fs::write(
+        data_dir.join("rubrics/custom_legacy.json"),
+        serde_json::to_vec_pretty(&json!({
+            "exercise_id": "custom_legacy",
+            "rubric_version": "1.0.0",
+            "title": "Custom Legacy",
+            "summary": "Legacy custom rubric.",
+            "faults": [{
+                "id": "special_cave",
+                "title": "Special cave",
+                "description": "Custom fault without target_joints.",
+                "decided_by": "llm"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let report = migrate_legacy_data_rubrics(&data_dir, &data_dir);
+    assert!(
+        report.warnings.is_empty(),
+        "migration warnings: {:?}",
+        report.warnings
+    );
+    assert_eq!(report.migrated_to_exercises, vec!["custom_legacy", "squat"]);
+    assert!(data_dir.join("migrated_rubrics/squat.json").is_file());
+    assert!(data_dir.join("migrated_rubrics/custom_legacy.json").is_file());
+    assert!(!data_dir.join("rubrics/squat.json").exists());
+    assert!(!data_dir.join("rubrics/custom_legacy.json").exists());
+
+    // Starter migration preserves rubric_version and auto_label_enabled, restores target_joints.
+    let squat_override: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("exercises/squat.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(squat_override["rubric_version"], json!("1.0.0"));
+    for f in squat_override["faults"].as_array().unwrap() {
+        let tj = f["target_joints"].as_array().expect("target_joints present");
+        assert!(!tj.is_empty(), "migrated starter fault {} has non-empty target_joints", f["id"]);
+    }
+    let kv = squat_override["faults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == json!("knee_valgus"))
+        .unwrap();
+    assert_eq!(kv["auto_label_enabled"], json!(false));
+
+    // Custom omitted target_joints stays omitted (None), never serialized as explicit [].
+    let custom_override: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("exercises/custom_legacy.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(custom_override["faults"][0].get("target_joints").is_none());
+
+    // Idempotency: second migration run moves nothing and leaves profiles byte-identical.
+    let before_second = fs::read_to_string(data_dir.join("exercises/squat.json")).unwrap();
+    let report2 = migrate_legacy_data_rubrics(&data_dir, &data_dir);
+    assert!(report2.migrated_to_exercises.is_empty() && report2.archived_only.is_empty());
+    assert_eq!(
+        fs::read_to_string(data_dir.join("exercises/squat.json")).unwrap(),
+        before_second
+    );
+
+    let state = AppState::new(
+        data_dir.clone(),
+        data_dir.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    async fn req(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let path = path.to_string();
+        let method = method.to_string();
+        let body = body.cloned();
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new_with_config(
+                ureq::Agent::config_builder().http_status_as_error(false).build(),
+            );
+            let url = format!("http://{addr}{path}");
+            let payload = body.map(|b| b.to_string()).unwrap_or_else(|| "{}".to_string());
+            let mut resp = match method.as_str() {
+                "GET" => agent.get(&url).call(),
+                "PUT" => agent.put(&url).send(payload.as_bytes()),
+                _ => agent.post(&url).send(payload.as_bytes()),
+            }
+            .unwrap_or_else(|e| panic!("request {method} {url} failed: {e}"));
+            let code = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            let val = serde_json::from_str(&text).unwrap_or_else(|e| {
+                panic!("non-JSON response {code} for {method} {path} ({e}): {text}")
+            });
+            (code, val)
+        })
+        .await
+        .unwrap()
+    }
+
+    // Effective rubric via HTTP has restored target_joints and preserved toggle.
+    let (code, rubric) = req(addr, "GET", "/api/rubrics/squat", None).await;
+    assert_eq!(code, 200, "{rubric}");
+    for f in rubric["faults"].as_array().unwrap() {
+        assert!(f["target_joints"].as_array().is_some_and(|a| !a.is_empty()), "GET /api/rubrics/squat non-empty target_joints: {f}");
+    }
+
+    // 1. exercises_save / PUT inheritance: omitted inherits, explicit [] clears, list replaces.
+    let base_fault = |desc: &str| {
+        json!({
+            "id": "wrist_drop",
+            "title": "Wrist drop",
+            "description": desc,
+            "decided_by": "llm"
+        })
+    };
+    let mut f1 = base_fault("Initial wrist drop");
+    f1["target_joints"] = json!(["left_wrist"]);
+    let profile_body = |faults: Vec<serde_json::Value>| {
+        json!({
+            "exercise_id": "wrist_pose",
+            "rubric_version": "1.0.0",
+            "title": "Wrist Pose",
+            "summary": "Test profile",
+            "segmentation": {"mode": "intervals"},
+            "faults": faults
+        })
+    };
+    let (c1, r1) = req(addr, "PUT", "/api/exercises/wrist_pose", Some(&profile_body(vec![f1]))).await;
+    assert_eq!(c1, 200, "{r1}");
+    assert_eq!(r1["profile"]["faults"][0]["target_joints"], json!(["left_wrist"]));
+
+    // Omit target_joints on update -> inherits existing ["left_wrist"].
+    let (c2, r2) = req(
+        addr,
+        "PUT",
+        "/api/exercises/wrist_pose",
+        Some(&profile_body(vec![base_fault("Updated via description-only edit")])),
+    )
+    .await;
+    assert_eq!(c2, 200, "{r2}");
+    assert_eq!(r2["profile"]["faults"][0]["target_joints"], json!(["left_wrist"]));
+    assert_eq!(r2["profile"]["faults"][0]["description"], json!("Updated via description-only edit"));
+
+    // Explicit [] -> intentional zero-joint target preserved as [].
+    let mut f_empty = base_fault("Intentional no joint target");
+    f_empty["target_joints"] = json!([]);
+    let (c3, r3) = req(addr, "PUT", "/api/exercises/wrist_pose", Some(&profile_body(vec![f_empty]))).await;
+    assert_eq!(c3, 200, "{r3}");
+    assert_eq!(r3["profile"]["faults"][0]["target_joints"], json!([]));
+
+    // Via MCP exercises_save omitting target_joints inherits from explicit [] (stays []) and
+    // then set list and confirm MCP omission inherits list.
+    let (mc, _) = req(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "exercises_save", "arguments": {
+                "exercise_id": "wrist_pose",
+                "faults": [base_fault("MCP description edit")]
+            }}
+        })),
+    )
+    .await;
+    assert_eq!(mc, 200);
+    let (_, get_p) = req(addr, "GET", "/api/exercises/wrist_pose", None).await;
+    assert_eq!(get_p["faults"][0]["target_joints"], json!([]), "MCP omission must inherit explicit [] (not fallback or None): {get_p}");
+
+    // 2. Current split freshness without rebuilding cards after split change.
+    let dummy_mp4 = work.join("vid_move.mp4");
+    fs::write(&dummy_mp4, b"placeholder").unwrap();
+    {
+        let mut idx = state.index.write().await;
+        idx.videos.push(VideoEntry {
+            video_id: "vid_move".to_string(),
+            filename: "vid_move.mp4".to_string(),
+            local_path: dummy_mp4.display().to_string(),
+            person_id: "person_move".to_string(),
+            exercise_id: "squat".to_string(),
+            split: Split::Train,
+            is_reference: false,
+            width: 640,
+            height: 480,
+            fps: 30.0,
+            duration_ms: 2000,
+            dot_table_path: None,
+            imported_at_ms: 1_700_000_000_000,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: Some("side".to_string()),
+            reps_proposed: true,
+            tags: Vec::new(),
+        });
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+    let card_dir = data_dir.join("label_tasks/vid_move_r0");
+    fs::create_dir_all(&card_dir).unwrap();
+    fs::write(
+        card_dir.join("task.json"),
+        serde_json::to_vec_pretty(&json!({
+            "task_version": 1,
+            "rep_id": "vid_move_r0",
+            "video_id": "vid_move",
+            "exercise_id": "squat",
+            "person_id": "person_move",
+            "split": "train",
+            "card_sha256": "deadbeef",
+            "files": {"grid": "grid.png", "chart": "chart.png", "metrics": "metrics.json"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Initially train filter finds it and task.split is "train".
+    let (ltc, lt_train) = req(
+        addr,
+        "GET",
+        "/api/label-tasks/next?model=m-init&exercise_id=squat&split=train",
+        None,
+    )
+    .await;
+    assert_eq!(ltc, 200);
+    assert_eq!(lt_train["task"]["rep_id"], json!("vid_move_r0"), "{lt_train}");
+    assert_eq!(lt_train["task"]["split"], json!("train"));
+
+    // Move video to test in project_index.json WITHOUT rebuilding task.json.
+    {
+        let mut idx = state.index.write().await;
+        idx.videos.iter_mut().find(|v| v.video_id == "vid_move").unwrap().split = Split::Test;
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+    state.label_leases.write().await.clear();
+    // Confirm on-disk task.json still says "train" (stale build-time snapshot).
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(card_dir.join("task.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["split"], json!("train"));
+
+    // label_next_task(split="test") selects it AND returns task.split == "test".
+    state.label_leases.write().await.clear();
+    let (ltc2, lt_test) = req(
+        addr,
+        "GET",
+        "/api/label-tasks/next?model=m-test&exercise_id=squat&split=test",
+        None,
+    )
+    .await;
+    assert_eq!(ltc2, 200);
+    assert_eq!(lt_test["task"]["video_id"], json!("vid_move"), "{lt_test}");
+    assert_eq!(lt_test["task"]["split"], json!("test"), "returned task.split must be current test: {lt_test}");
+
+    // label_next_task(split="train") finds nothing now.
+    state.label_leases.write().await.clear();
+    let (_, lt_none) = req(
+        addr,
+        "GET",
+        "/api/label-tasks/next?model=m-train2&exercise_id=squat&split=train",
+        None,
+    )
+    .await;
+    assert!(lt_none["task"].is_null(), "train filter must not return video now in test: {lt_none}");
+
+    // MCP label_next_task(split="test") returns current split in task JSON text.
+    state.label_leases.write().await.clear();
+    let (mc2, mcp_nt) = req(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "label_next_task", "arguments": {
+                "model": "m-mcp-test", "exercise_id": "squat", "split": "test", "include_images": false
+            }}
+        })),
+    )
+    .await;
+    assert_eq!(mc2, 200);
+    let mcp_nt_text = mcp_nt["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_nt_json: serde_json::Value = serde_json::from_str(mcp_nt_text).unwrap();
+    assert_eq!(mcp_nt_json["task"]["split"], json!("test"), "MCP label_next_task split mismatch: {mcp_nt_json}");
+
+    // reps_list split filter and returned split both use current project_index split.
+    let (rc_test, reps_test) = req(addr, "GET", "/api/reps?split=test", None).await;
+    assert_eq!(rc_test, 200);
+    let rt_arr = reps_test.as_array().cloned().unwrap_or_default();
+    assert_eq!(rt_arr.len(), 1, "{reps_test}");
+    assert_eq!(rt_arr[0]["split"], json!("test"));
+    let (rc_train, reps_train) = req(addr, "GET", "/api/reps?split=train", None).await;
+    assert_eq!(rc_train, 200);
+    assert!(reps_train.as_array().is_none_or(|a| a.is_empty()), "{reps_train}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&work);
+}

@@ -373,6 +373,148 @@ def encode_fault_vector(fault_joints: list[str]) -> list[float]:
     return vec
 
 
+def _effective_positive_fault_tokens(
+    label: dict[str, Any],
+    exercise_id: str | None = None,
+    rubrics_dir: Path | None = None,
+    flags_cache: dict[str, dict[str, bool]] | None = None,
+) -> list[str]:
+    """Returns sorted fault/joint tokens acting as effective positive (`yes`) fault tokens.
+
+    Mirrors the `ignore_disabled` rule in `label_fault_joints` and
+    `filter_and_summarize_labels`: non-gold `source == "agent"` labels ignore
+    rubric faults with `auto_label_enabled: false`. Explicit non-`yes` entries
+    in `fault_verdicts` override mirrored legacy `fault_joints` tokens.
+    """
+    ex_id = exercise_id or label.get("exercise_id")
+    ex_key = str(ex_id) if ex_id else ""
+    if flags_cache is not None and ex_key:
+        if ex_key not in flags_cache:
+            flags_cache[ex_key] = _load_rubric_fault_flags(rubrics_dir, ex_key)
+        flags = flags_cache[ex_key]
+    else:
+        flags = _load_rubric_fault_flags(rubrics_dir, ex_key or None)
+    ignore_disabled = label_source(label) == "agent" and label_status(label) != "gold"
+    explicit_verdicts = _explicit_verdicts_for_label(label)
+
+    tokens: set[str] = set()
+    for fid, verdict in explicit_verdicts.items():
+        if verdict == "yes" and not (ignore_disabled and flags.get(fid) is False):
+            tokens.add(fid)
+    for raw_joint in label.get("fault_joints") or []:
+        token = str(raw_joint or "").strip()
+        if not token:
+            continue
+        if token in explicit_verdicts and explicit_verdicts[token] != "yes":
+            continue
+        if ignore_disabled and flags.get(token) is False:
+            continue
+        tokens.add(token)
+    return sorted(tokens)
+
+
+def fault_target_stats(
+    samples: list[dict[str, Any]],
+    rubrics_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Computes per-split fault-supervision statistics over window `samples`.
+
+    Accepts samples produced by `load_samples_with_summary` (which carry `"label"`,
+    `"fault"`, `"fault_mask"`, `"quality_good"`, `"split"`) as well as hand-built
+    dicts (with a `"label"` dict, label fields like `"quality"`/`"fault_verdicts"`
+    directly on the dict, or only `quality_good`/`fault`/`fault_mask`).
+
+    All sample counts are window-sample counts (4 phase windows per label when
+    produced by `load_samples_with_summary`). Returns a dict keyed by
+    `"train"`, `"val"`, `"test"`, each containing:
+    - `samples`: total window samples in that split.
+    - `needs_work_samples`: samples whose label quality is `needs_work`.
+    - `needs_work_with_yes`: samples with `label_quality(lbl) == "needs_work"`
+      AND at least one effective positive fault token (`yes` verdict in
+      `fault_verdicts` or legacy `fault_joints` token not ignored by
+      `auto_label_enabled` / explicit non-`yes` override). For samples without
+      an underlying label dict, falls back to `any(target12 > 0)`.
+    - `pos_masked`: sum over all samples in the split of
+      `sum(t * m for t, m in zip(target12, mask12))` — total positive joint-target
+      entries landing on supervised mask slots.
+    - `pos_masked_samples`: number of samples in the split with `pos > 0`.
+    """
+    n_joints = len(JOINT_FAULT_NAMES)
+    stats: dict[str, dict[str, Any]] = {
+        split: {
+            "samples": 0,
+            "needs_work_samples": 0,
+            "needs_work_with_yes": 0,
+            "pos_masked": 0.0,
+            "pos_masked_samples": 0,
+        }
+        for split in ("train", "val", "test")
+    }
+    flags_cache: dict[str, dict[str, bool]] = {}
+    targets_cache: dict[tuple[str, str], dict[str, list[str] | None]] = {}
+
+    for s in samples or []:
+        if not isinstance(s, dict):
+            continue
+        split = str(s.get("split") or "train").strip().lower()
+        entry = stats.setdefault(
+            split,
+            {
+                "samples": 0,
+                "needs_work_samples": 0,
+                "needs_work_with_yes": 0,
+                "pos_masked": 0.0,
+                "pos_masked_samples": 0,
+            },
+        )
+        entry["samples"] += 1
+
+        lbl = s.get("label") if isinstance(s.get("label"), dict) else None
+        if lbl is None and ("fault_verdicts" in s or "quality" in s):
+            lbl = s
+        ex_id = s.get("exercise_id") or (lbl or {}).get("exercise_id")
+
+        if lbl is not None:
+            target12, mask12 = label_fault_supervision(
+                lbl,
+                exercise_id=str(ex_id) if ex_id else None,
+                rubrics_dir=rubrics_dir,
+                _flags_cache=flags_cache,
+                _targets_cache=targets_cache,
+            )
+            is_needs_work = label_quality(lbl) == "needs_work"
+            has_yes = bool(
+                _effective_positive_fault_tokens(
+                    lbl,
+                    exercise_id=str(ex_id) if ex_id else None,
+                    rubrics_dir=rubrics_dir,
+                    flags_cache=flags_cache,
+                )
+            )
+        else:
+            t_raw = list(s.get("fault") or [])
+            m_raw = list(s.get("fault_mask") or [])
+            target12 = [
+                float(t_raw[i]) if i < len(t_raw) else 0.0 for i in range(n_joints)
+            ]
+            mask12 = [
+                float(m_raw[i]) if i < len(m_raw) else 0.0 for i in range(n_joints)
+            ]
+            is_needs_work = int(s.get("quality_good", 1)) == 0
+            has_yes = any(t > 0 for t in target12)
+
+        if is_needs_work:
+            entry["needs_work_samples"] += 1
+            if has_yes:
+                entry["needs_work_with_yes"] += 1
+        pos = float(sum(t * mk for t, mk in zip(target12, mask12)))
+        entry["pos_masked"] += pos
+        if pos > 0:
+            entry["pos_masked_samples"] += 1
+
+    return stats
+
+
 def filter_and_summarize_labels(
     labels: list[dict],
     videos_by_id: dict,
