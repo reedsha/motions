@@ -812,12 +812,33 @@ pub fn all_actions() -> Vec<ActionSpec> {
         spec(
             ActionId::SessionUpdate,
             "Update training session",
-            "Rename, archive/unarchive, or annotate a Training session (PATCH /api/training-sessions/{id}).",
+            "Rename, archive/unarchive, or annotate a Training session; or run a guarded session purge or catalog-wide storage maintenance (PATCH /api/training-sessions/{id}).",
             vec![
                 txt("session_id", "Session ID", "session_0001", "", true),
                 txt("title", "Title (blank = unchanged)", "", "", false),
                 choice("status", "Status (blank = unchanged)", &["", "active", "archived"], "", false),
                 txt("notes", "Notes (blank = unchanged)", "", "", false),
+                choice(
+                    "purge",
+                    "Purge Mode (blank = none; apply needs confirm)",
+                    &["", "dry_run", "apply"],
+                    "",
+                    false,
+                ),
+                txt(
+                    "purge_confirm",
+                    "Purge Confirmation (must equal Session ID for apply)",
+                    "",
+                    "",
+                    false,
+                ),
+                choice(
+                    "maintenance",
+                    "Catalog Maintenance (blank = none; catalog-wide)",
+                    &["", "dry_run", "apply"],
+                    "",
+                    false,
+                ),
             ],
             false,
             None,
@@ -2621,6 +2642,37 @@ pub fn validate_form_values(
                 return Err("keyframes must be a positive integer.".into());
             }
         }
+        ActionId::SessionUpdate => {
+            let has_meta =
+                !val(values, "title").is_empty()
+                    || !val(values, "status").is_empty()
+                    || !val(values, "notes").is_empty();
+            let purge = val(values, "purge");
+            let purge_confirm = val(values, "purge_confirm");
+            let maintenance = val(values, "maintenance");
+            let has_storage = !purge.is_empty()
+                || !purge_confirm.is_empty()
+                || !maintenance.is_empty();
+            if has_meta && has_storage {
+                return Err(
+                    "Cannot mix title/status/notes with purge/maintenance in one update.".into(),
+                );
+            }
+            if !purge.is_empty() && !maintenance.is_empty() {
+                return Err("Choose either purge or maintenance, not both.".into());
+            }
+            if purge.is_empty() && !purge_confirm.is_empty() {
+                return Err("purge_confirm requires purge=apply.".into());
+            }
+            if purge == "dry_run" && !purge_confirm.is_empty() {
+                return Err(
+                    "purge_confirm is only for purge=apply; omit it for dry_run.".into(),
+                );
+            }
+            if !maintenance.is_empty() && !purge_confirm.is_empty() {
+                return Err("purge_confirm cannot be combined with maintenance.".into());
+            }
+        }
         ActionId::LabelsTag => {
             let add = crate::parse_csv_tags(val(values, "add"));
             let remove = crate::parse_csv_tags(val(values, "remove"));
@@ -2798,6 +2850,9 @@ pub fn build_cli_command(id: ActionId, values: &BTreeMap<String, String>) -> Str
             push_opt(&mut cmd, values, "title", "--title");
             push_opt(&mut cmd, values, "status", "--status");
             push_opt(&mut cmd, values, "notes", "--notes");
+            push_opt(&mut cmd, values, "purge", "--purge");
+            push_opt(&mut cmd, values, "purge_confirm", "--purge-confirm");
+            push_opt(&mut cmd, values, "maintenance", "--maintenance");
             cmd
         }
         ActionId::LinesList => {
@@ -4518,11 +4573,15 @@ fn err_text(e: &ClientError) -> String {
         .and_then(Value::as_str)
         .unwrap_or("request failed");
     let status = j.get("status").and_then(Value::as_u64).unwrap_or(0);
-    if status > 0 {
+    let mut text = if status > 0 {
         format!("{msg} (HTTP {status})")
     } else {
         msg.to_string()
+    };
+    if let Some(reason) = j.get("reason_code").and_then(Value::as_str) {
+        text.push_str(&format!(" [{reason}]"));
     }
+    text
 }
 
 fn format_settings_schema_text(schema: &[Value]) -> String {
@@ -4789,14 +4848,36 @@ pub fn execute_action(
             Err(e) => err_msg(err_text(&e)),
         },
         ActionId::SessionUpdate => {
+            let has_updates = [
+                "title",
+                "status",
+                "notes",
+                "purge",
+                "purge_confirm",
+                "maintenance",
+            ]
+            .iter()
+            .any(|k| !val(values, k).is_empty());
+            if !has_updates {
+                return err_msg(
+                    "No fields to update — change title, status, notes, purge, or maintenance."
+                        .into(),
+                );
+            }
             let mut body = Map::new();
             for k in ["title", "status", "notes"] {
-                if !val(values, k).is_empty() {
-                    body.insert(k.to_string(), json!(val(values, k)));
-                }
+                let v = val(values, k);
+                body.insert(
+                    k.to_string(),
+                    if v.is_empty() { Value::Null } else { json!(v) },
+                );
             }
-            if body.is_empty() {
-                return err_msg("No fields to update — change title, status, or notes.".into());
+            for k in ["purge", "purge_confirm", "maintenance"] {
+                let v = val(values, k);
+                body.insert(
+                    k.to_string(),
+                    if v.is_empty() { Value::Null } else { json!(v) },
+                );
             }
             match client.patch(
                 &format!("/api/training-sessions/{}", encode_path_segment(val(values, "session_id"))),
@@ -7859,6 +7940,65 @@ mod tests {
             .and_then(|rest| rest.split("\n\n").next())
             .unwrap();
         assert!(context.chars().count() <= HANDOFF_CONTEXT_MAX_CHARS);
+    }
+
+    #[test]
+    fn session_update_storage_flags_preview_and_validate() {
+        let spec = get_action(ActionId::SessionUpdate);
+        assert!(spec.fields.iter().any(|f| f.key == "purge"));
+        assert!(spec.fields.iter().any(|f| f.key == "purge_confirm"));
+        assert!(spec.fields.iter().any(|f| f.key == "maintenance"));
+
+        let mut vals = default_values(&spec);
+        vals.insert("session_id".into(), "session_0002".into());
+        vals.insert("maintenance".into(), "dry_run".into());
+        assert!(validate_form_values(&spec, &vals).is_ok());
+        let cmd = build_cli_command(ActionId::SessionUpdate, &vals);
+        assert_eq!(
+            cmd,
+            "motions sessions update session_0002 --maintenance dry_run"
+        );
+        assert!(crate::Cli::try_parse_from(shell_words_for_test(&cmd)).is_ok());
+
+        let mut purge = default_values(&spec);
+        purge.insert("session_id".into(), "session_0002".into());
+        purge.insert("purge".into(), "apply".into());
+        purge.insert("purge_confirm".into(), "session_0002".into());
+        assert!(validate_form_values(&spec, &purge).is_ok());
+        let cmd = build_cli_command(ActionId::SessionUpdate, &purge);
+        assert_eq!(
+            cmd,
+            "motions sessions update session_0002 --purge apply --purge-confirm session_0002"
+        );
+        assert!(crate::Cli::try_parse_from(shell_words_for_test(&cmd)).is_ok());
+
+        let mut mixed = purge.clone();
+        mixed.insert("title".into(), "Renamed".into());
+        assert!(
+            validate_form_values(&spec, &mixed)
+                .unwrap_err()
+                .contains("Cannot mix title/status/notes")
+        );
+
+        let mut dry_confirm = default_values(&spec);
+        dry_confirm.insert("session_id".into(), "session_0002".into());
+        dry_confirm.insert("purge".into(), "dry_run".into());
+        dry_confirm.insert("purge_confirm".into(), "session_0002".into());
+        assert!(
+            validate_form_values(&spec, &dry_confirm)
+                .unwrap_err()
+                .contains("omit it for dry_run")
+        );
+
+        let mut both = default_values(&spec);
+        both.insert("session_id".into(), "session_0002".into());
+        both.insert("purge".into(), "dry_run".into());
+        both.insert("maintenance".into(), "dry_run".into());
+        assert!(
+            validate_form_values(&spec, &both)
+                .unwrap_err()
+                .contains("Choose either purge or maintenance")
+        );
     }
 
     #[test]

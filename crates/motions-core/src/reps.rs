@@ -2044,6 +2044,8 @@ pub(crate) mod test_support {
                 detector_model_sha256: None,
                 source_joint_map: None,
                 source_landmarks_sha256: None,
+                source_video_sha256: None,
+                extraction_config_fingerprint: None,
             },
             frames,
         }

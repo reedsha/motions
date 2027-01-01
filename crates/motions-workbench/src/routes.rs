@@ -24,9 +24,9 @@ use motions_core::{
     evaluate_signal_series, find_segments_for_spec,
 };
 use motions_inference::{
-    OneStageFormat, OneStageOnnxPoseBackend, extract_dot_table, extract_dot_table_with_joint_map,
-    inspect_onnx_input_size, probe_video, read_dot_table, sha256_file, verify_bundle,
-    verify_sha256_file, write_dot_table,
+    OneStageFormat, OneStageOnnxPoseBackend, extract_dot_table_with_joint_map,
+    inspect_onnx_input_size, probe_video, read_dot_table, sha256_file,
+    verify_bundle, write_dot_table,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,16 +37,28 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::autolabel;
 use crate::calibration;
+use crate::dot_cache::{
+    DOT_CACHE_LOCK_WAIT_TIMEOUT, DOT_EXTRACTION_CACHE_VERSION, DotCacheLockError, DotCacheLockGuard,
+    ExistingDotDecision, ExistingDotMode, ExtractionDecoderConfig, ExtractionFingerprintInputs,
+    acquire_dot_cache_lock, clone_table_for_session, decide_existing_dot_table_without_source,
+    is_legacy_pose_sha_skip, lookup_cached_dot_table, publish_cached_dot_table_best_effort,
+    stamp_table_provenance, validate_table_provenance, verify_expected_model_unchanged,
+    verify_expected_source_unchanged,
+};
 use crate::evidence::{
     self, BuildVideoOptions, CardFileError, EvidenceBuilder,
 };
 use crate::labeling;
+use crate::media_store::{
+    cleanup_session_media, ingest_blob_bytes, ingest_blob_from_source, install_session_media_link,
+    safe_media_filename, session_link_path,
+};
 use crate::profiles::{self, ExerciseProfile, ProfileSource};
 use crate::rubrics::{self, CodeFaultEvaluation, FaultDecider};
 use crate::state::{
-    ActivityEvent, AppState, CancelJobResult, JobRecord, JobStatus, LabelSource, LabelStatus,
+    ActivityEvent, AppState, CancelJobResult, JobCancelHandle, JobRecord, JobStatus, LabelSource, LabelStatus,
     LiveEvent, LiveSession, ModelEntry, ProjectIndex, RepLabel, RunAcceleratorInfo,
-    RunPromotionStatus, SplitHealth, TestingVideoEntry, TrainingRunEntry, TrainingRunMetrics,
+    RunPromotionStatus, SplitHealth, StorageOrigin, TestingVideoEntry, TrainingRunEntry, TrainingRunMetrics,
     Verdict, VideoEntry, WorkbenchSettings, decide_run_promotion, detect_git_commit,
     downloadable_seeing_models, job_kind_to_step_id, next_run_id, now_ms, parse_run_number,
     sync_dir_files,
@@ -1935,10 +1947,23 @@ async fn get_python_env_status(
     let repo_root = state.repo_root.clone();
     let data_dir = state.data_dir.clone();
     let status = tokio::task::spawn_blocking(move || {
-        if query.refresh {
-            crate::python_env::invalidate_python_env_cache();
+        match crate::python_env::acquire_shared_python_env_lock(
+            &repo_root,
+            &data_dir,
+            "environment_status",
+        ) {
+            Ok(_guard) => {
+                if query.refresh {
+                    crate::python_env::invalidate_python_env_cache();
+                }
+                crate::python_env::inspect_python_env_under_lock(&repo_root, &data_dir)
+            }
+            Err(e) => crate::python_env::python_env_busy_status(
+                &repo_root,
+                &data_dir,
+                format!("Python environment is busy (could not acquire shared lock): {e:#}"),
+            ),
         }
-        crate::python_env::inspect_python_env(&repo_root, &data_dir)
     })
     .await
     .unwrap_or_else(|_| crate::python_env::PythonEnvStatus {
@@ -1962,12 +1987,20 @@ async fn get_python_env_status(
 async fn check_accelerator_endpoint(State(state): State<AppState>) -> Response {
     let repo_root = state.repo_root.clone();
     let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::python_env::check_accelerator_python_env(&repo_root, &data_dir)
+    match tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
+        let _guard = crate::python_env::acquire_shared_python_env_lock(
+            &repo_root,
+            &data_dir,
+            "accelerator_check",
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        Ok(crate::python_env::check_accelerator_python_env_under_lock(
+            &repo_root, &data_dir,
+        ))
     })
     .await
     {
-        Ok(env) => {
+        Ok(Ok(env)) => {
             let accelerator = env.accelerator.clone();
             let python_training_ready = env.ready;
             let gpu_available = env.gpu_available;
@@ -1984,6 +2017,10 @@ async fn check_accelerator_endpoint(State(state): State<AppState>) -> Response {
             }))
             .into_response()
         }
+        Ok(Err(e)) => json_err(
+            StatusCode::CONFLICT,
+            format!("Cannot check accelerator while the Python environment is locked: {e}"),
+        ),
         Err(join_err) => json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Accelerator check failed: {join_err}"),
@@ -2160,27 +2197,57 @@ async fn health(
     let ffprobe_path = find_ffprobe_binary();
     let py_repo = state.repo_root.clone();
     let py_data = state.data_dir.clone();
-    let py_status = tokio::task::spawn_blocking(move || {
-        crate::python_env::inspect_python_env(&py_repo, &py_data)
+    let (py_status, runtime_training_root) = tokio::task::spawn_blocking(move || {
+        match crate::python_env::acquire_shared_python_env_lock(&py_repo, &py_data, "health") {
+            Ok(_guard) => {
+                let status = crate::python_env::inspect_python_env_under_lock(&py_repo, &py_data);
+                let runtime_root = crate::python_env::refresh_runtime_training_files(
+                    &py_repo, &py_data,
+                )
+                .unwrap_or_else(|_| {
+                    crate::python_env::runtime_training_root(&py_repo, &py_data)
+                });
+                (status, runtime_root)
+            }
+            Err(e) => (
+                crate::python_env::python_env_busy_status(
+                    &py_repo,
+                    &py_data,
+                    format!("Python environment is busy (could not acquire shared lock): {e:#}"),
+                ),
+                crate::python_env::runtime_training_root(&py_repo, &py_data),
+            ),
+        }
     })
     .await
-    .unwrap_or_else(|_| crate::python_env::PythonEnvStatus {
-        ready: false,
-        python_exists: false,
-        python_path: None,
-        venv_dir: String::new(),
-        python_version: None,
-        missing_packages: Vec::new(),
-        gpu_available: false,
-        gpu_name: None,
-        nvidia_gpu_detected: false,
-        system_python: None,
-        bundled_wheel: None,
-        issue: Some("Python environment probe failed".to_string()),
-        accelerator: crate::python_env::AcceleratorStatus::default(),
+    .unwrap_or_else(|_| {
+        (
+            crate::python_env::PythonEnvStatus {
+                ready: false,
+                python_exists: false,
+                python_path: None,
+                venv_dir: String::new(),
+                python_version: None,
+                missing_packages: Vec::new(),
+                gpu_available: false,
+                gpu_name: None,
+                nvidia_gpu_detected: false,
+                system_python: None,
+                bundled_wheel: None,
+                issue: Some("Python environment probe failed".to_string()),
+                accelerator: crate::python_env::AcceleratorStatus::default(),
+            },
+            crate::python_env::runtime_training_root(&state.repo_root, &state.data_dir),
+        )
     });
-    let training_scripts_ready = state.repo_root.join("training").join("train_and_eval.py").is_file()
-        && state.repo_root.join("training").join("export_bundle.py").is_file();
+    let training_scripts_ready = runtime_training_root
+        .join("training")
+        .join("train_and_eval.py")
+        .is_file()
+        && runtime_training_root
+            .join("training")
+            .join("export_bundle.py")
+            .is_file();
     let path_env = crate::path_install::PathEnv::current();
     let near_cli = crate::path_install::find_motions_binary_near_current_exe();
     let path_st = crate::path_install::path_status(&path_env, near_cli.as_deref());
@@ -4037,7 +4104,16 @@ async fn get_pipeline_status(
     let acc_repo = state.repo_root.clone();
     let acc_data = state.data_dir.clone();
     let accelerator = tokio::task::spawn_blocking(move || {
-        crate::python_env::inspect_python_env(&acc_repo, &acc_data).accelerator
+        match crate::python_env::acquire_shared_python_env_lock(
+            &acc_repo,
+            &acc_data,
+            "pipeline_status",
+        ) {
+            Ok(_guard) => {
+                crate::python_env::inspect_python_env_under_lock(&acc_repo, &acc_data).accelerator
+            }
+            Err(_) => crate::python_env::AcceleratorStatus::default(),
+        }
     })
     .await
     .unwrap_or_default();
@@ -4054,7 +4130,9 @@ async fn get_pipeline_status(
             .iter()
             .max_by_key(|r| (r.created_at_ms, parse_run_number(&r.run_id).unwrap_or(0)))
             .map(|r| r.created_at_ms);
-        (idx.clone(), vids, lr_ts)
+        let mut idx = idx.clone();
+        idx.benchmark_report_path = state.benchmark_report_path().display().to_string();
+        (idx, vids, lr_ts)
     };
     let mut working_steps: Vec<String> = Vec::new();
     let mut in_flight_train_run_id: Option<String> = None;
@@ -4381,10 +4459,26 @@ async fn import_video_shared(
         .and_then(|s| s.to_str())
         .unwrap_or("video.mp4")
         .to_string();
+    let hash_path = path.clone();
+    let source_sha256 = match tokio::task::spawn_blocking(move || sha256_file(&hash_path)).await {
+        Ok(Ok(sha)) => sha,
+        Ok(Err(err)) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("failed to hash video: {err}"),
+            ));
+        }
+        Err(err) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("video hash task failed: {err}"),
+            ));
+        }
+    };
 
     let mut idx = state.index.write().await;
     let video_id = next_video_id(&idx.videos);
-    let entry = VideoEntry {
+    let mut entry = VideoEntry {
         video_id,
         filename,
         local_path: path.display().to_string(),
@@ -4404,10 +4498,15 @@ async fn import_video_shared(
         camera_view: extra.camera_view,
         reps_proposed: false,
         tags: Vec::new(),
+        source_sha256: None,
+        storage_origin: StorageOrigin::ExternalReference,
     };
+    entry.set_media_storage(Some(source_sha256), StorageOrigin::ExternalReference);
+    let entry_id = entry.video_id.clone();
     idx.videos.push(entry.clone());
     idx.mark_step_updated("videos");
     if let Err(err) = idx.save_atomic(&state.index_path) {
+        idx.videos.retain(|v| v.video_id != entry_id);
         return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
     }
     Ok(entry)
@@ -4782,10 +4881,56 @@ async fn import_dataset(
     .into_response()
 }
 
+fn catalog_maintenance_busy_response(lock_error: impl Into<String>) -> Response {
+    let lock_error = lock_error.into();
+    guardrail_error(
+        StatusCode::CONFLICT,
+        "catalog_maintenance_busy",
+        format!(
+            "Catalog maintenance is currently running; wait for the active storage operation to finish and retry ({lock_error})"
+        ),
+        Some(serde_json::json!({ "error": lock_error })),
+        vec![
+            GuardrailSuggestedTool {
+                tool: "training_sessions_list".to_string(),
+                args: None,
+            },
+            GuardrailSuggestedTool {
+                tool: "jobs_list".to_string(),
+                args: None,
+            },
+        ],
+    )
+    .into_response()
+}
+
+async fn acquire_shared_maintenance_guard_for_writer(
+    catalog_root: PathBuf,
+    operation: &'static str,
+) -> std::result::Result<crate::maintenance::CatalogMaintenanceGuard, Response> {
+    match tokio::task::spawn_blocking(move || {
+        crate::maintenance::acquire_catalog_maintenance_shared_lock(
+            &catalog_root,
+            operation,
+            crate::maintenance::MAINTENANCE_LOCK_TIMEOUT,
+            &|| false,
+        )
+    })
+    .await
+    {
+        Ok(Ok(guard)) => Ok(guard),
+        Ok(Err(err)) => Err(catalog_maintenance_busy_response(err.to_string())),
+        Err(join_err) => Err(json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("catalog maintenance lock task failed: {join_err}"),
+        )),
+    }
+}
+
 async fn upload_video(State(state): State<AppState>, mut multipart: Multipart) -> Response {
     let mut person_id = String::new();
     let mut exercise_id = "squat".to_string();
-    let mut saved_path: Option<PathBuf> = None;
+    let mut uploaded_file: Option<(String, Vec<u8>)> = None;
     let mut filename = "upload.mp4".to_string();
 
     while let Ok(Some(field)) = multipart.next_field().await {
@@ -4805,38 +4950,65 @@ async fn upload_video(State(state): State<AppState>, mut multipart: Multipart) -
                     Ok(b) => b,
                     Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
                 };
-                let dst = state
-                    .data_dir
-                    .join("videos")
-                    .join(format!("{}_{}", now_ms(), filename));
-                if let Err(e) = fs::write(&dst, &data) {
-                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-                }
-                saved_path = Some(dst);
+                uploaded_file = Some((filename.clone(), data.to_vec()));
             }
             _ => {}
         }
     }
 
-    let Some(dst) = saved_path else {
+    let Some((_, data)) = uploaded_file else {
         return json_err(StatusCode::BAD_REQUEST, "missing file field");
     };
     if person_id.trim().is_empty() {
-        let _ = fs::remove_file(&dst);
         return json_err(StatusCode::BAD_REQUEST, "person_id is required");
     }
-    let meta = match probe_video(&dst) {
-        Ok(m) => m,
+    let filename = safe_media_filename(&filename);
+    let maintenance_guard =
+        match acquire_shared_maintenance_guard_for_writer(state.catalog_root.clone(), "upload_video")
+            .await
+        {
+            Ok(guard) => guard,
+            Err(resp) => return resp,
+        };
+    let ingested = match ingest_blob_bytes(&state.catalog_root, &data) {
+        Ok(ingested) => ingested,
         Err(e) => {
-            let _ = fs::remove_file(&dst);
-            return json_err(StatusCode::BAD_REQUEST, format!("invalid video file: {e}"));
+            drop(maintenance_guard);
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to store uploaded media: {e}"),
+            );
         }
     };
 
-    let entry = VideoEntry {
-        video_id: format!("vid_{}", now_ms()),
+    let mut idx = state.index.write().await;
+    let video_id = next_video_id(&idx.videos);
+    let session_dir = state.data_dir.join("videos");
+    let local_path = session_link_path(&session_dir, &video_id, &filename);
+    if let Err(e) = install_session_media_link(&ingested.blob_path, &local_path) {
+        drop(maintenance_guard);
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create session media link: {e}"),
+        );
+    }
+    let meta = match probe_video(&local_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = cleanup_session_media(
+                &local_path,
+                &session_dir,
+                StorageOrigin::ManagedBlobLink,
+                Some(&ingested.sha256),
+            );
+            drop(maintenance_guard);
+            return json_err(StatusCode::BAD_REQUEST, format!("invalid video file: {e}"));
+        }
+    };
+    let mut entry = VideoEntry {
+        video_id,
         filename,
-        local_path: dst.display().to_string(),
+        local_path: local_path.display().to_string(),
         person_id: person_id.trim().to_string(),
         exercise_id: exercise_id.trim().to_string(),
         split: Split::Train,
@@ -4853,14 +5025,28 @@ async fn upload_video(State(state): State<AppState>, mut multipart: Multipart) -
         camera_view: None,
         reps_proposed: false,
         tags: Vec::new(),
+        source_sha256: None,
+        storage_origin: StorageOrigin::ExternalReference,
     };
-
-    let mut idx = state.index.write().await;
+    entry.set_media_storage(
+        Some(ingested.sha256.clone()),
+        StorageOrigin::ManagedBlobLink,
+    );
+    let entry_id = entry.video_id.clone();
     idx.videos.push(entry.clone());
     idx.mark_step_updated("videos");
     if let Err(e) = idx.save_atomic(&state.index_path) {
+        idx.videos.retain(|v| v.video_id != entry_id);
+        let _ = cleanup_session_media(
+            &local_path,
+            &session_dir,
+            StorageOrigin::ManagedBlobLink,
+            Some(&ingested.sha256),
+        );
+        drop(maintenance_guard);
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    drop(maintenance_guard);
     (StatusCode::CREATED, Json(entry)).into_response()
 }
 
@@ -4922,26 +5108,57 @@ async fn import_testing_video(
         Ok(m) => m,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid video file: {e}")),
     };
-    let filename = src_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip.mp4")
-        .replace(['/', '\\'], "_");
-    let testing_dir = state.data_dir.join("testing_videos");
-    if let Err(e) = fs::create_dir_all(&testing_dir) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    let dst = testing_dir.join(format!("{}_{}", now_ms(), filename));
-    if let Err(e) = fs::copy(&src_path, &dst) {
-        return json_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to copy testing video into sandbox: {e}"),
-        );
-    }
+    let filename = safe_media_filename(
+        src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip.mp4"),
+    );
+    let maintenance_guard = match acquire_shared_maintenance_guard_for_writer(
+        state.catalog_root.clone(),
+        "import_testing_video",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
+    let catalog_root = state.catalog_root.clone();
+    let ingest_src = src_path.clone();
+    let ingested =
+        match tokio::task::spawn_blocking(move || ingest_blob_from_source(&catalog_root, &ingest_src))
+            .await
+        {
+            Ok(Ok(ingested)) => ingested,
+            Ok(Err(e)) => {
+                drop(maintenance_guard);
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to ingest testing video into media store: {e}"),
+                );
+            }
+            Err(e) => {
+                drop(maintenance_guard);
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("testing video ingest task failed: {e}"),
+                );
+            }
+        };
 
     let mut idx = state.index.write().await;
+    let video_id = next_testing_video_id(&idx.testing_videos);
+    let testing_dir = state.data_dir.join("testing_videos");
+    let dst = session_link_path(&testing_dir, &video_id, &filename);
+    if let Err(e) = install_session_media_link(&ingested.blob_path, &dst) {
+        drop(maintenance_guard);
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create testing session media link: {e}"),
+        );
+    }
     let entry = TestingVideoEntry {
-        video_id: next_testing_video_id(&idx.testing_videos),
+        video_id,
         filename,
         local_path: dst.display().to_string(),
         exercise_id,
@@ -4951,12 +5168,23 @@ async fn import_testing_video(
         duration_ms: meta.duration_ms,
         dot_table_path: None,
         uploaded_at_ms: now_ms(),
+        source_sha256: Some(ingested.sha256.clone()),
+        storage_origin: StorageOrigin::ManagedBlobLink,
     };
     idx.testing_videos.push(entry.clone());
     if let Err(e) = idx.save_atomic(&state.index_path) {
-        let _ = fs::remove_file(&dst);
+        idx.testing_videos
+            .retain(|v| v.video_id != entry.video_id);
+        let _ = cleanup_session_media(
+            &dst,
+            &testing_dir,
+            StorageOrigin::ManagedBlobLink,
+            Some(&ingested.sha256),
+        );
+        drop(maintenance_guard);
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    drop(maintenance_guard);
     (StatusCode::CREATED, Json(entry)).into_response()
 }
 
@@ -5066,6 +5294,8 @@ fn compute_live_rubric_code_faults(
             detector_model_sha256: None,
             source_joint_map: None,
             source_landmarks_sha256: None,
+            source_video_sha256: None,
+            extraction_config_fingerprint: None,
         },
         frames: window_frames,
     };
@@ -5394,7 +5624,7 @@ async fn upload_testing_video(
     mut multipart: Multipart,
 ) -> Response {
     let mut exercise_id = "squat".to_string();
-    let mut saved_path: Option<PathBuf> = None;
+    let mut uploaded_file: Option<(String, Vec<u8>)> = None;
     let mut filename = "upload.mp4".to_string();
 
     while let Ok(Some(field)) = multipart.next_field().await {
@@ -5414,33 +5644,62 @@ async fn upload_testing_video(
                     Ok(b) => b,
                     Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
                 };
-                let testing_dir = state.data_dir.join("testing_videos");
-                if let Err(e) = fs::create_dir_all(&testing_dir) {
-                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-                }
-                let dst = testing_dir.join(format!("{}_{}", now_ms(), filename));
-                if let Err(e) = fs::write(&dst, &data) {
-                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-                }
-                saved_path = Some(dst);
+                uploaded_file = Some((filename.clone(), data.to_vec()));
             }
             _ => {}
         }
     }
 
-    let Some(dst) = saved_path else {
+    let Some((_, data)) = uploaded_file else {
         return json_err(StatusCode::BAD_REQUEST, "missing file field");
     };
-    let meta = match probe_video(&dst) {
-        Ok(m) => m,
+    let filename = safe_media_filename(&filename);
+    let maintenance_guard = match acquire_shared_maintenance_guard_for_writer(
+        state.catalog_root.clone(),
+        "upload_testing_video",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
+    let ingested = match ingest_blob_bytes(&state.catalog_root, &data) {
+        Ok(ingested) => ingested,
         Err(e) => {
-            let _ = fs::remove_file(&dst);
-            return json_err(StatusCode::BAD_REQUEST, format!("invalid video file: {e}"));
+            drop(maintenance_guard);
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to store uploaded testing media: {e}"),
+            );
         }
     };
 
+    let mut idx = state.index.write().await;
+    let video_id = next_testing_video_id(&idx.testing_videos);
+    let testing_dir = state.data_dir.join("testing_videos");
+    let dst = session_link_path(&testing_dir, &video_id, &filename);
+    if let Err(e) = install_session_media_link(&ingested.blob_path, &dst) {
+        drop(maintenance_guard);
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create testing session media link: {e}"),
+        );
+    }
+    let meta = match probe_video(&dst) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = cleanup_session_media(
+                &dst,
+                &testing_dir,
+                StorageOrigin::ManagedBlobLink,
+                Some(&ingested.sha256),
+            );
+            drop(maintenance_guard);
+            return json_err(StatusCode::BAD_REQUEST, format!("invalid video file: {e}"));
+        }
+    };
     let entry = TestingVideoEntry {
-        video_id: format!("testvid_{}", now_ms()),
+        video_id,
         filename,
         local_path: dst.display().to_string(),
         exercise_id,
@@ -5450,13 +5709,23 @@ async fn upload_testing_video(
         duration_ms: meta.duration_ms,
         dot_table_path: None,
         uploaded_at_ms: now_ms(),
+        source_sha256: Some(ingested.sha256.clone()),
+        storage_origin: StorageOrigin::ManagedBlobLink,
     };
-
-    let mut idx = state.index.write().await;
+    let entry_id = entry.video_id.clone();
     idx.testing_videos.push(entry.clone());
     if let Err(e) = idx.save_atomic(&state.index_path) {
+        idx.testing_videos.retain(|v| v.video_id != entry_id);
+        let _ = cleanup_session_media(
+            &dst,
+            &testing_dir,
+            StorageOrigin::ManagedBlobLink,
+            Some(&ingested.sha256),
+        );
+        drop(maintenance_guard);
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    drop(maintenance_guard);
     (StatusCode::CREATED, Json(entry)).into_response()
 }
 
@@ -5471,12 +5740,19 @@ async fn delete_testing_video(
         };
         let entry = idx.testing_videos.remove(pos);
         if let Err(e) = idx.save_atomic(&state.index_path) {
+            idx.testing_videos.insert(pos, entry);
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         entry
     };
 
-    let _ = fs::remove_file(&removed.local_path);
+    let testing_root = state.data_dir.join("testing_videos");
+    let _ = cleanup_session_media(
+        FsPath::new(&removed.local_path),
+        &testing_root,
+        removed.storage_origin,
+        removed.source_sha256.as_deref(),
+    );
     if let Some(dot_path) = removed.dot_table_path.as_deref() {
         let _ = fs::remove_file(dot_path);
     }
@@ -5532,6 +5808,381 @@ async fn get_testing_video_dots(
     match read_dot_table(std::path::Path::new(&p)) {
         Ok(table) => Json(table).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+struct ExtractionCommitOutcome {
+    frames: usize,
+    cache_publish_warning: Option<String>,
+    cancelled: bool,
+    maintenance_guard: Option<crate::maintenance::CatalogMaintenanceGuard>,
+}
+
+impl std::fmt::Debug for ExtractionCommitOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractionCommitOutcome")
+            .field("frames", &self.frames)
+            .field("cache_publish_warning", &self.cache_publish_warning)
+            .field("cancelled", &self.cancelled)
+            .field("maintenance_guard_held", &self.maintenance_guard.is_some())
+            .finish()
+    }
+}
+
+struct ExtractionCommitPaths<'a> {
+    source: &'a FsPath,
+    model: &'a FsPath,
+    session_dots_out: &'a FsPath,
+    catalog_root: &'a FsPath,
+}
+
+/// Commits an extracted or cached dot table after provenance re-verification.
+///
+/// Verification happens before any provenance stamp, session write, cache publication, or
+/// index mutation. The session table is written first; shared cache publication is
+/// best-effort and returns a warning instead of failing the extraction.
+fn commit_extracted_dot_table(
+    paths: ExtractionCommitPaths<'_>,
+    table: &mut DotTable,
+    inputs: &ExtractionFingerprintInputs,
+    publish_shared_cache: bool,
+    cancel: &JobCancelHandle,
+) -> anyhow::Result<ExtractionCommitOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(ExtractionCommitOutcome {
+            frames: 0,
+            cache_publish_warning: None,
+            cancelled: true,
+            maintenance_guard: None,
+        });
+    }
+    verify_expected_source_unchanged(paths.source, inputs)?;
+    verify_expected_model_unchanged(paths.model, inputs)?;
+    if cancel.is_cancelled() {
+        return Ok(ExtractionCommitOutcome {
+            frames: 0,
+            cache_publish_warning: None,
+            cancelled: true,
+            maintenance_guard: None,
+        });
+    }
+    stamp_table_provenance(table, inputs)?;
+    if cancel.is_cancelled() {
+        return Ok(ExtractionCommitOutcome {
+            frames: 0,
+            cache_publish_warning: None,
+            cancelled: true,
+            maintenance_guard: None,
+        });
+    }
+    write_dot_table(paths.session_dots_out, table)?;
+    let mut cache_publish_warning = None;
+    let mut maintenance_guard = None;
+    if publish_shared_cache && !cancel.is_cancelled() {
+        match crate::maintenance::acquire_catalog_maintenance_shared_lock(
+            paths.catalog_root,
+            "dot_cache_publish",
+            crate::maintenance::MAINTENANCE_LOCK_TIMEOUT,
+            &|| cancel.is_cancelled(),
+        ) {
+            Ok(guard) => {
+                cache_publish_warning =
+                    publish_cached_dot_table_best_effort(paths.catalog_root, inputs, table);
+                maintenance_guard = Some(guard);
+            }
+            Err(err) => {
+                cache_publish_warning = Some(format!(
+                    "shared dot cache publication skipped because the catalog maintenance shared lock was unavailable: {err}"
+                ));
+            }
+        }
+    }
+    Ok(ExtractionCommitOutcome {
+        frames: table.frames.len(),
+        cache_publish_warning,
+        cancelled: false,
+        maintenance_guard,
+    })
+}
+
+/// Commits a validated cached table into a session with local identity, never re-publishing
+/// the shared cache entry (only an actual newly computed result may publish best-effort).
+fn commit_cached_dot_table_for_session(
+    cached: &DotTable,
+    paths: ExtractionCommitPaths<'_>,
+    video_id: &str,
+    person_id: &str,
+    inputs: &ExtractionFingerprintInputs,
+    cancel: &JobCancelHandle,
+) -> anyhow::Result<ExtractionCommitOutcome> {
+    let mut table = clone_table_for_session(cached, video_id, person_id)?;
+    validate_table_provenance(&table, inputs)?;
+    commit_extracted_dot_table(paths, &mut table, inputs, false, cancel)
+}
+
+type SharedPoseBackend = std::sync::Arc<std::sync::Mutex<OneStageOnnxPoseBackend>>;
+
+struct ExtractionTargetExecution {
+    catalog_root: PathBuf,
+    inputs: ExtractionFingerprintInputs,
+    source_path: PathBuf,
+    model_path: PathBuf,
+    session_dots_out: PathBuf,
+    video_id: String,
+    person_id: String,
+    model_id: String,
+    skeleton_id: SkeletonId,
+    input_w: usize,
+    input_h: usize,
+    output_format: OneStageFormat,
+    tracker: motions_core::TrackerConfig,
+    cancel: JobCancelHandle,
+}
+
+struct ExtractionTargetTaskResult {
+    outcome: ExtractionCommitOutcome,
+    cache_hit: bool,
+    backend: Option<SharedPoseBackend>,
+}
+
+impl ExtractionTargetTaskResult {
+    fn cancelled(backend: Option<SharedPoseBackend>) -> Self {
+        Self {
+            outcome: ExtractionCommitOutcome {
+                frames: 0,
+                cache_publish_warning: None,
+                cancelled: true,
+                maintenance_guard: None,
+            },
+            cache_hit: false,
+            backend,
+        }
+    }
+}
+
+/// Runs one target's locked cache double-check, compute, and commit inside `spawn_blocking`.
+///
+/// The optional per-fingerprint OS lock guard is owned here for the whole blocking scope
+/// (including ffmpeg/ONNX extraction and cache publication) and drops at return. The guard
+/// never spans unrelated targets, and the shared cache is re-checked after acquiring it so
+/// a process that waited on another extractor reuses the published result without computing.
+fn execute_extraction_target_blocking(
+    spec: ExtractionTargetExecution,
+    lock_guard: Option<DotCacheLockGuard>,
+    backend: Option<SharedPoseBackend>,
+) -> anyhow::Result<ExtractionTargetTaskResult> {
+    let _lock_guard = lock_guard;
+    if spec.cancel.is_cancelled() {
+        return Ok(ExtractionTargetTaskResult::cancelled(backend));
+    }
+    if let Some(cached_table) = lookup_cached_dot_table(&spec.catalog_root, &spec.inputs) {
+        let mut table = clone_table_for_session(&cached_table, &spec.video_id, &spec.person_id)?;
+        validate_table_provenance(&table, &spec.inputs)?;
+        let outcome = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &spec.source_path,
+                model: &spec.model_path,
+                session_dots_out: &spec.session_dots_out,
+                catalog_root: &spec.catalog_root,
+            },
+            &mut table,
+            &spec.inputs,
+            false,
+            &spec.cancel,
+        )?;
+        return Ok(ExtractionTargetTaskResult {
+            outcome,
+            cache_hit: true,
+            backend,
+        });
+    }
+    if spec.cancel.is_cancelled() {
+        return Ok(ExtractionTargetTaskResult::cancelled(backend));
+    }
+    let backend = match backend {
+        Some(backend) => backend,
+        None => {
+            let loaded = OneStageOnnxPoseBackend::load(
+                &spec.model_path,
+                &spec.model_id,
+                "1.0.0",
+                spec.skeleton_id,
+                spec.input_w,
+                spec.input_h,
+                spec.output_format,
+            )?;
+            std::sync::Arc::new(std::sync::Mutex::new(loaded))
+        }
+    };
+    if spec.cancel.is_cancelled() {
+        return Ok(ExtractionTargetTaskResult::cancelled(Some(backend)));
+    }
+    let mut table = {
+        let mut guard = backend.lock().expect("pose backend mutex");
+        let (table, _, _) = extract_dot_table_with_joint_map(
+            &spec.source_path,
+            &spec.video_id,
+            &spec.person_id,
+            &mut *guard,
+            spec.tracker,
+            None,
+            spec.inputs.joint_map.as_ref(),
+        )?;
+        table
+    };
+    if spec.cancel.is_cancelled() {
+        return Ok(ExtractionTargetTaskResult::cancelled(Some(backend)));
+    }
+    let outcome = commit_extracted_dot_table(
+        ExtractionCommitPaths {
+            source: &spec.source_path,
+            model: &spec.model_path,
+            session_dots_out: &spec.session_dots_out,
+            catalog_root: &spec.catalog_root,
+        },
+        &mut table,
+        &spec.inputs,
+        true,
+        &spec.cancel,
+    )?;
+    Ok(ExtractionTargetTaskResult {
+        outcome,
+        cache_hit: false,
+        backend: Some(backend),
+    })
+}
+
+enum DotExtractionLockAttempt {
+    Acquired(DotCacheLockGuard),
+    Unavailable(String),
+    Cancelled,
+    Failed(String),
+}
+
+fn dot_cache_lock_timeout_warning(message: &str) -> String {
+    format!(
+        "timeout: timed out waiting for shared dot cache lock ({message}); continuing without a fingerprint lock because shared cache publication is race-safe"
+    )
+}
+
+fn dot_cache_lock_io_warning(err: &anyhow::Error) -> String {
+    format!(
+        "lock I/O error (not a timeout): {err:#}; continuing without a fingerprint lock because shared cache publication is race-safe"
+    )
+}
+
+/// Classifies a per-fingerprint lock failure. Timeout and lock-storage I/O
+/// failures are nonfatal: extraction proceeds without cross-process
+/// single-flight because shared cache publication is race-safe. Cancellation
+/// remains a hard stop.
+fn classify_dot_cache_lock_error(
+    err: DotCacheLockError,
+    cancelled: bool,
+) -> DotExtractionLockAttempt {
+    if cancelled {
+        return DotExtractionLockAttempt::Cancelled;
+    }
+    match err {
+        DotCacheLockError::Cancelled(_) => DotExtractionLockAttempt::Cancelled,
+        DotCacheLockError::TimedOut(message) => {
+            DotExtractionLockAttempt::Unavailable(dot_cache_lock_timeout_warning(&message))
+        }
+        DotCacheLockError::Io(err) => {
+            DotExtractionLockAttempt::Unavailable(dot_cache_lock_io_warning(&err))
+        }
+    }
+}
+
+/// Waits for a per-fingerprint extraction lock without blocking the Tokio runtime.
+async fn acquire_dot_extraction_lock_with_timeout(
+    catalog_root: PathBuf,
+    inputs: ExtractionFingerprintInputs,
+    operation: &'static str,
+    cancel: JobCancelHandle,
+    timeout: std::time::Duration,
+) -> DotExtractionLockAttempt {
+    let cancel_check = cancel.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        acquire_dot_cache_lock(
+            &catalog_root,
+            &inputs,
+            operation,
+            timeout,
+            &|| cancel_check.is_cancelled(),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(guard)) => DotExtractionLockAttempt::Acquired(guard),
+        Ok(Err(err)) => classify_dot_cache_lock_error(err, cancel.is_cancelled()),
+        Err(join_err) => {
+            if cancel.is_cancelled() {
+                DotExtractionLockAttempt::Cancelled
+            } else {
+                DotExtractionLockAttempt::Failed(format!(
+                    "dot extraction lock task failed: {join_err}"
+                ))
+            }
+        }
+    }
+}
+
+/// Waits for a per-fingerprint extraction lock without blocking the Tokio runtime.
+async fn acquire_dot_extraction_lock(
+    catalog_root: PathBuf,
+    inputs: ExtractionFingerprintInputs,
+    operation: &'static str,
+    cancel: JobCancelHandle,
+) -> DotExtractionLockAttempt {
+    acquire_dot_extraction_lock_with_timeout(
+        catalog_root,
+        inputs,
+        operation,
+        cancel,
+        DOT_CACHE_LOCK_WAIT_TIMEOUT,
+    )
+    .await
+}
+
+async fn hash_source_video_for_extraction(
+    label: &str,
+    local_path: &str,
+    stored_sha256: Option<&str>,
+) -> std::result::Result<String, (StatusCode, String)> {
+    let path = PathBuf::from(local_path);
+    let label_owned = label.to_string();
+    let path_for_task = path.clone();
+    let stored_sha = stored_sha256
+        .map(str::trim)
+        .filter(|sha| {
+            sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .map(|sha| sha.to_ascii_lowercase());
+    match tokio::task::spawn_blocking(move || {
+        if !path_for_task.is_file() {
+            return Err(format!(
+                "Source video not found for '{label_owned}' ({}). It may have been moved or deleted; restore the file or update the video path.",
+                path_for_task.display()
+            ));
+        }
+        if let Some(sha) = stored_sha {
+            return Ok(sha);
+        }
+        sha256_file(&path_for_task).map_err(|e| {
+            format!(
+                "cannot hash source video for '{label_owned}' ({}): {e}",
+                path_for_task.display()
+            )
+        })
+    })
+    .await
+    {
+        Ok(Ok(sha)) => Ok(sha),
+        Ok(Err(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("source video hash task failed: {e}"),
+        )),
     }
 }
 
@@ -5591,6 +6242,52 @@ async fn start_testing_extract_job(
         )
     };
     let output_format = active.output_format;
+    let joint_map_for_extract = active.joint_map.clone();
+
+    let model_hash_path = PathBuf::from(&model_path_str);
+    let target_model_sha = match tokio::task::spawn_blocking(move || sha256_file(&model_hash_path)).await
+    {
+        Ok(Ok(sha)) => sha,
+        Ok(Err(e)) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("cannot hash pose model file: {e}"),
+            );
+        }
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("testing extraction hash task failed: {e}"),
+            );
+        }
+    };
+    let source_video_sha256 = match hash_source_video_for_extraction(
+        &video.video_id,
+        &video.local_path,
+        video.source_sha256.as_deref(),
+    )
+    .await
+    {
+        Ok(sha) => sha,
+        Err((status, msg)) => return json_err(status, msg),
+    };
+    let inputs = ExtractionFingerprintInputs {
+        cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+        source_video_sha256,
+        pose_model_id: model_id.clone(),
+        pose_model_version: "1.0.0".to_string(),
+        pose_model_sha256: target_model_sha,
+        detector_model_id: None,
+        detector_model_sha256: None,
+        skeleton_id,
+        decoder: ExtractionDecoderConfig {
+            output_format,
+            input_width: input_w,
+            input_height: input_h,
+        },
+        joint_map: joint_map_for_extract,
+        tracker: tracker_cfg,
+    };
 
     let (job_id, scope_guard) = match state
         .try_create_exclusive_job("extract_testing_dots", "extract_testing_dots")
@@ -5611,6 +6308,7 @@ async fn start_testing_extract_job(
 
     let state_bg = state.clone();
     let job_id_bg = job_id.clone();
+    let catalog_root = crate::sessions::resolve_catalog_root(&state.data_dir);
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
         let _guard = scope_guard;
@@ -5623,32 +6321,6 @@ async fn start_testing_extract_job(
             )
             .await;
 
-        let load_path = model_path_str.clone();
-        let load_mid = model_id.clone();
-        let backend_res = tokio::task::spawn_blocking(move || {
-            OneStageOnnxPoseBackend::load(
-                FsPath::new(&load_path),
-                &load_mid,
-                "1.0.0",
-                skeleton_id,
-                input_w,
-                input_h,
-                output_format,
-            )
-        })
-        .await;
-        let backend = match backend_res {
-            Ok(Ok(b)) => std::sync::Arc::new(std::sync::Mutex::new(b)),
-            Ok(Err(e)) => {
-                state_bg.fail_job(&job_id_bg, e.to_string()).await;
-                return;
-            }
-            Err(e) => {
-                state_bg.fail_job(&job_id_bg, e.to_string()).await;
-                return;
-            }
-        };
-
         if cancel.is_cancelled() {
             return;
         }
@@ -5658,48 +6330,171 @@ async fn start_testing_extract_job(
         let dots_dir = state_bg.data_dir.join("testing_dots");
         let _ = fs::create_dir_all(&dots_dir);
         let dots_out = dots_dir.join(format!("{vid_id}.json"));
-        let dots_out_for_task = dots_out.clone();
-        let b_clone = std::sync::Arc::clone(&backend);
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let mut guard = b_clone.lock().expect("pose backend mutex");
-            let (table, _, _) = extract_dot_table(
-                FsPath::new(&video.local_path),
-                &video.video_id,
-                "testing_sandbox",
-                &mut *guard,
-                tracker_cfg,
-                None,
-            )?;
-            write_dot_table(&dots_out_for_task, &table)?;
-            Ok(table.frames.len())
-        })
-        .await;
+
+        let cached = {
+            let root = catalog_root.clone();
+            let lookup_inputs = inputs.clone();
+            match tokio::task::spawn_blocking(move || {
+                lookup_cached_dot_table(&root, &lookup_inputs)
+            })
+            .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    state_bg
+                        .fail_job(&job_id_bg, format!("dot cache lookup task failed: {e}"))
+                        .await;
+                    return;
+                }
+            }
+        };
+
+        let mut cache_hit = false;
+        let mut cache_publish_warnings: Vec<String> = Vec::new();
+        let res: anyhow::Result<ExtractionCommitOutcome> = if let Some(cached_table) = cached {
+            cache_hit = true;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let dots_out_task = dots_out.clone();
+            let vid_id_task = vid_id.clone();
+            let inputs_copy = inputs.clone();
+            let source_path = PathBuf::from(&video.local_path);
+            let model_path = PathBuf::from(&model_path_str);
+            let catalog_root_task = catalog_root.clone();
+            let cancel_task = cancel.clone();
+            match tokio::task::spawn_blocking(move || {
+                commit_cached_dot_table_for_session(
+                    &cached_table,
+                    ExtractionCommitPaths {
+                        source: &source_path,
+                        model: &model_path,
+                        session_dots_out: &dots_out_task,
+                        catalog_root: &catalog_root_task,
+                    },
+                    &vid_id_task,
+                    "testing_sandbox",
+                    &inputs_copy,
+                    &cancel_task,
+                )
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(join_err) => Err(anyhow::anyhow!(
+                    "testing dot cache commit task failed: {join_err}"
+                )),
+            }
+        } else {
+            let lock_guard = match acquire_dot_extraction_lock(
+                catalog_root.clone(),
+                inputs.clone(),
+                "extract_testing_dots",
+                cancel.clone(),
+            )
+            .await
+            {
+                DotExtractionLockAttempt::Acquired(guard) => Some(guard),
+                DotExtractionLockAttempt::Unavailable(warning) => {
+                    state_bg
+                        .push_job_log(
+                            &job_id_bg,
+                            JobStatus::Running,
+                            0.12,
+                            format!(
+                                "WARNING: shared dot cache lock unavailable for {vid_id}: {warning}; continuing without cross-process single-flight"
+                            ),
+                        )
+                        .await;
+                    None
+                }
+                DotExtractionLockAttempt::Cancelled => return,
+                DotExtractionLockAttempt::Failed(message) => {
+                    state_bg.fail_job(&job_id_bg, message).await;
+                    return;
+                }
+            };
+            if cancel.is_cancelled() {
+                drop(lock_guard);
+                return;
+            }
+            let spec = ExtractionTargetExecution {
+                catalog_root: catalog_root.clone(),
+                inputs: inputs.clone(),
+                source_path: PathBuf::from(&video.local_path),
+                model_path: PathBuf::from(&model_path_str),
+                session_dots_out: dots_out.clone(),
+                video_id: video.video_id.clone(),
+                person_id: "testing_sandbox".to_string(),
+                model_id: model_id.clone(),
+                skeleton_id,
+                input_w,
+                input_h,
+                output_format,
+                tracker: tracker_cfg,
+                cancel: cancel.clone(),
+            };
+            match tokio::task::spawn_blocking(move || {
+                execute_extraction_target_blocking(spec, lock_guard, None)
+            })
+            .await
+            {
+                Ok(Ok(task_result)) => {
+                    cache_hit = task_result.cache_hit;
+                    Ok(task_result.outcome)
+                }
+                Ok(Err(err)) => Err(err),
+                Err(join_err) => Err(anyhow::anyhow!(
+                    "testing dot extraction task failed: {join_err}"
+                )),
+            }
+        };
 
         match res {
-            Ok(Ok(count)) => {
+            Ok(mut outcome) => {
+                if outcome.cancelled || cancel.is_cancelled() {
+                    return;
+                }
+                let maintenance_guard = outcome.maintenance_guard.take();
+                let count = outcome.frames;
+                if let Some(warning) = outcome.cache_publish_warning {
+                    cache_publish_warnings.push(warning.clone());
+                    state_bg
+                        .push_job_log(
+                            &job_id_bg,
+                            JobStatus::Running,
+                            0.95,
+                            format!("WARNING: shared dot cache publication failed: {warning}"),
+                        )
+                        .await;
+                }
                 let dot_str = dots_out.display().to_string();
                 let mut idx = state_bg.index.write().await;
                 if let Some(v) = idx.testing_videos.iter_mut().find(|v| v.video_id == vid_id) {
                     v.dot_table_path = Some(dot_str);
                 }
                 let _ = idx.save_atomic(&state_bg.index_path);
+                drop(maintenance_guard);
                 state_bg
                     .set_job_stats(
                         &job_id_bg,
-                        serde_json::json!({ "video_id": vid_id, "frames": count, "testing_only": true }),
+                        serde_json::json!({
+                            "video_id": vid_id,
+                            "frames": count,
+                            "testing_only": true,
+                            "cache_hit": cache_hit,
+                            "cache_publish_warnings": cache_publish_warnings.len(),
+                        }),
                     )
                     .await;
+                let detail = if cache_hit {
+                    format!("Reused cached dot table ({count} frames) for testing clip {vid_name}")
+                } else {
+                    format!("Extracted {count} frames for testing clip {vid_name}")
+                };
                 state_bg
-                    .push_job_log(
-                        &job_id_bg,
-                        JobStatus::Succeeded,
-                        1.0,
-                        format!("Extracted {count} frames for testing clip {vid_name}"),
-                    )
+                    .push_job_log(&job_id_bg, JobStatus::Succeeded, 1.0, detail)
                     .await;
-            }
-            Ok(Err(e)) => {
-                state_bg.fail_job(&job_id_bg, e.to_string()).await;
             }
             Err(e) => {
                 state_bg.fail_job(&job_id_bg, e.to_string()).await;
@@ -5850,7 +6645,7 @@ async fn update_video(
 }
 
 async fn delete_video(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let (dot_path_opt, labels_removed) = {
+    let (dot_path_opt, labels_removed, removed_local_path, removed_origin, removed_source_sha) = {
         let mut idx = state.index.write().await;
         let Some(pos) = idx.videos.iter().position(|v| v.video_id == id) else {
             return json_err(StatusCode::NOT_FOUND, "video not found");
@@ -5873,8 +6668,24 @@ async fn delete_video(State(state): State<AppState>, Path(id): Path<String>) -> 
         if let Err(e) = idx.save_atomic(&state.index_path) {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
-        (removed.dot_table_path, removed_labels)
+        (
+            removed.dot_table_path,
+            removed_labels,
+            removed.local_path,
+            removed.storage_origin,
+            removed.source_sha256.clone(),
+        )
     };
+
+    // Only remove this session's managed link/copy (or a contained legacy upload);
+    // external references and shared global media blobs are preserved.
+    let videos_root = state.data_dir.join("videos");
+    let _ = cleanup_session_media(
+        FsPath::new(&removed_local_path),
+        &videos_root,
+        removed_origin,
+        removed_source_sha.as_deref(),
+    );
 
     // Release any active label leases for reps belonging to this video.
     let rep_prefix = format!("{id}_r");
@@ -6670,6 +7481,17 @@ fn validate_model_joint_map(
     Ok(())
 }
 
+/// True when shared model metadata persistence rejected a conflicting model id/SHA/
+/// provenance combination (as opposed to an IO or validation failure).
+fn is_shared_model_metadata_conflict(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.contains("shared model metadata conflict")
+            || msg.contains("refusing conflicting shared metadata")
+            || msg.contains("is reserved for downloadable seeing model")
+    })
+}
+
 async fn register_model(
     State(state): State<AppState>,
     Json(req): Json<RegisterModelRequest>,
@@ -6713,6 +7535,28 @@ async fn register_model(
                 .unwrap_or_else(|| vec![1, 3, 256, 256])
         }
     };
+    let shared_models_dir = state.shared_models_dir.clone();
+    let source_path = path.clone();
+    let sha_for_ingest = actual_sha.clone();
+    let blob_path = match tokio::task::spawn_blocking(move || {
+        crate::sessions::ingest_shared_model_blob(&shared_models_dir, &source_path, &sha_for_ingest)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("cannot ingest model into shared registry: {e:#}"),
+            );
+        }
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("model ingest task failed: {e}"),
+            );
+        }
+    };
     let entry = ModelEntry {
         model_id: req.model_id.clone(),
         name: req.name,
@@ -6721,7 +7565,7 @@ async fn register_model(
         licence: req.licence,
         commercial_ok: req.commercial_ok,
         status: "registered".into(),
-        local_path: Some(path.display().to_string()),
+        local_path: Some(blob_path.display().to_string()),
         sha256: Some(actual_sha),
         input_size: resolved_input_size,
         output_format: req.output_format.unwrap_or(OneStageFormat::SimpleKeypoints),
@@ -6729,6 +7573,34 @@ async fn register_model(
         source_keypoint_count: req.source_keypoint_count,
         notes: "Locally registered ONNX pose model (SHA-256 verified).".into(),
     };
+    {
+        let shared = state.shared_models_dir.clone();
+        let meta_entry = entry.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::sessions::record_shared_model_metadata(&shared, &meta_entry)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let status = if is_shared_model_metadata_conflict(&e) {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return json_err(
+                    status,
+                    format!("failed to record shared model metadata: {e:#}"),
+                );
+            }
+            Err(e) => {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("shared model metadata task failed: {e}"),
+                );
+            }
+        }
+    }
     let mut idx = state.index.write().await;
     idx.models.retain(|m| m.model_id != req.model_id);
     idx.models.push(entry.clone());
@@ -6743,6 +7615,19 @@ async fn register_model(
 #[derive(Debug, Deserialize)]
 struct DownloadModelRequest {
     model_id: String,
+}
+
+/// Persists shared metadata for a downloaded model and surfaces conflicts clearly.
+fn record_downloaded_model_metadata(
+    shared_models_dir: &FsPath,
+    entry: &ModelEntry,
+) -> std::result::Result<(), String> {
+    crate::sessions::record_shared_model_metadata(shared_models_dir, entry).map_err(|e| {
+        format!(
+            "failed to record shared model metadata for '{}': {e:#}",
+            entry.model_id
+        )
+    })
 }
 
 async fn start_download_model_job(
@@ -6776,22 +7661,30 @@ async fn start_download_model_job(
     let state_bg = state.clone();
     let job_id_bg = job_id.clone();
     let spec_bg = spec.clone();
-    let model_dir = state.data_dir.join("models");
-    let part_path = model_dir.join(format!("{}.onnx.part", spec.model_id));
-    let final_path = model_dir.join(format!("{}.onnx", spec.model_id));
+    let shared_models_dir = state.shared_models_dir.clone();
+    let legacy_model_path = state.data_dir.join("models").join(format!("{}.onnx", spec.model_id));
 
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
         let _guard = scope_guard;
-        // Skip network re-download if the verified file is already present on disk.
-        let already_verified = {
-            let fp = final_path.clone();
+        // Skip network re-download when the verified shared blob already exists.
+        // A verified legacy <data_dir>/models/<model_id>.onnx copy is published once
+        // into the shared registry without deleting or moving the legacy file.
+        let existing_blob = {
+            let shared = shared_models_dir.clone();
+            let legacy = legacy_model_path.clone();
             let sha = spec_bg.sha256.clone();
-            tokio::task::spawn_blocking(move || fp.is_file() && verify_sha256_file(&fp, &sha).is_ok())
-                .await
-                .unwrap_or(false)
+            tokio::task::spawn_blocking(move || {
+                crate::sessions::resolve_existing_download_blob(&shared, &legacy, &sha)
+            })
+            .await
+            .ok()
+            .flatten()
         };
-        if already_verified {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Some(blob_path) = existing_blob {
             let entry = ModelEntry {
                 model_id: spec_bg.model_id.clone(),
                 name: spec_bg.name.clone(),
@@ -6800,7 +7693,7 @@ async fn start_download_model_job(
                 licence: spec_bg.licence.clone(),
                 commercial_ok: spec_bg.commercial_ok,
                 status: "registered".to_string(),
-                local_path: Some(final_path.display().to_string()),
+                local_path: Some(blob_path.display().to_string()),
                 sha256: Some(spec_bg.sha256.clone()),
                 input_size: spec_bg.input_size.clone(),
                 output_format: spec_bg.output_format,
@@ -6808,6 +7701,12 @@ async fn start_download_model_job(
                 source_keypoint_count: None,
                 notes: spec_bg.description.clone(),
             };
+            if let Err(e) =
+                record_downloaded_model_metadata(&state_bg.shared_models_dir, &entry)
+            {
+                state_bg.fail_job(&job_id_bg, e).await;
+                return;
+            }
             {
                 let mut idx = state_bg.index.write().await;
                 let active_missing = idx.active_pose_model_id.as_ref().is_none_or(|aid| {
@@ -6856,80 +7755,85 @@ async fn start_download_model_job(
         let url = spec_bg.url.clone();
         let expected_sha = spec_bg.sha256.clone();
         let task_model_id = spec_bg.model_id.clone();
-        let part_path_bg = part_path.clone();
+        let blobs_dir = crate::sessions::shared_model_blobs_dir(&state_bg.shared_models_dir);
 
         let dl_cancel = cancel.clone();
-        let dl_task = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let dl_task = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, PathBuf)> {
             if dl_cancel.is_cancelled() {
                 anyhow::bail!("cancelled");
             }
-            if let Some(parent) = part_path_bg.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut resp = ureq::get(&url)
-                .call()
-                .map_err(|e| anyhow::anyhow!("HTTP download failed: {e}"))?;
-            let total_len = resp
-                .headers()
-                .get("Content-Length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            let mut reader = resp.body_mut().as_reader();
-            let mut file = fs::File::create(&part_path_bg)?;
-            let mut hasher = Sha256::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut downloaded: u64 = 0;
-            let mut last_report: u64 = 0;
+            let (temp_path, mut file) =
+                crate::sessions::create_unique_temp_file(&blobs_dir, &task_model_id)?;
+            let result = (|| -> anyhow::Result<String> {
+                let mut resp = ureq::get(&url)
+                    .call()
+                    .map_err(|e| anyhow::anyhow!("HTTP download failed: {e}"))?;
+                let total_len = resp
+                    .headers()
+                    .get("Content-Length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                let mut reader = resp.body_mut().as_reader();
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut downloaded: u64 = 0;
+                let mut last_report: u64 = 0;
 
-            loop {
-                if dl_cancel.is_cancelled() {
-                    drop(file);
-                    let _ = fs::remove_file(&part_path_bg);
-                    anyhow::bail!("cancelled");
-                }
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                file.write_all(&buf[..n])?;
-                hasher.update(&buf[..n]);
-                downloaded += n as u64;
-                if downloaded - last_report >= 256 * 1024 {
-                    last_report = downloaded;
-                    let frac = total_len
-                        .filter(|&t| t > 0)
-                        .map(|t| (downloaded as f32 / t as f32).clamp(0.0, 1.0))
-                        .unwrap_or(0.0);
-                    let progress = 0.05 + frac * 0.90;
-                    let msg = format!(
-                        "Downloading {}: {:.1} MB{}{}",
-                        task_model_id,
-                        downloaded as f64 / (1024.0 * 1024.0),
-                        total_len
-                            .map(|t| format!(" / {:.1} MB", t as f64 / (1024.0 * 1024.0)))
-                            .unwrap_or_default(),
-                        total_len
+                loop {
+                    if dl_cancel.is_cancelled() {
+                        anyhow::bail!("cancelled");
+                    }
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&buf[..n])?;
+                    hasher.update(&buf[..n]);
+                    downloaded += n as u64;
+                    if downloaded - last_report >= 256 * 1024 {
+                        last_report = downloaded;
+                        let frac = total_len
                             .filter(|&t| t > 0)
-                            .map(|t| format!(" ({:.0}%)", 100.0 * downloaded as f64 / t as f64))
-                            .unwrap_or_default(),
+                            .map(|t| (downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                            .unwrap_or(0.0);
+                        let progress = 0.05 + frac * 0.90;
+                        let msg = format!(
+                            "Downloading {}: {:.1} MB{}{}",
+                            task_model_id,
+                            downloaded as f64 / (1024.0 * 1024.0),
+                            total_len
+                                .map(|t| format!(" / {:.1} MB", t as f64 / (1024.0 * 1024.0)))
+                                .unwrap_or_default(),
+                            total_len
+                                .filter(|&t| t > 0)
+                                .map(|t| format!(" ({:.0}%)", 100.0 * downloaded as f64 / t as f64))
+                                .unwrap_or_default(),
+                        );
+                        let _ = tx.send((progress, msg));
+                    }
+                }
+                file.flush()?;
+                file.sync_all()?;
+
+                let actual_sha = format!("{:x}", hasher.finalize());
+                if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                    anyhow::bail!(
+                        "SHA-256 mismatch for {}: expected {}, got {}",
+                        task_model_id,
+                        expected_sha,
+                        actual_sha
                     );
-                    let _ = tx.send((progress, msg));
+                }
+                Ok(actual_sha)
+            })();
+            drop(file);
+            match result {
+                Ok(actual_sha) => Ok((actual_sha, temp_path)),
+                Err(e) => {
+                    let _ = fs::remove_file(&temp_path);
+                    Err(e)
                 }
             }
-            file.flush()?;
-            drop(file);
-
-            let actual_sha = format!("{:x}", hasher.finalize());
-            if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-                let _ = fs::remove_file(&part_path_bg);
-                anyhow::bail!(
-                    "SHA-256 mismatch for {}: expected {}, got {}",
-                    task_model_id,
-                    expected_sha,
-                    actual_sha
-                );
-            }
-            Ok(actual_sha)
         });
 
         while let Some((progress, line)) = rx.recv().await {
@@ -6939,10 +7843,40 @@ async fn start_download_model_job(
         }
 
         match dl_task.await {
-            Ok(Ok(actual_sha)) if !cancel.is_cancelled() => {
-                if let Err(e) = fs::rename(&part_path, &final_path) {
-                    let _ = fs::remove_file(&part_path);
-                    state_bg.fail_job(&job_id_bg, e.to_string()).await;
+            Ok(Ok((actual_sha, temp_path))) if !cancel.is_cancelled() => {
+                let publish_res = {
+                    let shared = shared_models_dir.clone();
+                    let sha = actual_sha.clone();
+                    let temp = temp_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::sessions::publish_verified_blob(&shared, &sha, &temp)
+                    })
+                    .await
+                };
+                let blob_path = match publish_res {
+                    Ok(Ok(path)) => path,
+                    Ok(Err(e)) => {
+                        let _ = fs::remove_file(&temp_path);
+                        state_bg
+                            .fail_job(
+                                &job_id_bg,
+                                format!("failed to publish verified model blob: {e:#}"),
+                            )
+                            .await;
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&temp_path);
+                        state_bg
+                            .fail_job(
+                                &job_id_bg,
+                                format!("model blob publication task failed: {e}"),
+                            )
+                            .await;
+                        return;
+                    }
+                };
+                if cancel.is_cancelled() {
                     return;
                 }
                 let entry = ModelEntry {
@@ -6953,7 +7887,7 @@ async fn start_download_model_job(
                     licence: spec_bg.licence.clone(),
                     commercial_ok: spec_bg.commercial_ok,
                     status: "registered".to_string(),
-                    local_path: Some(final_path.display().to_string()),
+                    local_path: Some(blob_path.display().to_string()),
                     sha256: Some(actual_sha.clone()),
                     input_size: spec_bg.input_size.clone(),
                     output_format: spec_bg.output_format,
@@ -6961,6 +7895,12 @@ async fn start_download_model_job(
                     source_keypoint_count: None,
                     notes: spec_bg.description.clone(),
                 };
+                if let Err(e) =
+                    record_downloaded_model_metadata(&state_bg.shared_models_dir, &entry)
+                {
+                    state_bg.fail_job(&job_id_bg, e).await;
+                    return;
+                }
                 {
                     let mut idx = state_bg.index.write().await;
                     let active_missing = idx.active_pose_model_id.as_ref().is_none_or(|aid| {
@@ -6994,17 +7934,15 @@ async fn start_download_model_job(
                     )
                     .await;
             }
-            Ok(Ok(_)) => {
-                let _ = fs::remove_file(&part_path);
+            Ok(Ok((_, temp_path))) => {
+                let _ = fs::remove_file(&temp_path);
             }
             Ok(Err(e)) => {
-                let _ = fs::remove_file(&part_path);
                 if !cancel.is_cancelled() {
                     state_bg.fail_job(&job_id_bg, e.to_string()).await;
                 }
             }
             Err(e) => {
-                let _ = fs::remove_file(&part_path);
                 if !cancel.is_cancelled() {
                     state_bg.fail_job(&job_id_bg, e.to_string()).await;
                 }
@@ -7205,21 +8143,9 @@ struct ExtractJobRequest {
     reextract_mismatched: bool,
 }
 
-/// Reads a dot table's header `pose_model_sha256` from disk without needing the full frames.
-fn read_dot_table_pose_sha(path: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct HeaderSha {
-        #[serde(default)]
-        pose_model_sha256: String,
-    }
-    #[derive(Deserialize)]
-    struct Envelope {
-        header: HeaderSha,
-    }
-    let raw = fs::read_to_string(path).ok()?;
-    let env: Envelope = serde_json::from_str(&raw).ok()?;
-    let sha = env.header.pose_model_sha256.trim().to_string();
-    if sha.is_empty() { None } else { Some(sha) }
+struct PreparedExtractTarget {
+    video: VideoEntry,
+    inputs: ExtractionFingerprintInputs,
 }
 
 async fn start_extract_job(
@@ -7433,46 +8359,83 @@ async fn start_extract_job(
         }
     };
 
-    let skipped_existing: usize;
-    let targets: Vec<VideoEntry> = if req.reextract_mismatched {
-        let mut kept = Vec::new();
-        let mut skipped = 0usize;
-        for v in all_targets {
-            let existing_sha = v
-                .dot_table_path
-                .as_deref()
-                .filter(|p| !p.trim().is_empty() && FsPath::new(p).is_file())
-                .and_then(read_dot_table_pose_sha);
-            if existing_sha
-                .as_deref()
-                .is_some_and(|sha| sha.eq_ignore_ascii_case(&target_model_sha))
-            {
-                skipped += 1;
-            } else {
-                kept.push(v);
-            }
-        }
-        skipped_existing = skipped;
-        kept
+    let skip_mode = if req.reextract_mismatched {
+        Some(ExistingDotMode::ReextractMismatched)
     } else if req.skip_existing {
-        let mut kept = Vec::new();
-        let mut skipped = 0usize;
-        for v in all_targets {
-            if v.dot_table_path
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty() && FsPath::new(p).is_file())
+        Some(ExistingDotMode::SkipExisting)
+    } else {
+        None
+    };
+    let build_inputs = |source_video_sha256: String| ExtractionFingerprintInputs {
+        cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+        source_video_sha256,
+        pose_model_id: model_id.clone(),
+        pose_model_version: "1.0.0".to_string(),
+        pose_model_sha256: target_model_sha.clone(),
+        detector_model_id: None,
+        detector_model_sha256: None,
+        skeleton_id,
+        decoder: ExtractionDecoderConfig {
+            output_format,
+            input_width: input_w,
+            input_height: input_h,
+        },
+        joint_map: joint_map_for_extract.clone(),
+        tracker: tracker_cfg,
+    };
+    let mut targets: Vec<PreparedExtractTarget> = Vec::with_capacity(all_targets.len());
+    let mut skipped_existing = 0usize;
+    for video in all_targets {
+        let existing = video
+            .dot_table_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty() && FsPath::new(p).is_file())
+            .and_then(|p| read_dot_table(FsPath::new(p)).ok());
+
+        // Preserve the legacy `reextract_mismatched` contract: a valid unprovenanced
+        // table with matching pose SHA is skipped without requiring source hashing or
+        // ONNX loading, even if the recorded source path moved.
+        if req.reextract_mismatched
+            && existing
+                .as_ref()
+                .is_some_and(|table| is_legacy_pose_sha_skip(table, &target_model_sha))
+        {
+            skipped_existing += 1;
+            continue;
+        }
+
+        // Decide skips without hashing the current source bytes: provenanced tables
+        // validate model/config against their stored source SHA, preserving skip behavior
+        // when the source moved or is missing. Only a needed re-extraction hashes (and
+        // requires) the current source file.
+        if let Some(mode) = skip_mode {
+            let decision_inputs = build_inputs(String::new());
+            if decide_existing_dot_table_without_source(
+                existing.as_ref(),
+                &decision_inputs,
+                mode,
+            ) == ExistingDotDecision::Skip
             {
-                skipped += 1;
-            } else {
-                kept.push(v);
+                skipped_existing += 1;
+                continue;
             }
         }
-        skipped_existing = skipped;
-        kept
-    } else {
-        skipped_existing = 0;
-        all_targets
-    };
+
+        let source_video_sha256 = match hash_source_video_for_extraction(
+            &video.video_id,
+            &video.local_path,
+            video.source_sha256.as_deref(),
+        )
+        .await
+        {
+            Ok(sha) => sha,
+            Err((status, msg)) => return json_err(status, msg),
+        };
+        targets.push(PreparedExtractTarget {
+            video,
+            inputs: build_inputs(source_video_sha256),
+        });
+    }
 
     let (job_id, scope_guard) = match state.try_create_exclusive_job("extract_dots", "extract_dots").await {
         Ok(pair) => pair,
@@ -7489,6 +8452,7 @@ async fn start_extract_job(
     };
     let state_bg = state.clone();
     let job_id_bg = job_id.clone();
+    let catalog_root = crate::sessions::resolve_catalog_root(&state.data_dir);
 
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
@@ -7497,7 +8461,11 @@ async fn start_extract_job(
             state_bg
                 .set_job_stats(
                     &job_id_bg,
-                    serde_json::json!({ "extracted": 0, "skipped": skipped_existing }),
+                    serde_json::json!({
+                        "extracted": 0,
+                        "skipped": skipped_existing,
+                        "cache_hits": 0,
+                    }),
                 )
                 .await;
             state_bg
@@ -7514,35 +8482,13 @@ async fn start_extract_job(
             .push_job_log(&job_id_bg, JobStatus::Running, 0.05, "Starting Rust dot extraction...".into())
             .await;
 
-        let load_path = model_path_str.clone();
-        let load_mid = model_id.clone();
-        let backend_res = tokio::task::spawn_blocking(move || {
-            OneStageOnnxPoseBackend::load(
-                std::path::Path::new(&load_path),
-                &load_mid,
-                "1.0.0",
-                skeleton_id,
-                input_w,
-                input_h,
-                output_format,
-            )
-        })
-        .await;
-        let backend = match backend_res {
-            Ok(Ok(b)) => std::sync::Arc::new(std::sync::Mutex::new(b)),
-            Ok(Err(e)) => {
-                state_bg.fail_job(&job_id_bg, e.to_string()).await;
-                return;
-            }
-            Err(e) => {
-                state_bg.fail_job(&job_id_bg, e.to_string()).await;
-                return;
-            }
-        };
-
+        let mut backend: Option<std::sync::Arc<std::sync::Mutex<OneStageOnnxPoseBackend>>> = None;
         let total = targets.len();
         let mut extracted_count = 0usize;
-        for (i, video) in targets.into_iter().enumerate() {
+        let mut cache_hits = 0usize;
+        let mut cache_publish_warnings = 0usize;
+        for (i, prepared) in targets.into_iter().enumerate() {
+            let PreparedExtractTarget { video, inputs } = prepared;
             if cancel.is_cancelled() {
                 state_bg
                     .set_job_stats(
@@ -7550,6 +8496,8 @@ async fn start_extract_job(
                         serde_json::json!({
                             "extracted": extracted_count,
                             "skipped": skipped_existing,
+                            "cache_hits": cache_hits,
+                            "cache_publish_warnings": cache_publish_warnings,
                             "cancelled": true,
                         }),
                     )
@@ -7562,27 +8510,214 @@ async fn start_extract_job(
                 .data_dir
                 .join("dots")
                 .join(format!("{vid_id}.json"));
-            let b_clone = std::sync::Arc::clone(&backend);
-            let joint_map_for_video = joint_map_for_extract.clone();
-            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-                let mut guard = b_clone.lock().expect("pose backend mutex");
-                let (table, _, _) = extract_dot_table_with_joint_map(
-                    std::path::Path::new(&video.local_path),
-                    &video.video_id,
-                    &video.person_id,
-                    &mut *guard,
-                    tracker_cfg,
-                    None,
-                    joint_map_for_video.as_ref(),
-                )?;
-                write_dot_table(&dots_out, &table)?;
-                Ok(table.frames.len())
-            })
-            .await;
+
+            let cached = {
+                let root = catalog_root.clone();
+                let lookup_inputs = inputs.clone();
+                match tokio::task::spawn_blocking(move || {
+                    lookup_cached_dot_table(&root, &lookup_inputs)
+                })
+                .await
+                {
+                    Ok(found) => found,
+                    Err(e) => {
+                        state_bg
+                            .fail_job(&job_id_bg, format!("dot cache lookup task failed: {e}"))
+                            .await;
+                        return;
+                    }
+                }
+            };
+
+            let mut cache_hit = false;
+            let res: anyhow::Result<ExtractionCommitOutcome> = if let Some(cached_table) = cached {
+                cache_hit = true;
+                if cancel.is_cancelled() {
+                    state_bg
+                        .set_job_stats(
+                            &job_id_bg,
+                            serde_json::json!({
+                                "extracted": extracted_count,
+                                "skipped": skipped_existing,
+                                "cache_hits": cache_hits,
+                                "cache_publish_warnings": cache_publish_warnings,
+                                "cancelled": true,
+                            }),
+                        )
+                        .await;
+                    return;
+                }
+                let vid_id_copy = video.video_id.clone();
+                let person_id_copy = video.person_id.clone();
+                let dots_out_task = dots_out.clone();
+                let inputs_copy = inputs.clone();
+                let source_path = PathBuf::from(&video.local_path);
+                let model_path = PathBuf::from(&model_path_str);
+                let catalog_root_task = catalog_root.clone();
+                let cancel_task = cancel.clone();
+                match tokio::task::spawn_blocking(move || {
+                    commit_cached_dot_table_for_session(
+                        &cached_table,
+                        ExtractionCommitPaths {
+                            source: &source_path,
+                            model: &model_path,
+                            session_dots_out: &dots_out_task,
+                            catalog_root: &catalog_root_task,
+                        },
+                        &vid_id_copy,
+                        &person_id_copy,
+                        &inputs_copy,
+                        &cancel_task,
+                    )
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(join_err) => Err(anyhow::anyhow!(
+                        "dot cache commit task failed: {join_err}"
+                    )),
+                }
+            } else {
+                let lock_guard = match acquire_dot_extraction_lock(
+                    catalog_root.clone(),
+                    inputs.clone(),
+                    "extract_dots",
+                    cancel.clone(),
+                )
+                .await
+                {
+                    DotExtractionLockAttempt::Acquired(guard) => Some(guard),
+                    DotExtractionLockAttempt::Unavailable(warning) => {
+                        state_bg
+                            .push_job_log(
+                                &job_id_bg,
+                                JobStatus::Running,
+                                i as f32 / total as f32,
+                                format!(
+                                    "WARNING: shared dot cache lock unavailable for {vid_id}: {warning}; continuing without cross-process single-flight"
+                                ),
+                            )
+                            .await;
+                        None
+                    }
+                    DotExtractionLockAttempt::Cancelled => {
+                        state_bg
+                            .set_job_stats(
+                                &job_id_bg,
+                                serde_json::json!({
+                                    "extracted": extracted_count,
+                                    "skipped": skipped_existing,
+                                    "cache_hits": cache_hits,
+                                    "cache_publish_warnings": cache_publish_warnings,
+                                    "cancelled": true,
+                                }),
+                            )
+                            .await;
+                        return;
+                    }
+                    DotExtractionLockAttempt::Failed(message) => {
+                        state_bg
+                            .set_job_stats(
+                                &job_id_bg,
+                                serde_json::json!({
+                                    "extracted": extracted_count,
+                                    "skipped": skipped_existing,
+                                    "cache_hits": cache_hits,
+                                    "cache_publish_warnings": cache_publish_warnings,
+                                    "failed_video_id": vid_id,
+                                }),
+                            )
+                            .await;
+                        state_bg.fail_job(&job_id_bg, message).await;
+                        return;
+                    }
+                };
+                if cancel.is_cancelled() {
+                    drop(lock_guard);
+                    state_bg
+                        .set_job_stats(
+                            &job_id_bg,
+                            serde_json::json!({
+                                "extracted": extracted_count,
+                                "skipped": skipped_existing,
+                                "cache_hits": cache_hits,
+                                "cache_publish_warnings": cache_publish_warnings,
+                                "cancelled": true,
+                            }),
+                        )
+                        .await;
+                    return;
+                }
+                let spec = ExtractionTargetExecution {
+                    catalog_root: catalog_root.clone(),
+                    inputs: inputs.clone(),
+                    source_path: PathBuf::from(&video.local_path),
+                    model_path: PathBuf::from(&model_path_str),
+                    session_dots_out: dots_out.clone(),
+                    video_id: video.video_id.clone(),
+                    person_id: video.person_id.clone(),
+                    model_id: model_id.clone(),
+                    skeleton_id,
+                    input_w,
+                    input_h,
+                    output_format,
+                    tracker: tracker_cfg,
+                    cancel: cancel.clone(),
+                };
+                let backend_slot = backend.take();
+                match tokio::task::spawn_blocking(move || {
+                    execute_extraction_target_blocking(spec, lock_guard, backend_slot)
+                })
+                .await
+                {
+                    Ok(Ok(mut task_result)) => {
+                        backend = task_result.backend.take();
+                        cache_hit = task_result.cache_hit;
+                        Ok(task_result.outcome)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(join_err) => Err(anyhow::anyhow!(
+                        "dot extraction task failed: {join_err}"
+                    )),
+                }
+            };
 
             match res {
-                Ok(Ok(count)) => {
+                Ok(mut outcome) => {
+                    if outcome.cancelled || cancel.is_cancelled() {
+                        state_bg
+                            .set_job_stats(
+                                &job_id_bg,
+                                serde_json::json!({
+                                    "extracted": extracted_count,
+                                    "skipped": skipped_existing,
+                                    "cache_hits": cache_hits,
+                                    "cache_publish_warnings": cache_publish_warnings,
+                                    "cancelled": true,
+                                }),
+                            )
+                            .await;
+                        return;
+                    }
+                    let maintenance_guard = outcome.maintenance_guard.take();
+                    let count = outcome.frames;
                     extracted_count += 1;
+                    if cache_hit {
+                        cache_hits += 1;
+                    }
+                    if let Some(warning) = outcome.cache_publish_warning {
+                        cache_publish_warnings += 1;
+                        state_bg
+                            .push_job_log(
+                                &job_id_bg,
+                                JobStatus::Running,
+                                (i + 1) as f32 / total as f32,
+                                format!(
+                                    "WARNING: shared dot cache publication failed for {vid_id}: {warning}"
+                                ),
+                            )
+                            .await;
+                    }
                     let dot_str = state_bg
                         .data_dir
                         .join("dots")
@@ -7597,30 +8732,29 @@ async fn start_extract_job(
                     idx.mark_step_updated("dots");
                     let _ = idx.save_atomic(&state_bg.index_path);
                     let prog = (i + 1) as f32 / total as f32;
+                    let detail = if cache_hit {
+                        format!("Reused cached dot table ({count} frames) for {vid_id} ({vid_name})")
+                    } else {
+                        format!("Extracted {count} frames for {vid_id} ({vid_name})")
+                    };
                     state_bg
-                        .push_job_log(
-                            &job_id_bg,
-                            JobStatus::Running,
-                            prog,
-                            format!("Extracted {count} frames for {vid_id} ({vid_name})"),
-                        )
+                        .push_job_log(&job_id_bg, JobStatus::Running, prog, detail)
                         .await;
+                    drop(maintenance_guard);
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     state_bg
                         .set_job_stats(
                             &job_id_bg,
                             serde_json::json!({
                                 "extracted": extracted_count,
                                 "skipped": skipped_existing,
+                                "cache_hits": cache_hits,
+                                "cache_publish_warnings": cache_publish_warnings,
                                 "failed_video_id": vid_id,
                             }),
                         )
                         .await;
-                    state_bg.fail_job(&job_id_bg, e.to_string()).await;
-                    return;
-                }
-                Err(e) => {
                     state_bg.fail_job(&job_id_bg, e.to_string()).await;
                     return;
                 }
@@ -7633,6 +8767,8 @@ async fn start_extract_job(
                 serde_json::json!({
                     "extracted": extracted_count,
                     "skipped": skipped_existing,
+                    "cache_hits": cache_hits,
+                    "cache_publish_warnings": cache_publish_warnings,
                 }),
             )
             .await;
@@ -7642,7 +8778,7 @@ async fn start_extract_job(
                 JobStatus::Succeeded,
                 1.0,
                 format!(
-                    "All dot tables extracted and verified (extracted {extracted_count}, skipped {skipped_existing})."
+                    "All dot tables extracted and verified (extracted {extracted_count}, skipped {skipped_existing}, cache hits {cache_hits})."
                 ),
             )
             .await;
@@ -8604,12 +9740,28 @@ async fn start_train_job(
     let requested_device = req.device.clone();
     let py_repo = state.repo_root.clone();
     let py_data = state.data_dir.clone();
-    let pre_env = match tokio::task::spawn_blocking(move || {
-        crate::python_env::check_accelerator_python_env(&py_repo, &py_data)
+    let (pre_env, python_env_lock) = match tokio::task::spawn_blocking(move || {
+        let guard = crate::python_env::acquire_python_env_lock(
+            &py_repo,
+            &py_data,
+            crate::python_env::PythonEnvLockMode::Shared,
+            "train_preflight",
+            crate::python_env::DEFAULT_PYTHON_ENV_LOCK_TIMEOUT,
+            &|| false,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        let env = crate::python_env::check_accelerator_python_env_under_lock(&py_repo, &py_data);
+        Ok::<_, String>((env, guard))
     })
     .await
     {
-        Ok(env) => env,
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return json_err(
+                StatusCode::CONFLICT,
+                format!("Cannot start training while the Python environment is locked: {e}"),
+            );
+        }
         Err(e) => {
             return json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -9261,6 +10413,7 @@ async fn start_train_job(
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
         let _guard = scope_guard;
+        let _python_env_lock = python_env_lock;
         if let Some(ref w) = gpu_warning_bg {
             state_bg
                 .push_job_log(
@@ -9272,12 +10425,12 @@ async fn start_train_job(
                 .await;
         }
         let python = resolve_training_python(&state_bg.repo_root, &state_bg.data_dir);
-        let live_artifacts_dir = state_bg.repo_root.join("training").join("artifacts");
+        let live_artifacts_dir = state_bg.training_artifacts_dir();
         let run_dir = runs_root.join(&run_id_bg);
         let run_artifacts_dir = run_dir.join("artifacts");
         let run_bundle_dir = run_dir.join("bundle");
 
-        let py_status = crate::python_env::inspect_python_env(&state_bg.repo_root, &state_bg.data_dir);
+        let py_status = crate::python_env::inspect_python_env_under_lock(&state_bg.repo_root, &state_bg.data_dir);
         if !py_status.ready {
             state_bg
                 .fail_job(
@@ -9330,15 +10483,32 @@ async fn start_train_job(
                 }
             }
         };
-        let (train_script, export_script) = if method_name_bg == "builtin" {
+        let (train_script, export_script, training_work_dir) = if method_name_bg == "builtin" {
+            let runtime_root = match crate::python_env::refresh_runtime_training_files(
+                &state_bg.repo_root,
+                &state_bg.data_dir,
+            ) {
+                Ok(root) => root,
+                Err(e) => {
+                    state_bg
+                        .fail_job(
+                            &job_id_bg,
+                            format!("Failed to refresh training runtime scripts: {e:#}"),
+                        )
+                        .await;
+                    return;
+                }
+            };
             (
-                state_bg.repo_root.join("training").join("train_and_eval.py"),
-                state_bg.repo_root.join("training").join("export_bundle.py"),
+                runtime_root.join("training").join("train_and_eval.py"),
+                runtime_root.join("training").join("export_bundle.py"),
+                runtime_root,
             )
         } else {
             (
                 method_snapshot_dir.join("train.py"),
                 method_snapshot_dir.join("export.py"),
+                state_bg.repo_root.clone(),
             )
         };
         let method_config_path = run_dir.join("method_config.json");
@@ -9467,7 +10637,7 @@ async fn start_train_job(
                 extra_args: train_extra_args_bg.clone(),
             }))
             .envs(build_train_command_env())
-            .current_dir(&state_bg.repo_root)
+            .current_dir(&training_work_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -9612,7 +10782,7 @@ async fn start_train_job(
             export_cmd.arg("--test-adaptive-reuse");
         }
         let export_child = match export_cmd
-            .current_dir(&state_bg.repo_root)
+            .current_dir(&training_work_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -10179,13 +11349,63 @@ async fn start_evaluate_run_job(
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
         let _guard = scope_guard;
+        let python_env_lock = {
+            let repo = state_bg.repo_root.clone();
+            let data = state_bg.data_dir.clone();
+            let lock_cancel = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::python_env::acquire_python_env_lock(
+                    &repo,
+                    &data,
+                    crate::python_env::PythonEnvLockMode::Shared,
+                    "evaluate_run",
+                    crate::python_env::DEFAULT_PYTHON_ENV_LOCK_TIMEOUT,
+                    &|| lock_cancel.is_cancelled(),
+                )
+                .map_err(|e| format!("{e:#}"))
+            })
+            .await
+        };
+        let _python_env_lock = match python_env_lock {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(e)) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Cannot evaluate run while the Python environment is locked: {e}"),
+                    )
+                    .await;
+                return;
+            }
+            Err(e) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Python environment lock task failed: {e}"),
+                    )
+                    .await;
+                return;
+            }
+        };
         let python = resolve_training_python(&state_bg.repo_root, &state_bg.data_dir);
-        let train_script = state_bg
-            .repo_root
-            .join("training")
-            .join("train_and_eval.py");
+        let runtime_root = match crate::python_env::refresh_runtime_training_files(
+            &state_bg.repo_root,
+            &state_bg.data_dir,
+        ) {
+            Ok(root) => root,
+            Err(e) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Failed to refresh training runtime scripts: {e:#}"),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let train_script = runtime_root.join("training").join("train_and_eval.py");
         let py_status =
-            crate::python_env::inspect_python_env(&state_bg.repo_root, &state_bg.data_dir);
+            crate::python_env::inspect_python_env_under_lock(&state_bg.repo_root, &state_bg.data_dir);
         if !py_status.ready {
             state_bg
                 .fail_job(
@@ -10230,7 +11450,7 @@ async fn start_evaluate_run_job(
             .arg(&rubrics_dir)
             .arg("--out-dir")
             .arg(&run_dir)
-            .current_dir(&state_bg.repo_root)
+            .current_dir(&runtime_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -10371,8 +11591,25 @@ async fn start_evaluate_run_job(
 // ADR-038 v2 Wave 3A: training-session routes.
 // --------------------------------------------------------------------------- //
 
-/// Loads (or ensures) the session catalog for the connected session.
+/// Loads (or ensures) the session catalog for the connected session while
+/// holding the shared catalog maintenance guard. The guard is held until the
+/// loaded/ensured catalog value is ready, so a read cannot race an exclusive
+/// maintenance/purge sweep that removes or rewrites the catalog.
 fn ensure_catalog(state: &AppState) -> Result<crate::sessions::SessionCatalog, Response> {
+    let _maintenance_guard = crate::maintenance::acquire_catalog_maintenance_shared_lock(
+        &state.catalog_root,
+        "session_catalog_read_or_ensure",
+        crate::maintenance::MAINTENANCE_LOCK_TIMEOUT,
+        &|| false,
+    )
+    .map_err(|err| catalog_maintenance_busy_response(err.to_string()))?;
+    load_or_ensure_catalog(state)
+}
+
+/// Caller must already hold the catalog maintenance shared guard.
+fn load_or_ensure_catalog(
+    state: &AppState,
+) -> Result<crate::sessions::SessionCatalog, Response> {
     match crate::sessions::load_catalog(&state.catalog_root) {
         Ok(Some(catalog)) => Ok(catalog),
         Ok(None) => {
@@ -10441,8 +11678,21 @@ async fn create_training_session(
     Json(req): Json<crate::sessions::CreateSessionRequest>,
 ) -> Response {
     let _ = line_actor(&headers); // actor accepted for audit symmetry; creation never switches the engine.
-    match crate::sessions::create_empty_session(&state.catalog_root, req) {
-        Ok((record, _catalog)) => {
+    let catalog_root = state.catalog_root.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let maintenance_guard = crate::maintenance::acquire_catalog_maintenance_shared_lock(
+            &catalog_root,
+            "create_training_session",
+            crate::maintenance::MAINTENANCE_LOCK_TIMEOUT,
+            &|| false,
+        )?;
+        let outcome = crate::sessions::create_empty_session(&catalog_root, req);
+        drop(maintenance_guard);
+        Ok::<_, crate::maintenance::CatalogMaintenanceLockError>(outcome)
+    })
+    .await;
+    match result {
+        Ok(Ok(Ok((record, _catalog)))) => {
             let summary = crate::sessions::summarize_session(
                 &record,
                 &state.session_id,
@@ -10461,7 +11711,12 @@ async fn create_training_session(
             )
                 .into_response()
         }
-        Err(err) => (StatusCode::BAD_REQUEST, Json(err.to_json())).into_response(),
+        Ok(Ok(Err(err))) => (StatusCode::BAD_REQUEST, Json(err.to_json())).into_response(),
+        Ok(Err(lock_err)) => catalog_maintenance_busy_response(lock_err.to_string()),
+        Err(join_err) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("session create task failed: {join_err}"),
+        ),
     }
 }
 
@@ -10502,17 +11757,457 @@ async fn get_training_session(
     .into_response()
 }
 
+fn purge_route_status(reason_code: &str) -> StatusCode {
+    match reason_code {
+        "invalid_session_id"
+        | "purge_confirmation_mismatch"
+        | "purge_confirmation_required"
+        | "storage_action_fields_conflict" => StatusCode::BAD_REQUEST,
+        "session_not_found" => StatusCode::NOT_FOUND,
+        _ => StatusCode::CONFLICT,
+    }
+}
+
+fn session_guard_route_response(err: crate::sessions::SessionGuardError) -> Response {
+    let status = purge_route_status(&err.reason_code);
+    (status, Json(err.to_json())).into_response()
+}
+
+fn suggested_tool(tool: &str, args: Option<serde_json::Value>) -> crate::sessions::SessionSuggestedTool {
+    crate::sessions::SessionSuggestedTool::new(tool, args)
+}
+
+fn storage_fields_conflict_error(
+    session_id: &str,
+    message: impl Into<String>,
+    fields: Vec<String>,
+) -> crate::sessions::SessionGuardError {
+    crate::sessions::SessionGuardError::new("storage_action_fields_conflict", message)
+        .with_details(serde_json::json!({
+            "session_id": session_id,
+            "fields": fields,
+        }))
+        .with_suggested_tools(vec![
+            suggested_tool("training_sessions_list", None),
+            suggested_tool(
+                "training_sessions_update",
+                Some(serde_json::json!({ "session_id": session_id })),
+            ),
+        ])
+}
+
+fn catalog_other_live_engines(
+    catalog: &crate::sessions::SessionCatalog,
+    connected_session_id: &str,
+) -> Vec<serde_json::Value> {
+    let mut live = Vec::new();
+    for record in &catalog.sessions {
+        if record.session_id == connected_session_id {
+            continue;
+        }
+        let Some(server) = crate::autostart::read_server_record(FsPath::new(&record.data_dir))
+        else {
+            continue;
+        };
+        if server.pid == 0 || server.pid == std::process::id() {
+            continue;
+        }
+        if session_pid_alive(server.pid) {
+            live.push(serde_json::json!({
+                "session_id": record.session_id,
+                "pid": server.pid,
+                "url": server.url,
+            }));
+        }
+    }
+    live
+}
+
+fn catalog_engines_busy_response(
+    message: impl Into<String>,
+    details: serde_json::Value,
+) -> Response {
+    guardrail_error(
+        StatusCode::CONFLICT,
+        "catalog_engines_busy",
+        message,
+        Some(details),
+        vec![
+            GuardrailSuggestedTool {
+                tool: "jobs_list".to_string(),
+                args: None,
+            },
+            GuardrailSuggestedTool {
+                tool: "jobs_wait".to_string(),
+                args: None,
+            },
+            GuardrailSuggestedTool {
+                tool: "training_sessions_list".to_string(),
+                args: None,
+            },
+        ],
+    )
+    .into_response()
+}
+
+fn maintenance_apply_refused_response(report: crate::maintenance::CatalogMaintenanceReport) -> Response {
+    let reason_code = report
+        .reason_code
+        .clone()
+        .unwrap_or_else(|| "maintenance_apply_refused".to_string());
+    let error = report
+        .errors
+        .first()
+        .cloned()
+        .or_else(|| report.blockers.first().map(|b| b.message.clone()))
+        .unwrap_or_else(|| "Catalog maintenance apply was refused; no files were swept.".to_string());
+    let report_value =
+        serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+    let mut details = report_value.clone();
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("maintenance".to_string(), report_value.clone());
+    }
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": error,
+            "reason_code": reason_code,
+            "details": details,
+            "maintenance": report_value,
+            "suggested_tools": [
+                { "tool": "training_sessions_list" },
+                { "tool": "jobs_list" },
+            ],
+        })),
+    )
+        .into_response()
+}
+
+fn purge_not_applied_response(report: crate::maintenance::SessionPurgeReport) -> Response {
+    let reason_code = report
+        .reason_code
+        .clone()
+        .unwrap_or_else(|| "purge_not_applied".to_string());
+    let error = if !report.errors.is_empty() {
+        report.errors.join("; ")
+    } else if let Some(blocker) = report.blockers.first() {
+        blocker.message.clone()
+    } else {
+        "Session purge was not applied.".to_string()
+    };
+    let report_value =
+        serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+    let mut details = report_value.clone();
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("purge".to_string(), report_value.clone());
+    }
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": error,
+            "reason_code": reason_code,
+            "details": details,
+            "purge": report_value,
+            "suggested_tools": [
+                { "tool": "training_sessions_list" },
+                { "tool": "training_sessions_update" },
+                { "tool": "jobs_list" },
+            ],
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_training_session_storage_action(
+    state: AppState,
+    id: String,
+    req: crate::sessions::UpdateSessionRequest,
+) -> Response {
+    let has_benign_fields = req.title.is_some() || req.status.is_some() || req.notes.is_some();
+    let has_both_actions = req.purge.is_some() && req.maintenance.is_some();
+    let stale_confirm =
+        req.purge_confirm.is_some() && req.purge != Some(crate::sessions::StorageMaintenanceMode::Apply);
+    if has_both_actions || has_benign_fields || stale_confirm {
+        let mut fields: Vec<String> = req
+            .storage_action_field_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if req.title.is_some() {
+            fields.push("title".to_string());
+        }
+        if req.status.is_some() {
+            fields.push("status".to_string());
+        }
+        if req.notes.is_some() {
+            fields.push("notes".to_string());
+        }
+        let message = if has_both_actions {
+            "Storage action fields purge and maintenance cannot be combined in one request."
+        } else if has_benign_fields {
+            "Storage action fields (purge, purge_confirm, maintenance) cannot be mixed with title, status, or notes updates."
+        } else {
+            "purge_confirm is only valid together with purge=apply."
+        };
+        return session_guard_route_response(storage_fields_conflict_error(
+            &id, message, fields,
+        ));
+    }
+
+    if !crate::sessions::is_valid_session_id(&id) {
+        return session_guard_route_response(
+            crate::sessions::SessionGuardError::new(
+                "invalid_session_id",
+                format!("Invalid training session id: {id}"),
+            )
+            .with_details(serde_json::json!({ "session_id": id }))
+            .with_suggested_tools(vec![suggested_tool("training_sessions_list", None)]),
+        );
+    }
+
+    let catalog = match ensure_catalog(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let target = match find_session_record(&catalog, &id) {
+        Ok(record) => record,
+        Err(resp) => return resp,
+    };
+
+    match (req.purge, req.maintenance) {
+        (None, Some(mode)) => {
+            let connected_index = state.index.read().await.clone();
+            match mode {
+                crate::sessions::StorageMaintenanceMode::DryRun => {
+                    let root = state.catalog_root.clone();
+                    let connected_session_id = state.session_id.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::maintenance::run_catalog_maintenance_dry_run(
+                            &root,
+                            &connected_session_id,
+                            &connected_index,
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(report) => {
+                            Json(serde_json::json!({ "maintenance": report })).into_response()
+                        }
+                        Err(join_err) => json_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("catalog maintenance dry-run task failed: {join_err}"),
+                        ),
+                    }
+                }
+                crate::sessions::StorageMaintenanceMode::Apply => {
+                    let active_jobs = state.active_job_count();
+                    let live_engines =
+                        catalog_other_live_engines(&catalog, &state.session_id);
+                    if active_jobs > 0 || !live_engines.is_empty() {
+                        return catalog_engines_busy_response(
+                            "Catalog maintenance apply requires idle catalog engines: wait for active jobs to finish and stop any other running session engine, then retry.",
+                            serde_json::json!({
+                                "active_job_count": active_jobs,
+                                "connected_session_id": state.session_id,
+                                "live_engines": live_engines,
+                            }),
+                        );
+                    }
+                    let root = state.catalog_root.clone();
+                    let connected_session_id = state.session_id.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::maintenance::run_catalog_maintenance_apply(
+                            &root,
+                            &connected_session_id,
+                            &connected_index,
+                            &|| false,
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(report) if report.applied => {
+                            Json(serde_json::json!({ "maintenance": report })).into_response()
+                        }
+                        Ok(report) => maintenance_apply_refused_response(report),
+                        Err(join_err) => json_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("catalog maintenance apply task failed: {join_err}"),
+                        ),
+                    }
+                }
+            }
+        }
+        (Some(mode), None) => match mode {
+            crate::sessions::StorageMaintenanceMode::DryRun => {
+                let root = state.catalog_root.clone();
+                let session_id = id.clone();
+                let connected_session_id = state.session_id.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::maintenance::purge_dry_run(
+                        &root,
+                        &session_id,
+                        &connected_session_id,
+                    )
+                })
+                .await;
+                match result {
+                    Ok(Ok(report)) => {
+                        Json(serde_json::json!({ "purge": report })).into_response()
+                    }
+                    Ok(Err(err)) => session_guard_route_response(err),
+                    Err(join_err) => json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("session purge dry-run task failed: {join_err}"),
+                    ),
+                }
+            }
+            crate::sessions::StorageMaintenanceMode::Apply => {
+                let confirm = match req.purge_confirm {
+                    Some(confirm) if confirm == id => confirm,
+                    Some(confirm) => {
+                        return session_guard_route_response(
+                            crate::sessions::SessionGuardError::new(
+                                "purge_confirmation_mismatch",
+                                format!(
+                                    "Apply purge requires purge_confirm to exactly match session id {id}"
+                                ),
+                            )
+                            .with_details(serde_json::json!({
+                                "session_id": id,
+                                "purge_confirm": confirm,
+                            }))
+                            .with_suggested_tools(vec![suggested_tool(
+                                "training_sessions_update",
+                                Some(serde_json::json!({
+                                    "session_id": id,
+                                    "purge": "apply",
+                                    "purge_confirm": id,
+                                })),
+                            )]),
+                        );
+                    }
+                    None => {
+                        return session_guard_route_response(
+                            crate::sessions::SessionGuardError::new(
+                                "purge_confirmation_required",
+                                format!(
+                                    "Apply purge requires purge_confirm to exactly match session id {id}"
+                                ),
+                            )
+                            .with_details(serde_json::json!({
+                                "session_id": id,
+                                "purge_confirm": serde_json::Value::Null,
+                            }))
+                            .with_suggested_tools(vec![suggested_tool(
+                                "training_sessions_update",
+                                Some(serde_json::json!({
+                                    "session_id": id,
+                                    "purge": "apply",
+                                    "purge_confirm": id,
+                                })),
+                            )]),
+                        );
+                    }
+                };
+                let active_jobs = state.active_job_count();
+                if active_jobs > 0 {
+                    return catalog_engines_busy_response(
+                        format!(
+                            "Cannot purge session {id}: the connected engine has {active_jobs} active job(s). Wait for jobs to finish, then retry."
+                        ),
+                        serde_json::json!({
+                            "session_id": id,
+                            "active_job_count": active_jobs,
+                            "connected_session_id": state.session_id,
+                        }),
+                    );
+                }
+                if id != state.session_id
+                    && let Some(server) =
+                        crate::autostart::read_server_record(FsPath::new(&target.data_dir))
+                    && server.pid != 0
+                    && session_pid_alive(server.pid)
+                {
+                    return catalog_engines_busy_response(
+                        format!(
+                            "Cannot purge session {id}: its engine process (pid {}) is still running. Stop that session engine, then retry.",
+                            server.pid
+                        ),
+                        serde_json::json!({
+                            "session_id": id,
+                            "target_engine_pid": server.pid,
+                            "target_engine_url": server.url,
+                        }),
+                    );
+                }
+                let root = state.catalog_root.clone();
+                let session_id = id.clone();
+                let connected_session_id = state.session_id.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::maintenance::execute_purge(
+                        &root,
+                        &session_id,
+                        &connected_session_id,
+                        &confirm,
+                        &|| false,
+                    )
+                })
+                .await;
+                match result {
+                    Ok(Ok(report)) if report.purged => Json(serde_json::json!({
+                        "purged": true,
+                        "delete": true,
+                        "purge": report,
+                    }))
+                    .into_response(),
+                    Ok(Ok(report)) => purge_not_applied_response(report),
+                    Ok(Err(err)) => session_guard_route_response(err),
+                    Err(join_err) => json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("session purge task failed: {join_err}"),
+                    ),
+                }
+            }
+        },
+        _ => session_guard_route_response(storage_fields_conflict_error(
+            &id,
+            "Exactly one storage action (purge or maintenance) is required.",
+            req.storage_action_field_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        )),
+    }
+}
+
 async fn patch_training_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<crate::sessions::UpdateSessionRequest>,
 ) -> Response {
-    match crate::sessions::update_session(&state.catalog_root, &id, req) {
-        Ok((record, _catalog)) => Json(serde_json::json!({
+    if req.has_storage_action_fields() {
+        return handle_training_session_storage_action(state, id, req).await;
+    }
+    let catalog_root = state.catalog_root.clone();
+    let session_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let maintenance_guard = crate::maintenance::acquire_catalog_maintenance_shared_lock(
+            &catalog_root,
+            "update_training_session",
+            crate::maintenance::MAINTENANCE_LOCK_TIMEOUT,
+            &|| false,
+        )?;
+        let outcome = crate::sessions::update_session(&catalog_root, &session_id, req);
+        drop(maintenance_guard);
+        Ok::<_, crate::maintenance::CatalogMaintenanceLockError>(outcome)
+    })
+    .await;
+    match result {
+        Ok(Ok(Ok((record, _catalog)))) => Json(serde_json::json!({
             "session": serde_json::to_value(&record).unwrap_or(serde_json::Value::Null),
         }))
         .into_response(),
-        Err(err) => {
+        Ok(Ok(Err(err))) => {
             let status = if err.reason_code == "session_not_found" {
                 StatusCode::NOT_FOUND
             } else {
@@ -10520,6 +12215,11 @@ async fn patch_training_session(
             };
             (status, Json(err.to_json())).into_response()
         }
+        Ok(Err(lock_err)) => catalog_maintenance_busy_response(lock_err.to_string()),
+        Err(join_err) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("session update task failed: {join_err}"),
+        ),
     }
 }
 
@@ -10762,7 +12462,7 @@ fn session_log_tail(path: &FsPath, max_bytes: usize) -> String {
 }
 
 #[cfg(unix)]
-fn session_pid_alive(pid: u32) -> bool {
+pub(crate) fn session_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -10776,7 +12476,7 @@ fn session_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn session_pid_alive(pid: u32) -> bool {
+pub(crate) fn session_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -10789,7 +12489,7 @@ fn session_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn session_pid_alive(_pid: u32) -> bool {
+pub(crate) fn session_pid_alive(_pid: u32) -> bool {
     false
 }
 
@@ -10911,7 +12611,19 @@ async fn open_training_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let catalog = match ensure_catalog(&state) {
+    // Hold the shared catalog maintenance guard across the catalog re-fetch and
+    // session-engine launch. A completed exclusive purge cannot be undone from
+    // a stale pre-lock record, and this open cannot launch a deleted session.
+    let _maintenance_guard = match acquire_shared_maintenance_guard_for_writer(
+        state.catalog_root.clone(),
+        "open_training_session",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
+    let catalog = match load_or_ensure_catalog(&state) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -11472,12 +13184,28 @@ async fn start_combine_runs_job(
         .to_string();
     let py_repo = state.repo_root.clone();
     let py_data = state.data_dir.clone();
-    let pre_env = match tokio::task::spawn_blocking(move || {
-        crate::python_env::check_accelerator_python_env(&py_repo, &py_data)
+    let (pre_env, python_env_lock) = match tokio::task::spawn_blocking(move || {
+        let guard = crate::python_env::acquire_python_env_lock(
+            &py_repo,
+            &py_data,
+            crate::python_env::PythonEnvLockMode::Shared,
+            "combine_preflight",
+            crate::python_env::DEFAULT_PYTHON_ENV_LOCK_TIMEOUT,
+            &|| false,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        let env = crate::python_env::check_accelerator_python_env_under_lock(&py_repo, &py_data);
+        Ok::<_, String>((env, guard))
     })
     .await
     {
-        Ok(env) => env,
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return json_err(
+                StatusCode::CONFLICT,
+                format!("Cannot start run combine while the Python environment is locked: {e}"),
+            );
+        }
         Err(e) => {
             return json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -11708,20 +13436,33 @@ async fn start_combine_runs_job(
     tokio::spawn(async move {
         let cancel = scope_guard.cancel_handle();
         let _guard = scope_guard;
+        let _python_env_lock = python_env_lock;
         let acc_kind_bg = acc_kind_bg.clone();
         let acc_name_bg = acc_name_bg.clone();
         let pose_model_id_bg = pose_model_id.clone();
         let python = resolve_training_python(&state_bg.repo_root, &state_bg.data_dir);
-        let live_artifacts_dir = state_bg.repo_root.join("training").join("artifacts");
+        let live_artifacts_dir = state_bg.training_artifacts_dir();
         let run_dir = runs_root.join(&run_id_bg);
         let run_artifacts_dir = run_dir.join("artifacts");
         let run_bundle_dir = run_dir.join("bundle");
-        let combine_script = state_bg
-            .repo_root
-            .join("training")
-            .join("combine_runs.py");
+        let runtime_root = match crate::python_env::refresh_runtime_training_files(
+            &state_bg.repo_root,
+            &state_bg.data_dir,
+        ) {
+            Ok(root) => root,
+            Err(e) => {
+                state_bg
+                    .fail_job(
+                        &job_id_bg,
+                        format!("Failed to refresh training runtime scripts: {e:#}"),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let combine_script = runtime_root.join("training").join("combine_runs.py");
         let py_status =
-            crate::python_env::inspect_python_env(&state_bg.repo_root, &state_bg.data_dir);
+            crate::python_env::inspect_python_env_under_lock(&state_bg.repo_root, &state_bg.data_dir);
         if !py_status.ready {
             state_bg
                 .fail_job(
@@ -11795,7 +13536,7 @@ async fn start_combine_runs_job(
             .arg(state_bg.session_id.as_str());
         let mut child = match cmd
             .envs(build_train_command_env())
-            .current_dir(&state_bg.repo_root)
+            .current_dir(&runtime_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -12591,6 +14332,8 @@ async fn start_import_dots_job(
                 detector_model_sha256: None,
                 source_joint_map: Some(req.joint_map.clone()),
                 source_landmarks_sha256: Some(source_landmarks_sha256.clone()),
+                source_video_sha256: None,
+                extraction_config_fingerprint: None,
             },
             frames,
         };
@@ -12800,7 +14543,7 @@ async fn handle_job_ws(mut socket: WebSocket, state: AppState, job_id: String) {
 }
 
 async fn get_benchmark(State(state): State<AppState>) -> Response {
-    let path = state.index.read().await.benchmark_report_path.clone();
+    let path = state.benchmark_report_path();
     match fs::read_to_string(&path) {
         Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
             Ok(v) => Json(v).into_response(),
@@ -13032,7 +14775,7 @@ async fn promote_run(State(state): State<AppState>, Path(id): Path<String>) -> R
         );
     }
     let src_artifacts_dir = PathBuf::from(&run.run_dir).join("artifacts");
-    let live_artifacts_dir = state.repo_root.join("training").join("artifacts");
+    let live_artifacts_dir = state.training_artifacts_dir();
     if src_artifacts_dir.is_dir() {
         let _ = sync_dir_files(&src_artifacts_dir, &live_artifacts_dir);
     }
@@ -14352,6 +16095,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    use crate::dot_cache::publish_cached_dot_table;
     use motions_core::SkeletonId;
 
     fn test_project() -> ProjectIndex {
@@ -14377,6 +16121,47 @@ mod tests {
         }
     }
 
+    fn dot_test_table(
+        video_id: &str,
+        person_id: &str,
+        pose_model_id: &str,
+        pose_model_sha256: &str,
+    ) -> DotTable {
+        let skeleton = SkeletonId::Coco17;
+        DotTable {
+            header: DotTableHeader {
+                video_id: video_id.to_string(),
+                person_id: person_id.to_string(),
+                source_fps: 30.0,
+                width: 640,
+                height: 480,
+                duration_ms: 33,
+                skeleton_id: skeleton,
+                joint_names: skeleton
+                    .joint_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                coordinate_space: CoordinateSpace::Pixels,
+                pose_model_id: pose_model_id.to_string(),
+                pose_model_version: "1.0.0".to_string(),
+                pose_model_sha256: pose_model_sha256.to_string(),
+                detector_model_id: None,
+                detector_model_sha256: None,
+                source_joint_map: None,
+                source_landmarks_sha256: None,
+                source_video_sha256: None,
+                extraction_config_fingerprint: None,
+            },
+            frames: vec![DotTableFrame {
+                frame_index: 0,
+                timestamp_ms: 0,
+                person_bbox: None,
+                keypoints: vec![motions_core::Keypoint::new(10.0, 20.0, 0.9); skeleton.num_joints()],
+            }],
+        }
+    }
+
     fn test_video(id: &str, person: &str, split: Split, has_dots: bool) -> VideoEntry {
         VideoEntry {
             video_id: id.to_string(),
@@ -14398,6 +16183,8 @@ mod tests {
             camera_view: Some("side".to_string()),
             reps_proposed: false,
             tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
         }
     }
 
@@ -15053,6 +16840,221 @@ mod tests {
         assert_eq!(summary, "Updated software update preferences");
     }
 
+    #[tokio::test]
+    async fn session_live_benchmark_artifacts_are_isolated_per_data_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_session_artifacts_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("shared_repo");
+        let data_root = base.join("data_root");
+        let nested = data_root.join("sessions").join("session_0007");
+        let legacy_shared_dir = repo.join("training").join("artifacts");
+        fs::create_dir_all(&legacy_shared_dir).unwrap();
+        let legacy_shared_report = legacy_shared_dir.join("benchmark_report.json");
+        fs::write(&legacy_shared_report, r#"{"report":"legacy_shared"}"#).unwrap();
+
+        // Pre-upgrade root session (catalog-root data_dir) owns the legacy index path and
+        // migrates the legacy shared report into its own session-owned artifacts directory.
+        fs::create_dir_all(&data_root).unwrap();
+        let root_legacy_index =
+            ProjectIndex::default_with_paths(&data_root.join("bundle"), &legacy_shared_report);
+        root_legacy_index
+            .save_atomic(&data_root.join("project_index.json"))
+            .unwrap();
+
+        // Nested session pointing at the same legacy shared path must NOT inherit it.
+        fs::create_dir_all(&nested).unwrap();
+        let nested_legacy_index =
+            ProjectIndex::default_with_paths(&nested.join("bundle"), &legacy_shared_report);
+        nested_legacy_index
+            .save_atomic(&nested.join("project_index.json"))
+            .unwrap();
+
+        let root_state = AppState::new(
+            repo.clone(),
+            data_root.clone(),
+            base.join("ui"),
+            data_root.join("bundle"),
+        )
+        .unwrap();
+        let nested_state = AppState::new(
+            repo.clone(),
+            nested.clone(),
+            base.join("ui"),
+            nested.join("bundle"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            root_state.benchmark_report_path(),
+            crate::state::session_benchmark_report_path(&data_root)
+        );
+        assert_eq!(
+            nested_state.benchmark_report_path(),
+            crate::state::session_benchmark_report_path(&nested)
+        );
+        assert_ne!(
+            root_state.training_artifacts_dir(),
+            nested_state.training_artifacts_dir()
+        );
+        assert!(root_state.training_artifacts_dir().starts_with(&data_root));
+        assert!(nested_state.training_artifacts_dir().starts_with(&nested));
+        assert_eq!(
+            nested_state.index.read().await.benchmark_report_path,
+            nested_state.benchmark_report_path().display().to_string()
+        );
+
+        assert!(
+            root_state.benchmark_report_path().is_file(),
+            "root session must inherit the legacy shared report once"
+        );
+        assert_eq!(
+            fs::read_to_string(root_state.benchmark_report_path()).unwrap(),
+            r#"{"report":"legacy_shared"}"#
+        );
+        assert!(
+            !nested_state.benchmark_report_path().is_file(),
+            "nested session must not inherit the legacy shared report"
+        );
+
+        let resp_root = get_benchmark(State(root_state.clone())).await;
+        assert_eq!(resp_root.status(), StatusCode::OK);
+        let body_root = axum::body::to_bytes(resp_root.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value_root: serde_json::Value = serde_json::from_slice(&body_root).unwrap();
+        assert_eq!(value_root["report"], serde_json::json!("legacy_shared"));
+
+        let resp_nested = get_benchmark(State(nested_state.clone())).await;
+        assert_eq!(resp_nested.status(), StatusCode::NOT_FOUND);
+
+        assert_eq!(
+            fs::read_to_string(&legacy_shared_report).unwrap(),
+            r#"{"report":"legacy_shared"}"#,
+            "legacy shared user file must stay untouched"
+        );
+
+        // Simulate training/combine/promotion mirroring each session's run artifacts into its
+        // session-owned live artifacts dir. The two data_dirs share repo_root but stay isolated.
+        let src_root = base.join("run_root_artifacts");
+        let src_nested = base.join("run_nested_artifacts");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&src_nested).unwrap();
+        fs::write(
+            src_root.join("benchmark_report.json"),
+            r#"{"report":"root_session_only"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_nested.join("benchmark_report.json"),
+            r#"{"report":"nested_session_only"}"#,
+        )
+        .unwrap();
+        sync_dir_files(&src_root, &root_state.training_artifacts_dir()).unwrap();
+        sync_dir_files(&src_nested, &nested_state.training_artifacts_dir()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root_state.benchmark_report_path()).unwrap(),
+            r#"{"report":"root_session_only"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(nested_state.benchmark_report_path()).unwrap(),
+            r#"{"report":"nested_session_only"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_shared_report).unwrap(),
+            r#"{"report":"legacy_shared"}"#,
+            "legacy shared user file must stay untouched"
+        );
+        let shared_entries: Vec<_> = fs::read_dir(&legacy_shared_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            shared_entries,
+            vec![std::ffi::OsString::from("benchmark_report.json")]
+        );
+
+        let resp_root = get_benchmark(State(root_state.clone())).await;
+        assert_eq!(resp_root.status(), StatusCode::OK);
+        let body_root = axum::body::to_bytes(resp_root.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value_root: serde_json::Value = serde_json::from_slice(&body_root).unwrap();
+        assert_eq!(value_root["report"], serde_json::json!("root_session_only"));
+
+        let resp_nested = get_benchmark(State(nested_state.clone())).await;
+        assert_eq!(resp_nested.status(), StatusCode::OK);
+        let body_nested = axum::body::to_bytes(resp_nested.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value_nested: serde_json::Value = serde_json::from_slice(&body_nested).unwrap();
+        assert_eq!(value_nested["report"], serde_json::json!("nested_session_only"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn model_metadata_conflict_classifier_distinguishes_conflicts_from_io_errors() {
+        let same_id_diff_sha = anyhow::anyhow!(
+            "shared model metadata conflict for model_id alias: already registered with SHA-256 a"
+        );
+        assert!(is_shared_model_metadata_conflict(&same_id_diff_sha));
+
+        let config_conflict = anyhow::anyhow!(
+            "shared model metadata conflict for model_id alias: existing metadata for SHA-256 a differs from requested metadata"
+        );
+        assert!(is_shared_model_metadata_conflict(&config_conflict));
+
+        let reserved = anyhow::anyhow!(
+            "model_id movenet_lightning is reserved for downloadable seeing model movenet_lightning (SHA-256 a); refusing conflicting shared metadata"
+        );
+        assert!(is_shared_model_metadata_conflict(&reserved));
+
+        let io_err = anyhow::anyhow!("Not a directory (os error 20)")
+            .context("create shared model metadata dir /tmp/motions/metadata");
+        assert!(!is_shared_model_metadata_conflict(&io_err));
+    }
+
+    #[test]
+    fn record_downloaded_model_metadata_surfaces_same_id_different_sha_conflict() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_download_meta_helper_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let shared = crate::sessions::shared_models_dir(&base);
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let mut entry = ModelEntry {
+            model_id: "metadata_conflict_alias".to_string(),
+            name: "Conflict Alias".to_string(),
+            architecture: "1-stage".to_string(),
+            skeleton_id: SkeletonId::Coco17,
+            licence: "Apache-2.0".to_string(),
+            commercial_ok: true,
+            status: "registered".to_string(),
+            local_path: None,
+            sha256: Some(sha_a),
+            input_size: vec![1, 192, 192, 3],
+            output_format: OneStageFormat::SimpleKeypoints,
+            joint_map: None,
+            source_keypoint_count: None,
+            notes: "test alias".to_string(),
+        };
+        record_downloaded_model_metadata(&shared, &entry).expect("first metadata record");
+        entry.sha256 = Some(sha_b);
+        let err = record_downloaded_model_metadata(&shared, &entry).unwrap_err();
+        assert!(err.contains("shared model metadata conflict"), "{err}");
+        assert!(err.contains("SHA-256"), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn report_device_or_fallback_prefers_non_empty_report_device() {
         assert_eq!(
@@ -15067,5 +17069,934 @@ mod tests {
             report_device_or_fallback(&serde_json::json!({"device": "  "}), "cpu"),
             "cpu"
         );
+    }
+
+    async fn wait_for_job(state: &AppState, job_id: &str) -> JobRecord {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let job = state.jobs.read().await.get(job_id).cloned();
+                if let Some(job) = job
+                    && job.status.is_terminal()
+                {
+                    return job;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("job did not finish in time")
+    }
+
+    async fn wait_for_no_active_jobs(state: &AppState) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if state.active_job_count() == 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("active job scope did not release in time")
+    }
+
+    #[test]
+    fn commit_extracted_dot_table_verifies_provenance_and_writes_session_before_cache_warning() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_commit_dot_helper_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("source.mp4");
+        let model = base.join("pose.onnx");
+        fs::write(&source, b"source bytes").unwrap();
+        fs::write(&model, b"model bytes").unwrap();
+        let source_sha = sha256_file(&source).unwrap();
+        let model_sha = sha256_file(&model).unwrap();
+        let inputs = ExtractionFingerprintInputs {
+            cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+            source_video_sha256: source_sha.clone(),
+            pose_model_id: "pose".to_string(),
+            pose_model_version: "1.0.0".to_string(),
+            pose_model_sha256: model_sha.clone(),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            skeleton_id: SkeletonId::Coco17,
+            decoder: ExtractionDecoderConfig {
+                output_format: OneStageFormat::MoveNet17,
+                input_width: 192,
+                input_height: 192,
+            },
+            joint_map: None,
+            tracker: motions_core::TrackerConfig::default(),
+        };
+
+        // Invalid cache destination is a regular file, which fails create_dir_all without
+        // relying on permission bits or root privileges.
+        let bad_catalog = base.join("catalog_bad");
+        fs::create_dir_all(&bad_catalog).unwrap();
+        fs::write(bad_catalog.join("dot_cache"), b"not a directory").unwrap();
+        let session_out = base.join("dots").join("vid_ok.json");
+        let mut table = dot_test_table("vid_ok", "person", "pose", &model_sha);
+        let outcome = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &source,
+                model: &model,
+                session_dots_out: &session_out,
+                catalog_root: &bad_catalog,
+            },
+            &mut table,
+            &inputs,
+            true,
+            &JobCancelHandle::default(),
+        )
+        .expect("valid extraction must survive cache publication failure");
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.frames, 1);
+        let warning = outcome.cache_publish_warning.expect("cache failure warning");
+        assert!(warning.contains("dot cache"), "{warning}");
+        let written = read_dot_table(&session_out).expect("session dot table written first");
+        assert_eq!(
+            written.header.source_video_sha256,
+            Some(source_sha.clone())
+        );
+        assert!(lookup_cached_dot_table(&bad_catalog, &inputs).is_none());
+
+        let clean_catalog = base.join("catalog_clean");
+        fs::create_dir_all(&clean_catalog).unwrap();
+
+        // Changed source bytes are refused before provenance stamp, session write, or publish.
+        fs::write(&source, b"changed source bytes").unwrap();
+        let changed_session = base.join("dots").join("vid_changed.json");
+        let mut changed = dot_test_table("vid_changed", "person", "pose", &model_sha);
+        let err = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &source,
+                model: &model,
+                session_dots_out: &changed_session,
+                catalog_root: &clean_catalog,
+            },
+            &mut changed,
+            &inputs,
+            true,
+            &JobCancelHandle::default(),
+        )
+        .expect_err("changed source bytes must fail");
+        assert!(
+            format!("{err:#}").contains("changed during extraction"),
+            "{err:#}"
+        );
+        assert!(!changed_session.exists());
+        assert_eq!(changed.header.source_video_sha256, None);
+        assert!(lookup_cached_dot_table(&clean_catalog, &inputs).is_none());
+
+        // Restore source, swap model bytes: refused with the same parity and no side effects.
+        fs::write(&source, b"source bytes").unwrap();
+        fs::write(&model, b"swapped model bytes").unwrap();
+        let swapped_session = base.join("dots").join("vid_swapped.json");
+        let mut swapped = dot_test_table("vid_swapped", "person", "pose", &model_sha);
+        let err = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &source,
+                model: &model,
+                session_dots_out: &swapped_session,
+                catalog_root: &clean_catalog,
+            },
+            &mut swapped,
+            &inputs,
+            true,
+            &JobCancelHandle::default(),
+        )
+        .expect_err("swapped model bytes must fail");
+        assert!(
+            format!("{err:#}").contains("pose model file changed"),
+            "{err:#}"
+        );
+        assert!(!swapped_session.exists());
+        assert_eq!(swapped.header.source_video_sha256, None);
+        assert!(lookup_cached_dot_table(&clean_catalog, &inputs).is_none());
+
+        // A cancelled job must not write session tables or publish cached data.
+        fs::write(&model, b"model bytes").unwrap();
+        let cancel = JobCancelHandle::default();
+        cancel.trigger();
+        let cancelled_session = base.join("dots").join("vid_cancelled.json");
+        let mut cancelled = dot_test_table("vid_cancelled", "person", "pose", &model_sha);
+        let outcome = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &source,
+                model: &model,
+                session_dots_out: &cancelled_session,
+                catalog_root: &clean_catalog,
+            },
+            &mut cancelled,
+            &inputs,
+            true,
+            &cancel,
+        )
+        .expect("cancelled commit returns a cancelled outcome");
+        assert!(outcome.cancelled);
+        assert!(!cancelled_session.exists());
+        assert!(lookup_cached_dot_table(&clean_catalog, &inputs).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn extract_skip_rules_allow_missing_source_but_recompute_requires_it() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_missing_source_skip_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let data_dir = base.join("data");
+        let ui_dir = base.join("ui");
+        fs::create_dir_all(&repo).unwrap();
+        let state = AppState::new(repo, data_dir.clone(), ui_dir, data_dir.join("bundle")).unwrap();
+
+        let source_path = base.join("missing-source.mp4");
+        let model_path = data_dir.join("models").join("test_pose.onnx");
+        fs::write(&model_path, b"not-a-real-onnx-model-bytes").unwrap();
+        let model_sha = sha256_file(&model_path).unwrap();
+        let model_id = "test_pose".to_string();
+        let mut model = test_model(&model_id);
+        model.local_path = Some(model_path.display().to_string());
+        let mut video = test_video("v1", "p1", Split::Train, false);
+        video.local_path = source_path.display().to_string();
+        video.dot_table_path = None;
+        {
+            let mut idx = state.index.write().await;
+            idx.models.push(model);
+            idx.active_pose_model_id = Some(model_id.clone());
+            idx.videos.push(video.clone());
+            idx.save_atomic(&state.index_path).unwrap();
+        }
+
+        // Default recompute with a missing source returns a clear not-found error.
+        let resp = start_extract_job(
+            State(state.clone()),
+            Json(ExtractJobRequest {
+                video_ids: vec!["v1".to_string()],
+                ..ExtractJobRequest::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let err = value["error"].as_str().unwrap_or_default();
+        assert!(err.contains("Source video not found"), "{value}");
+
+        // Build a valid, provenanced existing table for a source that is now gone.
+        let source_sha = motions_inference::sha256_bytes(b"removed source bytes");
+        let tracker_cfg = state.index.read().await.settings.tracker;
+        let inputs = ExtractionFingerprintInputs {
+            cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+            source_video_sha256: source_sha,
+            pose_model_id: model_id.clone(),
+            pose_model_version: "1.0.0".to_string(),
+            pose_model_sha256: model_sha.clone(),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            skeleton_id: SkeletonId::Coco17,
+            decoder: ExtractionDecoderConfig {
+                output_format: OneStageFormat::MoveNet17,
+                input_width: 192,
+                input_height: 192,
+            },
+            joint_map: None,
+            tracker: tracker_cfg,
+        };
+        let existing_path = base.join("existing-dots.json");
+        let mut existing = dot_test_table("v1", "p1", &model_id, &model_sha);
+        stamp_table_provenance(&mut existing, &inputs).unwrap();
+        write_dot_table(&existing_path, &existing).unwrap();
+        {
+            let mut idx = state.index.write().await;
+            idx.videos[0].dot_table_path = Some(existing_path.display().to_string());
+            idx.save_atomic(&state.index_path).unwrap();
+        }
+        assert!(!source_path.exists());
+
+        for (skip_existing, reextract_mismatched) in [(true, false), (false, true)] {
+            let resp = start_extract_job(
+                State(state.clone()),
+                Json(ExtractJobRequest {
+                    video_ids: vec!["v1".to_string()],
+                    skip_existing,
+                    reextract_mismatched,
+                    ..ExtractJobRequest::default()
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let job_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["job_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let job = wait_for_job(&state, &job_id).await;
+            assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+            assert_eq!(job.stats.as_ref().unwrap()["skipped"], 1);
+            assert_eq!(job.stats.as_ref().unwrap()["extracted"], 0);
+            wait_for_no_active_jobs(&state).await;
+        }
+
+        // Legacy unprovenanced matching-pose skip under reextract_mismatched still works
+        // without source bytes; a pose mismatch requires re-extraction and reports missing source.
+        let legacy_path = base.join("legacy-dots.json");
+        let legacy = dot_test_table("v1", "p1", &model_id, &model_sha);
+        write_dot_table(&legacy_path, &legacy).unwrap();
+        {
+            let mut idx = state.index.write().await;
+            idx.videos[0].dot_table_path = Some(legacy_path.display().to_string());
+            idx.save_atomic(&state.index_path).unwrap();
+        }
+        let resp = start_extract_job(
+            State(state.clone()),
+            Json(ExtractJobRequest {
+                video_ids: vec!["v1".to_string()],
+                reextract_mismatched: true,
+                ..ExtractJobRequest::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let job_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let job = wait_for_job(&state, &job_id).await;
+        assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+        assert_eq!(job.stats.as_ref().unwrap()["skipped"], 1);
+        wait_for_no_active_jobs(&state).await;
+
+        let mismatched_path = base.join("mismatched-dots.json");
+        let mismatched = dot_test_table("v1", "p1", &model_id, &"c".repeat(64));
+        write_dot_table(&mismatched_path, &mismatched).unwrap();
+        {
+            let mut idx = state.index.write().await;
+            idx.videos[0].dot_table_path = Some(mismatched_path.display().to_string());
+            idx.save_atomic(&state.index_path).unwrap();
+        }
+        let resp = start_extract_job(
+            State(state.clone()),
+            Json(ExtractJobRequest {
+                video_ids: vec!["v1".to_string()],
+                reextract_mismatched: true,
+                ..ExtractJobRequest::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Source video not found"),
+            "{value}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn extract_jobs_reuse_cached_tables_without_onnx_and_keep_session_identity_local() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "motions_dot_cache_jobs_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let data_dir = base.join("data");
+        let ui_dir = base.join("ui");
+        fs::create_dir_all(&repo).unwrap();
+        let state = AppState::new(repo, data_dir.clone(), ui_dir, data_dir.join("bundle")).unwrap();
+
+        // Source and model files are deliberately not real media/ONNX. A cache hit must
+        // succeed without ffmpeg or ONNX backend loading.
+        let source_path = base.join("same-bytes.mp4");
+        fs::write(&source_path, b"identical source bytes shared by train and testing").unwrap();
+        let model_path = data_dir.join("models").join("test_pose.onnx");
+        fs::write(&model_path, b"not-a-real-onnx-model-bytes").unwrap();
+
+        let model_sha = sha256_file(&model_path).unwrap();
+        let source_sha = sha256_file(&source_path).unwrap();
+        let tracker_cfg = state.index.read().await.settings.tracker;
+        let model_id = "test_pose".to_string();
+        let mut model = test_model(&model_id);
+        model.local_path = Some(model_path.display().to_string());
+        let mut train_video = test_video("train_target", "person_train_target", Split::Train, false);
+        train_video.local_path = source_path.display().to_string();
+        train_video.dot_table_path = None;
+        let testing_video = TestingVideoEntry {
+            video_id: "test_target".to_string(),
+            filename: "test-target.mp4".to_string(),
+            local_path: source_path.display().to_string(),
+            exercise_id: "squat".to_string(),
+            width: 640,
+            height: 480,
+            fps: 30.0,
+            duration_ms: 33,
+            dot_table_path: None,
+            uploaded_at_ms: 1,
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
+        };
+        {
+            let mut idx = state.index.write().await;
+            idx.models.push(model);
+            idx.active_pose_model_id = Some(model_id.clone());
+            idx.videos.push(train_video);
+            idx.testing_videos.push(testing_video);
+            idx.save_atomic(&state.index_path).unwrap();
+        }
+
+        let inputs = ExtractionFingerprintInputs {
+            cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+            source_video_sha256: source_sha.clone(),
+            pose_model_id: model_id.clone(),
+            pose_model_version: "1.0.0".to_string(),
+            pose_model_sha256: model_sha.clone(),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            skeleton_id: SkeletonId::Coco17,
+            decoder: ExtractionDecoderConfig {
+                output_format: OneStageFormat::MoveNet17,
+                input_width: 192,
+                input_height: 192,
+            },
+            joint_map: None,
+            tracker: tracker_cfg,
+        };
+        let skeleton = SkeletonId::Coco17;
+        let cached_frames = vec![motions_core::DotTableFrame {
+            frame_index: 0,
+            timestamp_ms: 0,
+            person_bbox: None,
+            keypoints: vec![motions_core::Keypoint::new(12.0, 34.0, 0.9); skeleton.num_joints()],
+        }];
+        let mut cached_table = motions_core::DotTable {
+            header: motions_core::DotTableHeader {
+                video_id: "cache_origin_video".to_string(),
+                person_id: "cache_origin_person".to_string(),
+                source_fps: 30.0,
+                width: 640,
+                height: 480,
+                duration_ms: 33,
+                skeleton_id: skeleton,
+                joint_names: skeleton
+                    .joint_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                coordinate_space: motions_core::CoordinateSpace::Pixels,
+                pose_model_id: model_id.clone(),
+                pose_model_version: "1.0.0".to_string(),
+                pose_model_sha256: model_sha,
+                detector_model_id: None,
+                detector_model_sha256: None,
+                source_joint_map: None,
+                source_landmarks_sha256: None,
+                source_video_sha256: None,
+                extraction_config_fingerprint: None,
+            },
+            frames: cached_frames.clone(),
+        };
+        stamp_table_provenance(&mut cached_table, &inputs).unwrap();
+        publish_cached_dot_table(&state.catalog_root, &inputs, &cached_table).unwrap();
+
+        let train_resp = start_extract_job(
+            State(state.clone()),
+            Json(ExtractJobRequest {
+                video_ids: vec!["train_target".to_string()],
+                pose_model_path: None,
+                pose_model_id: Some(model_id.clone()),
+                skip_existing: false,
+                reextract_mismatched: false,
+            }),
+        )
+        .await;
+        assert_eq!(train_resp.status(), StatusCode::ACCEPTED);
+        let train_body = axum::body::to_bytes(train_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let train_job_id = serde_json::from_slice::<serde_json::Value>(&train_body).unwrap()
+            ["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let train_job = wait_for_job(&state, &train_job_id).await;
+        assert_eq!(train_job.status, JobStatus::Succeeded, "{train_job:?}");
+        assert_eq!(train_job.stats.as_ref().unwrap()["extracted"], 1);
+        assert_eq!(train_job.stats.as_ref().unwrap()["cache_hits"], 1);
+        let train_table = read_dot_table(FsPath::new(
+            &data_dir.join("dots").join("train_target.json").display().to_string(),
+        ))
+        .expect("training session dots written from cache");
+        assert_eq!(train_table.header.video_id, "train_target");
+        assert_eq!(train_table.header.person_id, "person_train_target");
+        assert_eq!(train_table.frames, cached_frames);
+        assert_eq!(train_table.header.source_video_sha256, Some(source_sha.clone()));
+
+        let test_resp = start_testing_extract_job(
+            State(state.clone()),
+            Path("test_target".to_string()),
+        )
+        .await;
+        assert_eq!(test_resp.status(), StatusCode::ACCEPTED);
+        let test_body = axum::body::to_bytes(test_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let test_job_id = serde_json::from_slice::<serde_json::Value>(&test_body).unwrap()
+            ["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let test_job = wait_for_job(&state, &test_job_id).await;
+        assert_eq!(test_job.status, JobStatus::Succeeded, "{test_job:?}");
+        assert_eq!(test_job.stats.as_ref().unwrap()["cache_hit"], true);
+        assert_eq!(test_job.stats.as_ref().unwrap()["testing_only"], true);
+        let test_table = read_dot_table(FsPath::new(
+            &data_dir
+                .join("testing_dots")
+                .join("test_target.json")
+                .display()
+                .to_string(),
+        ))
+        .expect("testing dots written from cache");
+        assert_eq!(test_table.header.video_id, "test_target");
+        assert_eq!(test_table.header.person_id, "testing_sandbox");
+        assert_ne!(test_table.header.person_id, train_table.header.person_id);
+        assert_eq!(test_table.frames, cached_frames);
+        test_table.validate().expect("testing table remains valid");
+
+        // The shared cache entry keeps its origin identity; neither session mutates it.
+        let cached_after = lookup_cached_dot_table(&state.catalog_root, &inputs)
+            .expect("cache entry remains valid after hits");
+        assert_eq!(cached_after.header.video_id, "cache_origin_video");
+        assert_eq!(cached_after.header.person_id, "cache_origin_person");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn extract_job_double_checks_cache_after_waiting_for_fingerprint_lock_without_onnx() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_dot_lock_job_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let data_dir = base.join("data");
+        let ui_dir = base.join("ui");
+        fs::create_dir_all(&repo).unwrap();
+        let state = AppState::new(repo, data_dir.clone(), ui_dir, data_dir.join("bundle")).unwrap();
+
+        // Deliberately invalid ONNX/media bytes: a post-lock cache hit must not invoke ONNX.
+        let source_path = base.join("same-source.mp4");
+        fs::write(&source_path, b"lock double-check source bytes").unwrap();
+        let model_path = data_dir.join("models").join("test_pose.onnx");
+        fs::write(&model_path, b"not-a-real-onnx-model-bytes").unwrap();
+        let model_sha = sha256_file(&model_path).unwrap();
+        let source_sha = sha256_file(&source_path).unwrap();
+        let tracker_cfg = state.index.read().await.settings.tracker;
+        let model_id = "test_pose_lock".to_string();
+        let mut model = test_model(&model_id);
+        model.local_path = Some(model_path.display().to_string());
+        let mut video = test_video("lock_target", "person_lock", Split::Train, false);
+        video.local_path = source_path.display().to_string();
+        video.dot_table_path = None;
+        {
+            let mut idx = state.index.write().await;
+            idx.models.push(model);
+            idx.active_pose_model_id = Some(model_id.clone());
+            idx.videos.push(video);
+            idx.save_atomic(&state.index_path).unwrap();
+        }
+        let inputs = ExtractionFingerprintInputs {
+            cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+            source_video_sha256: source_sha.clone(),
+            pose_model_id: model_id.clone(),
+            pose_model_version: "1.0.0".to_string(),
+            pose_model_sha256: model_sha.clone(),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            skeleton_id: SkeletonId::Coco17,
+            decoder: ExtractionDecoderConfig {
+                output_format: OneStageFormat::MoveNet17,
+                input_width: 192,
+                input_height: 192,
+            },
+            joint_map: None,
+            tracker: tracker_cfg,
+        };
+        let fp = crate::dot_cache::compute_extraction_fingerprint(&inputs);
+
+        // Simulate another process holding the first-time extraction lock.
+        let holder = crate::dot_cache::acquire_dot_cache_lock(
+            &state.catalog_root,
+            &inputs,
+            "other_process_extract",
+            std::time::Duration::from_secs(5),
+            &|| false,
+        )
+        .expect("hold fingerprint lock");
+
+        let resp = start_extract_job(
+            State(state.clone()),
+            Json(ExtractJobRequest {
+                video_ids: vec!["lock_target".to_string()],
+                pose_model_path: None,
+                pose_model_id: Some(model_id.clone()),
+                skip_existing: false,
+                reextract_mismatched: false,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let job_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Let the job finish its initial unlocked lookup and block on the held fingerprint lock.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let started = state
+                    .jobs
+                    .read()
+                    .await
+                    .get(&job_id)
+                    .is_some_and(|job| {
+                        job.logs
+                            .iter()
+                            .any(|line| line.contains("Starting Rust dot extraction"))
+                    });
+                if started {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("job started");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            state
+                .jobs
+                .read()
+                .await
+                .get(&job_id)
+                .is_some_and(|job| !job.status.is_terminal()),
+            "job must wait on the held extraction lock"
+        );
+
+        // First extractor publishes while still holding its guard; waiting job must reuse it.
+        let mut cached_table = dot_test_table("origin_vid", "origin_person", &model_id, &model_sha);
+        stamp_table_provenance(&mut cached_table, &inputs).unwrap();
+        publish_cached_dot_table(&state.catalog_root, &inputs, &cached_table).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            state
+                .jobs
+                .read()
+                .await
+                .get(&job_id)
+                .is_some_and(|job| !job.status.is_terminal()),
+            "publication must not let waiting job bypass the still-held lock"
+        );
+
+        drop(holder);
+        let job = wait_for_job(&state, &job_id).await;
+        assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+        assert_eq!(job.stats.as_ref().unwrap()["extracted"], 1);
+        assert_eq!(job.stats.as_ref().unwrap()["cache_hits"], 1);
+        assert!(
+            job.logs
+                .iter()
+                .any(|line| line.contains("Reused cached dot table")),
+            "post-lock cache hit must be reported as reused: {:?}",
+            job.logs
+        );
+        let session_out = data_dir.join("dots").join("lock_target.json");
+        let written = read_dot_table(&session_out).expect("session table written from post-lock hit");
+        assert_eq!(written.header.video_id, "lock_target");
+        assert_eq!(written.header.person_id, "person_lock");
+        assert_eq!(written.header.source_video_sha256, Some(source_sha));
+        assert_eq!(written.header.extraction_config_fingerprint, Some(fp));
+        wait_for_no_active_jobs(&state).await;
+
+        let _ = fs::remove_dir_all(&base);
+    }
+    fn test_extraction_inputs() -> ExtractionFingerprintInputs {
+        ExtractionFingerprintInputs {
+            cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+            source_video_sha256: "a".repeat(64),
+            pose_model_id: "pose".to_string(),
+            pose_model_version: "1.0.0".to_string(),
+            pose_model_sha256: "b".repeat(64),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            skeleton_id: SkeletonId::Coco17,
+            decoder: ExtractionDecoderConfig {
+                output_format: OneStageFormat::MoveNet17,
+                input_width: 192,
+                input_height: 192,
+            },
+            joint_map: None,
+            tracker: motions_core::TrackerConfig::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dot_extraction_lock_timeout_is_nonfatal_and_distinct_from_io() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_dot_lock_timeout_policy_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let inputs = test_extraction_inputs();
+        let holder = acquire_dot_cache_lock(
+            &base,
+            &inputs,
+            "holder",
+            std::time::Duration::from_secs(5),
+            &|| false,
+        )
+        .expect("hold fingerprint lock");
+
+        // Exercise the real timeout path with a short timeout instead of waiting 30 minutes.
+        let attempt = acquire_dot_extraction_lock_with_timeout(
+            base.clone(),
+            inputs.clone(),
+            "timeout_policy_test",
+            JobCancelHandle::default(),
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        match attempt {
+            DotExtractionLockAttempt::Unavailable(warning) => {
+                assert!(warning.contains("timed out waiting for shared dot cache lock"), "{warning}");
+                assert!(warning.contains("continuing without a fingerprint lock"), "{warning}");
+                assert!(warning.contains("race-safe"), "{warning}");
+                assert!(!warning.contains("I/O error"), "{warning}");
+            }
+            _ => panic!("timeout must be nonfatal Unavailable, not abort the batch"),
+        }
+        drop(holder);
+
+        match classify_dot_cache_lock_error(
+            DotCacheLockError::Io(anyhow::anyhow!("permission denied")),
+            false,
+        ) {
+            DotExtractionLockAttempt::Unavailable(warning) => {
+                assert!(warning.contains("I/O error"), "{warning}");
+                assert!(warning.contains("permission denied"), "{warning}");
+                assert!(!warning.contains("timed out"), "{warning}");
+            }
+            _ => panic!("io lock failure must be nonfatal Unavailable"),
+        }
+        assert!(matches!(
+            classify_dot_cache_lock_error(
+                DotCacheLockError::TimedOut("timed out".to_string()),
+                true
+            ),
+            DotExtractionLockAttempt::Cancelled
+        ));
+        assert!(matches!(
+            classify_dot_cache_lock_error(
+                DotCacheLockError::Cancelled("cancelled".to_string()),
+                false
+            ),
+            DotExtractionLockAttempt::Cancelled
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commit_extracted_dot_table_holds_shared_maintenance_guard_for_publication() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_commit_guard_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("source.mp4");
+        let model = base.join("pose.onnx");
+        fs::write(&source, b"source bytes").unwrap();
+        fs::write(&model, b"model bytes").unwrap();
+        let inputs = ExtractionFingerprintInputs {
+            source_video_sha256: sha256_file(&source).unwrap(),
+            pose_model_sha256: sha256_file(&model).unwrap(),
+            ..test_extraction_inputs()
+        };
+
+        let clean_catalog = base.join("clean_catalog");
+        fs::create_dir_all(&clean_catalog).unwrap();
+        let session_out = base.join("dots").join("vid_guard.json");
+        let mut table = dot_test_table("vid_guard", "person", "pose", &inputs.pose_model_sha256);
+        let outcome = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &source,
+                model: &model,
+                session_dots_out: &session_out,
+                catalog_root: &clean_catalog,
+            },
+            &mut table,
+            &inputs,
+            true,
+            &JobCancelHandle::default(),
+        )
+        .expect("new extraction commit");
+        assert!(outcome.maintenance_guard.is_some(), "publication must hold shared maintenance guard");
+        assert_eq!(outcome.cache_publish_warning, None);
+        assert!(session_out.exists());
+        assert!(lookup_cached_dot_table(&clean_catalog, &inputs).is_some());
+        drop(outcome);
+
+        // Cache-hit commits (publish_shared_cache=false) never hold a guard or publish.
+        let hit_catalog = base.join("hit_catalog");
+        fs::create_dir_all(&hit_catalog).unwrap();
+        let hit_out = base.join("dots").join("vid_hit.json");
+        let mut hit_table = dot_test_table("vid_hit", "person", "pose", &inputs.pose_model_sha256);
+        let hit_outcome = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &source,
+                model: &model,
+                session_dots_out: &hit_out,
+                catalog_root: &hit_catalog,
+            },
+            &mut hit_table,
+            &inputs,
+            false,
+            &JobCancelHandle::default(),
+        )
+        .expect("cache-hit commit");
+        assert!(hit_outcome.maintenance_guard.is_none());
+        assert!(hit_out.exists());
+        assert!(lookup_cached_dot_table(&hit_catalog, &inputs).is_none());
+
+        // If maintenance holds the exclusive lock, publication is skipped with a warning
+        // while the session dot table is still preserved.
+        let locked_catalog = base.join("locked_catalog");
+        fs::create_dir_all(&locked_catalog).unwrap();
+        let exclusive = crate::maintenance::try_acquire_catalog_maintenance_lock(
+            &locked_catalog,
+            "test_hold",
+            std::time::Duration::from_secs(1),
+            &|| false,
+        )
+        .unwrap();
+        let locked_out = base.join("dots").join("vid_locked.json");
+        let mut locked_table =
+            dot_test_table("vid_locked", "person", "pose", &inputs.pose_model_sha256);
+        let locked_outcome = commit_extracted_dot_table(
+            ExtractionCommitPaths {
+                source: &source,
+                model: &model,
+                session_dots_out: &locked_out,
+                catalog_root: &locked_catalog,
+            },
+            &mut locked_table,
+            &inputs,
+            true,
+            &JobCancelHandle::default(),
+        )
+        .expect("commit must survive unavailable maintenance shared lock");
+        assert!(locked_outcome.maintenance_guard.is_none());
+        let warning = locked_outcome
+            .cache_publish_warning
+            .expect("skipped publication warning");
+        assert!(warning.contains("shared lock was unavailable"), "{warning}");
+        assert!(locked_out.exists(), "session dot table must still be written");
+        assert!(lookup_cached_dot_table(&locked_catalog, &inputs).is_none());
+        drop(exclusive);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_catalog_refuses_when_exclusive_maintenance_lock_held_without_mutating() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_ensure_catalog_busy_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let data_dir = base.join("data");
+        let ui_dir = base.join("ui");
+        fs::create_dir_all(&repo).unwrap();
+        let state =
+            AppState::new(repo, data_dir.clone(), ui_dir, data_dir.join("bundle")).unwrap();
+        let catalog_path = state.catalog_root.join("sessions.json");
+        let catalog_before = fs::read_to_string(&catalog_path).unwrap();
+
+        let exclusive = crate::maintenance::try_acquire_catalog_maintenance_lock(
+            &state.catalog_root,
+            "test_ensure_catalog_exclusive",
+            crate::maintenance::MAINTENANCE_LOCK_TIMEOUT,
+            &|| false,
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resp = ensure_catalog(&state)
+            .expect_err("exclusive maintenance lock must block ensure_catalog load");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = rt
+            .block_on(axum::body::to_bytes(resp.into_body(), 1024 * 1024))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["reason_code"], serde_json::json!("catalog_maintenance_busy"));
+        assert_eq!(fs::read_to_string(&catalog_path).unwrap(), catalog_before);
+
+        fs::remove_file(&catalog_path).unwrap();
+        let missing_resp = ensure_catalog(&state)
+            .expect_err("exclusive maintenance lock must block catalog auto-ensure");
+        assert_eq!(missing_resp.status(), StatusCode::CONFLICT);
+        let missing_body = rt
+            .block_on(axum::body::to_bytes(missing_resp.into_body(), 1024 * 1024))
+            .unwrap();
+        let missing_body: serde_json::Value = serde_json::from_slice(&missing_body).unwrap();
+        assert_eq!(
+            missing_body["reason_code"],
+            serde_json::json!("catalog_maintenance_busy")
+        );
+        assert!(
+            !catalog_path.exists(),
+            "blocked ensure_catalog must not recreate sessions.json"
+        );
+        drop(exclusive);
+        let _ = fs::remove_dir_all(&base);
     }
 }

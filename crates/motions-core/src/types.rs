@@ -162,6 +162,13 @@ pub struct DotTableHeader {
     /// Optional SHA-256 of raw external landmarks sidecar (research-only imports).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_landmarks_sha256: Option<String>,
+    /// Optional full SHA-256 of the source video bytes used to extract this table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_video_sha256: Option<String>,
+    /// Optional deterministic fingerprint of all extraction inputs (source bytes,
+    /// model hashes, skeleton/decoder/joint map, tracker config, cache format version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_config_fingerprint: Option<String>,
 }
 
 /// Per-frame extracted skeleton row in a dot table.
@@ -209,6 +216,19 @@ impl DotTable {
             return Err(DataContractError::EmptyField("pose_model_version"));
         }
         validate_sha256("pose_model_sha256", &h.pose_model_sha256)?;
+        match (&h.source_video_sha256, &h.extraction_config_fingerprint) {
+            (Some(source_sha), Some(fingerprint)) => {
+                validate_sha256("source_video_sha256", source_sha)?;
+                validate_sha256("extraction_config_fingerprint", fingerprint)?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(DataContractError::InvalidField {
+                    field: "source_video_sha256/extraction_config_fingerprint",
+                    reason: "both must be provided together or both omitted".to_string(),
+                });
+            }
+        }
 
         match (&h.detector_model_id, &h.detector_model_sha256) {
             (Some(id), Some(sha)) => {

@@ -9,6 +9,7 @@
 //! `<data_dir>/rubrics/`).
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -79,7 +80,7 @@ pub fn materialize_runtime_files(target_root: &Path) -> Result<()> {
         let dst = training_dir.join(name);
         let unchanged = fs::read(&dst).ok().as_deref() == Some(*bytes);
         if !unchanged {
-            fs::write(&dst, bytes)
+            write_atomic_replace(&dst, bytes)
                 .with_context(|| format!("failed to write training script {}", dst.display()))?;
         }
     }
@@ -92,12 +93,48 @@ pub fn materialize_runtime_files(target_root: &Path) -> Result<()> {
             let dst = wheels_dir.join(name);
             let unchanged = fs::read(&dst).ok().as_deref() == Some(*bytes);
             if !unchanged {
-                fs::write(&dst, bytes)
+                write_atomic_replace(&dst, bytes)
                     .with_context(|| format!("failed to write wheel {}", dst.display()))?;
             }
         }
     }
 
+    Ok(())
+}
+
+/// Writes `bytes` to a unique sibling temp file, syncs it, and atomically replaces `dst`.
+/// Never deletes a valid target first, so concurrent Shared readers always see either the
+/// old complete file or the new complete file, never a torn script.
+fn write_atomic_replace(dst: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dst
+        .parent()
+        .context("runtime file destination has no parent directory")?;
+    let prefix = dst
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("runtime");
+    let (tmp_path, mut tmp_file) = crate::sessions::create_unique_temp_file(parent, prefix)?;
+    let write_result = (|| -> Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(tmp_file);
+    if let Err(e) = crate::sessions::atomic_replace_file(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "failed to atomically replace runtime file {} from {}",
+                dst.display(),
+                tmp_path.display()
+            )
+        });
+    }
     Ok(())
 }
 
@@ -203,6 +240,95 @@ mod tests {
         assert_eq!(fs::read_to_string(&squat_path).unwrap(), custom_rubric);
         assert_ne!(fs::read_to_string(&train_path).unwrap(), "# stale");
         assert_eq!(fs::read_to_string(&venv_marker).unwrap(), "ok");
+        for (name, bytes) in EMBEDDED_TRAINING_FILES {
+            assert_eq!(
+                fs::read(base.join("training").join(name)).unwrap(),
+                *bytes,
+                "materialized training file {name} must be byte-identical"
+            );
+        }
+        for (name, bytes) in EMBEDDED_WHEEL_FILES {
+            assert_eq!(
+                fs::read(base.join("training").join("wheels").join(name)).unwrap(),
+                *bytes,
+                "materialized wheel {name} must be byte-identical"
+            );
+        }
+        assert_no_temp_leftovers(&base.join("training"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn assert_no_temp_leftovers(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !name.starts_with('.') && name != "artifacts" {
+                    assert_no_temp_leftovers(&path);
+                }
+                continue;
+            }
+            assert!(
+                !name.ends_with(".tmp"),
+                "temp file left behind in {}: {name}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_runtime_writes_never_expose_torn_files_to_concurrent_readers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = std::env::temp_dir().join(format!(
+            "motions_embedded_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let training_dir = base.join("training");
+        fs::create_dir_all(&training_dir).unwrap();
+        let target = training_dir.join("probe.py");
+        let payload_a = vec![b'A'; 512 * 1024];
+        let payload_b = vec![b'B'; 512 * 1024];
+        write_atomic_replace(&target, &payload_a).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let target = target.clone();
+            let stop = Arc::clone(&stop);
+            let a = payload_a.clone();
+            let b = payload_b.clone();
+            readers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let bytes = fs::read(&target).expect("read runtime file");
+                    assert!(
+                        bytes == a || bytes == b,
+                        "reader observed torn/partial runtime file (len={})",
+                        bytes.len()
+                    );
+                }
+            }));
+        }
+        for i in 0..120 {
+            let payload = if i % 2 == 0 { &payload_b } else { &payload_a };
+            write_atomic_replace(&target, payload).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().expect("reader thread");
+        }
+        assert_eq!(fs::read(&target).unwrap(), payload_a);
+        assert_no_temp_leftovers(&training_dir);
 
         let _ = fs::remove_dir_all(&base);
     }

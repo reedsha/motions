@@ -2208,6 +2208,7 @@ mod tests {
             rubric: None,
             warnings: Vec::new(),
             card_sha256: "sha_card_1".to_string(),
+            generation_fingerprint: None,
         }
     }
 

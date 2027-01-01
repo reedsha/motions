@@ -5,6 +5,7 @@ pub mod autolabel;
 pub mod autostart;
 pub mod calibration;
 pub mod client;
+pub mod dot_cache;
 pub mod embedded;
 pub mod evidence;
 pub mod guide;
@@ -13,6 +14,8 @@ pub mod lineage;
 pub mod lines;
 pub mod mcp;
 pub mod mcp_install;
+pub mod maintenance;
+pub mod media_store;
 pub mod methods;
 pub mod path_install;
 pub mod profiles;
@@ -66,8 +69,8 @@ pub use rubrics::{
     load_rubrics_from_dir,
 };
 pub use sessions::{
-    CreateSessionRequest, SessionCatalog, SessionGuardError, TrainingSessionRecord,
-    TrainingSessionStatus, TrainingSessionSummary, UpdateSessionRequest,
+    CreateSessionRequest, SessionCatalog, SessionGuardError, StorageMaintenanceMode,
+    TrainingSessionRecord, TrainingSessionStatus, TrainingSessionSummary, UpdateSessionRequest,
 };
 pub use state::{
     AppState, FaultDecider, FaultVerdict, GoldFaultVerdict, GoldReference, LabelSource, LabelStatus,

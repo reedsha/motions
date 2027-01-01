@@ -49,6 +49,7 @@ from dataset import WindowDataset  # noqa: E402
 from export_bundle import (  # noqa: E402
     build_manifest_exercises,
     build_output_spec,
+    copy_pose_model_into_bundle,
     sha256_file,
     write_parity_probe,
 )
@@ -1106,8 +1107,7 @@ def _write_bundle(
         return  # manifest needs a pose model; caller already recorded a warning
 
     pose_dst = bundle_dir / pose_model.name
-    if pose_model.resolve() != pose_dst.resolve():
-        shutil.copy2(pose_model, pose_dst)
+    copy_pose_model_into_bundle(pose_model, pose_dst)
     pose_sha = sha256_file(pose_dst)
 
     reference_exercise_ids: list[str] = []

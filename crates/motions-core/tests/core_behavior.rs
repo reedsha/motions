@@ -97,6 +97,8 @@ fn dot_table_validation_catches_errors() {
         detector_model_sha256: None,
         source_joint_map: None,
         source_landmarks_sha256: None,
+        source_video_sha256: None,
+        extraction_config_fingerprint: None,
     };
     let dt = DotTable {
         header: header.clone(),

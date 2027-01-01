@@ -33,9 +33,8 @@ pub fn format_human(
         | "label autolabel" | "testing extract" | "setup python" | "dots import"
         | "runs combine" => format_job_or_started(value, &c),
         "sessions list" => format_sessions_list(value, &c),
-        "sessions get" | "sessions create" | "sessions update" => {
-            format_session_card(value, &c, command_hint)
-        }
+        "sessions get" | "sessions create" => format_session_card(value, &c, command_hint),
+        "sessions update" => format_session_update(value, &c),
         "sessions context" => format_session_context(value, &c),
         "sessions open" => format_session_open(value, &c),
         "lines list" => format_lines_list(value, &c),
@@ -131,10 +130,61 @@ fn format_error(value: &Value, use_color: bool) -> String {
             lines.push(format!("  - {}", as_cell(err)));
         }
     }
+    if let Some(reason) = value.get("reason_code").and_then(Value::as_str) {
+        lines.push(format!("{} {reason}", c.dim("Reason:")));
+    }
+    if let Some(errs) = value.get("errors").and_then(Value::as_array) {
+        for err in errs {
+            lines.push(format!("  - {}", as_cell(err)));
+        }
+    }
     if let Some(hint) = value.get("hint").and_then(Value::as_str) {
         lines.push(format!("{} {hint}", c.dim("Hint:")));
     }
+    // Guard failures may carry the report on the error document itself or in `details`.
+    let details = value.get("details").filter(|x| x.is_object());
+    let maintenance_report = value
+        .get("maintenance")
+        .or_else(|| details.and_then(|d| d.get("maintenance")))
+        .filter(|x| x.is_object())
+        .or_else(|| {
+            std::iter::once(value)
+                .chain(details)
+                .find(|candidate| looks_like_maintenance_report(candidate))
+        });
+    if let Some(m) = maintenance_report {
+        lines.push(String::new());
+        lines.push(format_maintenance_report(m, &c));
+    }
+    let purge_report = value
+        .get("purge")
+        .or_else(|| details.and_then(|d| d.get("purge")))
+        .filter(|x| x.is_object())
+        .or_else(|| {
+            std::iter::once(value)
+                .chain(details)
+                .find(|candidate| looks_like_purge_report(candidate))
+        });
+    if let Some(p) = purge_report {
+        lines.push(String::new());
+        lines.push(format_purge_report(value, p, &c));
+    }
     lines.join("\n")
+}
+
+fn looks_like_maintenance_report(v: &Value) -> bool {
+    v.is_object()
+        && (v.get("candidates").is_some_and(Value::is_array)
+            || v.get("swept").is_some_and(Value::is_array)
+            || v.get("media_marks").is_some_and(Value::is_array)
+            || v.get("dot_marks").is_some_and(Value::is_array))
+}
+
+fn looks_like_purge_report(v: &Value) -> bool {
+    v.is_object()
+        && (v.get("test_split_locked").is_some()
+            || v.get("purged").is_some()
+            || (v.get("session_id").is_some() && v.get("blockers").is_some()))
 }
 
 fn format_status(v: &Value, c: &Palette) -> String {
@@ -1358,6 +1408,208 @@ fn format_session_card(v: &Value, c: &Palette, hint: &str) -> String {
     out.join("\n")
 }
 
+fn format_session_update(v: &Value, c: &Palette) -> String {
+    let nested = v.get("value").filter(|x| x.is_object());
+    let root = if v.get("maintenance").is_some() || v.get("purge").is_some() {
+        v
+    } else {
+        nested.unwrap_or(v)
+    };
+    if let Some(m) = root.get("maintenance").filter(|x| x.is_object()) {
+        return format_maintenance_report(m, c);
+    }
+    if let Some(p) = root.get("purge").filter(|x| x.is_object()) {
+        return format_purge_report(root, p, c);
+    }
+    format_session_card(v, c, "sessions update")
+}
+
+fn format_blocker_item(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+    let message = v
+        .get("message")
+        .or_else(|| v.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut text = if kind.is_empty() {
+        message.to_string()
+    } else if message.is_empty() {
+        format!("[{kind}]")
+    } else {
+        format!("[{kind}] {message}")
+    };
+    if text.trim().is_empty() {
+        text = compact(v);
+    }
+    let session = v.get("session_id").and_then(Value::as_str);
+    let path = v.get("path").and_then(Value::as_str);
+    if let Some(session) = session.filter(|s| !s.is_empty()) {
+        text.push_str(&format!(" (session={session})"));
+    }
+    if let Some(path) = path.filter(|s| !s.is_empty()) {
+        text.push_str(&format!(" (path={path})"));
+    }
+    text
+}
+
+fn append_report_list(out: &mut Vec<String>, label: &str, items: &[Value], c: &Palette) {
+    if items.is_empty() {
+        return;
+    }
+    out.push(format!("  {} {}", label, items.len()));
+    for item in items.iter().take(10) {
+        out.push(format!("    - {}", format_blocker_item(item)));
+    }
+    if items.len() > 10 {
+        out.push(format!(
+            "    {}",
+            c.dim(&format!("... and {} more", items.len() - 10))
+        ));
+    }
+}
+
+fn format_maintenance_report(m: &Value, c: &Palette) -> String {
+    let dry_run = m.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let applied = m.get("applied").and_then(Value::as_bool).unwrap_or(!dry_run);
+    let heading = if dry_run {
+        "Catalog Maintenance (dry run — no changes applied)"
+    } else if applied {
+        "Catalog Maintenance (applied)"
+    } else {
+        "Catalog Maintenance"
+    };
+    let mut out = vec![c.bold(heading)];
+    out.push(format!(
+        "  Applied:      {}",
+        if applied { c.green("yes") } else { c.yellow("no") }
+    ));
+    let candidates = m
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .or_else(|| m.get("candidate_count").and_then(Value::as_u64).map(|n| n as usize))
+        .unwrap_or(0);
+    let swept = m
+        .get("swept")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .or_else(|| m.get("swept_count").and_then(Value::as_u64).map(|n| n as usize))
+        .unwrap_or(0);
+    out.push(format!("  Candidates:   {candidates} orphan cache file(s)"));
+    out.push(format!("  Swept:        {swept} file(s)"));
+    if let Some(marks) = m.get("media_marks").and_then(Value::as_array) {
+        out.push(format!("  Media marks:  {}", marks.len()));
+    }
+    if let Some(marks) = m.get("dot_marks").and_then(Value::as_array) {
+        out.push(format!("  Dot marks:    {}", marks.len()));
+    }
+    let blockers = m
+        .get("blockers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    append_report_list(&mut out, "Blockers:", blockers, c);
+    let errors = m
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    append_report_list(&mut out, "Errors:", errors, c);
+    if let Some(code) = m.get("reason_code").and_then(Value::as_str) {
+        out.push(format!("  Reason code:  {}", c.amber(code)));
+    }
+    if let Some(q) = m.get("quarantine_dir").and_then(Value::as_str)
+        && !q.is_empty()
+    {
+        out.push(format!("  Quarantine:   {q}"));
+    }
+    let warnings = m
+        .get("warnings")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    append_report_list(&mut out, "Warnings:", warnings, c);
+    out.join("\n")
+}
+
+fn format_purge_report(root: &Value, p: &Value, c: &Palette) -> String {
+    let dry_run = p.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let purged = p
+        .get("purged")
+        .and_then(Value::as_bool)
+        .or_else(|| root.get("purged").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let heading = if dry_run {
+        "Session Purge (dry run — no changes applied)"
+    } else if purged {
+        "Session Purge (purged)"
+    } else {
+        "Session Purge"
+    };
+    let mut out = vec![c.bold(heading)];
+    let session_id = p
+        .get("session_id")
+        .and_then(Value::as_str)
+        .or_else(|| root.get("session_id").and_then(Value::as_str))
+        .unwrap_or("-");
+    let title = p.get("title").and_then(Value::as_str).unwrap_or("");
+    if title.is_empty() {
+        out.push(format!("  Session:      {session_id}"));
+    } else {
+        out.push(format!(
+            "  Session:      {session_id} ({})",
+            truncate(title, 60)
+        ));
+    }
+    if let Some(dir) = p.get("data_dir").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push(format!("  Data dir:     {}", truncate(dir, 60)));
+    }
+    out.push(format!(
+        "  Purged:       {}",
+        if purged { c.green("yes") } else { c.yellow("no") }
+    ));
+    let locked = p
+        .get("test_split_locked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.push(format!(
+        "  Test locked:  {}",
+        if locked { c.amber("yes") } else { c.dim("no") }
+    ));
+    if locked {
+        out.push(format!(
+            "  {}",
+            c.dim("Hint: locked test split present — review blockers and confirm with the exact session ID before applying purge.")
+        ));
+    }
+    let blockers = p
+        .get("blockers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    append_report_list(&mut out, "Blockers:", blockers, c);
+    let errors = p
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    append_report_list(&mut out, "Errors:", errors, c);
+    if let Some(code) = p
+        .get("reason_code")
+        .and_then(Value::as_str)
+        .or_else(|| root.get("reason_code").and_then(Value::as_str))
+    {
+        out.push(format!("  Reason code:  {}", c.amber(code)));
+    }
+    if let Some(q) = p.get("quarantine_path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push(format!("  Quarantine:   {q}"));
+    }
+    out.join("\n")
+}
+
 fn format_session_context(v: &Value, c: &Palette) -> String {
     let mut out = vec![c.bold("Training Session Context")];
     if let Some(ts) = v.get("training_session").filter(|x| x.is_object()) {
@@ -2117,6 +2369,104 @@ mod tests {
             setup_status.contains("motions setup python --cuda cuda"),
             "{setup_status}"
         );
+    }
+
+    #[test]
+    fn formats_session_update_maintenance_and_purge_reports() {
+        let dry = json!({
+            "maintenance": {
+                "dry_run": true,
+                "applied": false,
+                "candidates": [{"path": "a"}, {"path": "b"}],
+                "swept": [],
+                "blockers": [{
+                    "kind": "missing_session_dir",
+                    "message": "registered session data_dir is missing",
+                    "session_id": "session_0002"
+                }],
+                "errors": []
+            }
+        });
+        let text = format_human("sessions update", ExitClass::Success, &dry, false);
+        assert!(text.contains("Catalog Maintenance (dry run"), "{text}");
+        assert!(text.contains("Candidates:   2"), "{text}");
+        assert!(text.contains("Blockers: 1"), "{text}");
+        assert!(text.contains("missing_session_dir"), "{text}");
+        assert!(text.contains("session=session_0002"), "{text}");
+
+        let applied = json!({
+            "maintenance": {
+                "dry_run": false,
+                "applied": true,
+                "candidates": [{"path": "a"}],
+                "swept": ["/tmp/a", "/tmp/b"]
+            }
+        });
+        let text = format_human("sessions update", ExitClass::Success, &applied, false);
+        assert!(text.contains("Catalog Maintenance (applied)"), "{text}");
+        assert!(text.contains("Swept:        2"), "{text}");
+
+        let purge_dry = json!({
+            "purge": {
+                "dry_run": true,
+                "purged": false,
+                "session_id": "session_0002",
+                "title": "Old study",
+                "test_split_locked": true,
+                "blockers": [{"kind": "purge_unreadable_index", "message": "bad index"}],
+                "errors": ["cannot read"],
+                "reason_code": "purge_unreadable_index"
+            }
+        });
+        let text = format_human("sessions update", ExitClass::Success, &purge_dry, false);
+        assert!(text.contains("Session Purge (dry run"), "{text}");
+        assert!(text.contains("Test locked:  yes"), "{text}");
+        assert!(text.contains("purge_unreadable_index"), "{text}");
+        assert!(text.contains("Errors: 1"), "{text}");
+        assert!(text.contains("cannot read"), "{text}");
+
+        let purge_apply = json!({
+            "purged": true,
+            "delete": true,
+            "purge": {"purged": true, "session_id": "session_0002", "title": "Old study"}
+        });
+        let text = format_human("sessions update", ExitClass::Success, &purge_apply, false);
+        assert!(text.contains("Session Purge (purged)"), "{text}");
+        assert!(text.contains("session_0002 (Old study)"), "{text}");
+        assert!(text.contains("Purged:       yes"), "{text}");
+
+        let failure = format_human(
+            "sessions update",
+            ExitClass::ApiError,
+            &json!({
+                "error": "blocked by maintenance guard",
+                "status": 409,
+                "reason_code": "maintenance_blocked",
+                "details": {
+                    "test_split_locked": true,
+                    "session_id": "session_0002",
+                    "blockers": [{"kind": "x", "message": "y"}]
+                }
+            }),
+            false,
+        );
+        assert!(failure.contains("HTTP 409"), "{failure}");
+        assert!(failure.contains("Reason: maintenance_blocked"), "{failure}");
+        assert!(failure.contains("Session Purge"), "{failure}");
+        assert!(failure.contains("Test locked:  yes"), "{failure}");
+
+        // Rename/archive output stays on the normal session card.
+        let renamed = json!({
+            "session": {
+                "session_id": "session_0001",
+                "title": "Renamed",
+                "status": "active"
+            }
+        });
+        let text = format_human("sessions update", ExitClass::Success, &renamed, false);
+        assert!(text.contains("Updated Training Session"), "{text}");
+        assert!(text.contains("Session ID: session_0001"), "{text}");
+        assert!(text.contains("Title:      Renamed"), "{text}");
     }
 
     #[test]

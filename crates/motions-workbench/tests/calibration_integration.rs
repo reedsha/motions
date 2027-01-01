@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use motions_core::{AngleRange, KeyframePhase, PeakLeftRightDiff, RepMetrics, RepSegment, RepSmoothness, Split};
 use motions_workbench::evidence::{CardFiles, NotSureFlags, RepCardMetrics, RepTaskCard, TiledKeyframe};
 use motions_workbench::rubrics::Rubric;
-use motions_workbench::state::{ProjectIndex, VideoEntry, now_ms};
+use motions_workbench::state::{ProjectIndex, StorageOrigin, VideoEntry, now_ms};
 use motions_workbench::{AppState, build_router};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -175,6 +175,7 @@ fn write_video_and_cards(
             rubric: rubric_json,
             warnings: vec![],
             card_sha256: format!("sha_{rep_id}"),
+            generation_fingerprint: None,
         };
         fs::write(dir.join("task.json"), serde_json::to_vec_pretty(&task).unwrap()).unwrap();
         fs::write(
@@ -206,6 +207,8 @@ fn write_video_and_cards(
         camera_view: None,
         reps_proposed: false,
         tags: Vec::new(),
+        source_sha256: None,
+        storage_origin: StorageOrigin::ExternalReference,
     });
     rep_ids
 }

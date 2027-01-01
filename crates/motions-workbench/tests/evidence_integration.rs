@@ -3,6 +3,7 @@
 //! temp project, runs the rep job and endpoints over HTTP, and verifies card
 //! files, dimensions, reference grids, allowlists, and byte-level determinism.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,12 +11,19 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use motions_core::{
-    BoundingBox, CoordinateSpace, DotTable, DotTableFrame, DotTableHeader, Keypoint, SkeletonId,
-    Split,
+    BoundingBox, BuiltinSignalName, CoordinateSpace, DotTable, DotTableFrame, DotTableHeader,
+    ExerciseId, Keypoint, RepFinderConfig, RepSegment, SegmentKind, SignalSpec, SignalStats,
+    SkeletonId, Split, find_reps,
 };
-use motions_inference::write_dot_table;
-use motions_workbench::state::{ModelEntry, VideoEntry};
-use motions_workbench::{AppState, build_router};
+use motions_inference::{read_dot_table, write_dot_table};
+use motions_workbench::evidence::{
+    BuildVideoOptions, CardGenerationFingerprintInputs, EVIDENCE_CACHE_FORMAT_VERSION,
+    EvidenceBuilder, ReferenceGenerationFingerprint, ReferenceVideoFingerprint, RepTaskCard,
+    compute_generation_fingerprint, profile_rubric_content_hash, sha256_file_hex,
+    validate_card_cache_reuse,
+};
+use motions_workbench::state::{ModelEntry, StorageOrigin, VideoEntry};
+use motions_workbench::{AppState, build_router, starter_profile};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -272,6 +280,8 @@ fn make_test_dot_table(video_id: &str, person_id: &str) -> DotTable {
             detector_model_sha256: None,
             source_joint_map: None,
             source_landmarks_sha256: None,
+            source_video_sha256: None,
+            extraction_config_fingerprint: None,
         },
         frames,
     }
@@ -305,6 +315,8 @@ fn video_entry(
         camera_view: Some("side".to_string()),
         reps_proposed: false,
         tags: Vec::new(),
+        source_sha256: None,
+        storage_origin: StorageOrigin::ExternalReference,
     }
 }
 
@@ -667,5 +679,1055 @@ async fn evidence_cards_end_to_end() {
         let _ = fs::remove_dir_all(&work_dir);
     } else {
         eprintln!("kept test dir: {}", work_dir.display());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focused, ffmpeg-free evidence freshness/reuse tests
+// ---------------------------------------------------------------------------
+
+fn test_rep() -> RepSegment {
+    RepSegment {
+        index: 0,
+        start_ms: 1000,
+        peak_ms: 1800,
+        end_ms: 2600,
+        start_frame: 30,
+        peak_frame: 54,
+        end_frame: 78,
+        primary_signal: "mean_knee_deg".to_string(),
+        primary_min_deg: 92.0,
+        primary_max_deg: 171.0,
+    }
+}
+
+fn test_signal() -> SignalSpec {
+    SignalSpec::Builtin {
+        name: BuiltinSignalName::MeanKnee,
+    }
+}
+
+fn test_named_stats() -> BTreeMap<String, SignalStats> {
+    let mut stats = BTreeMap::new();
+    stats.insert(
+        "trunk_sway".to_string(),
+        SignalStats {
+            min: 1.0,
+            max: 5.0,
+            mean: 3.0,
+            std: 1.0,
+            range: 4.0,
+        },
+    );
+    stats
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_for_with_reference(
+    source_video_sha256: &str,
+    dot_table_sha256: &str,
+    segment_kind: SegmentKind,
+    rep: &RepSegment,
+    primary_signal: &SignalSpec,
+    named_signal_stats: &BTreeMap<String, SignalStats>,
+    keyframes: usize,
+    finder: &RepFinderConfig,
+    profile_rubric_sha256: &str,
+    reference: &ReferenceGenerationFingerprint,
+) -> String {
+    let inputs = CardGenerationFingerprintInputs {
+        cache_format_version: EVIDENCE_CACHE_FORMAT_VERSION,
+        video_id: "vid_test",
+        source_video_sha256,
+        dot_table_sha256,
+        exercise_id: "squat",
+        person_id: "p1",
+        camera_view: Some("side"),
+        dataset: Some("unit_dataset"),
+        licence: Some("CC-BY-4.0"),
+        width: 320,
+        height: 240,
+        segment_kind,
+        rep,
+        primary_signal,
+        named_signal_stats,
+        keyframes,
+        finder,
+        profile_rubric_sha256,
+        reference,
+    };
+    compute_generation_fingerprint(&inputs).expect("compute generation fingerprint")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_for(
+    source_video_sha256: &str,
+    dot_table_sha256: &str,
+    segment_kind: SegmentKind,
+    rep: &RepSegment,
+    primary_signal: &SignalSpec,
+    named_signal_stats: &BTreeMap<String, SignalStats>,
+    keyframes: usize,
+    finder: &RepFinderConfig,
+    profile_rubric_sha256: &str,
+) -> String {
+    fingerprint_for_with_reference(
+        source_video_sha256,
+        dot_table_sha256,
+        segment_kind,
+        rep,
+        primary_signal,
+        named_signal_stats,
+        keyframes,
+        finder,
+        profile_rubric_sha256,
+        &ReferenceGenerationFingerprint::default(),
+    )
+}
+
+fn base_fingerprint() -> String {
+    let rep = test_rep();
+    let signal = test_signal();
+    let stats = test_named_stats();
+    let finder = RepFinderConfig::default();
+    let profile_hash = profile_rubric_content_hash(None, None, None).unwrap();
+    fingerprint_for(
+        &"a".repeat(64),
+        &"b".repeat(64),
+        SegmentKind::Cycle,
+        &rep,
+        &signal,
+        &stats,
+        9,
+        &finder,
+        &profile_hash,
+    )
+}
+
+fn temp_card_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "motions_evidence_reuse_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp card dir");
+    dir
+}
+
+fn write_card_files(
+    dir: &Path,
+    fingerprint: Option<&str>,
+    include_clip: bool,
+    include_reference: bool,
+) -> String {
+    let grid = b"\x89PNG\r\n\x1a\nfake-grid".to_vec();
+    let chart = b"\x89PNG\r\n\x1a\nfake-chart".to_vec();
+    let metrics = b"{\"rep\":{\"index\":0}}\n".to_vec();
+    fs::write(dir.join("grid.png"), &grid).unwrap();
+    fs::write(dir.join("chart.png"), &chart).unwrap();
+    fs::write(dir.join("metrics.json"), &metrics).unwrap();
+    let mut h = Sha256::new();
+    h.update(&grid);
+    h.update(&chart);
+    h.update(&metrics);
+    let card_sha256 = format!("{:x}", h.finalize());
+
+    if include_clip {
+        fs::write(dir.join("clip.mp4"), b"fake-mp4-bytes").unwrap();
+    }
+    if include_reference {
+        fs::write(dir.join("reference.png"), b"\x89PNG\r\n\x1a\nfake-ref").unwrap();
+    }
+
+    let mut task = json!({
+        "task_version": 1,
+        "rep_id": "vid_test_r0",
+        "video_id": "vid_test",
+        "exercise_id": "squat",
+        "segment_kind": "cycle",
+        "person_id": "p1",
+        "split": "train",
+        "camera_view": "side",
+        "dataset": "unit_dataset",
+        "licence": "CC-BY-4.0",
+        "rep": serde_json::to_value(test_rep()).unwrap(),
+        "files": {
+            "grid": "grid.png",
+            "chart": "chart.png",
+            "metrics": "metrics.json",
+            "clip": include_clip.then_some("clip.mp4"),
+            "reference": include_reference.then_some("reference.png"),
+        },
+        "not_sure": {
+            "low_confidence_fraction": 0.0,
+            "reasons": [],
+        },
+        "rubric": null,
+        "warnings": [],
+        "card_sha256": card_sha256,
+    });
+    if let Some(fp) = fingerprint {
+        task["generation_fingerprint"] = json!(fp);
+    }
+    fs::write(
+        dir.join("task.json"),
+        serde_json::to_vec_pretty(&task).unwrap(),
+    )
+    .unwrap();
+    card_sha256
+}
+
+#[test]
+fn unchanged_card_reuses_and_fingerprint_is_deterministic() {
+    let fp1 = base_fingerprint();
+    let fp2 = base_fingerprint();
+    assert_eq!(fp1, fp2, "same inputs must produce identical fingerprints");
+
+    let dir = temp_card_dir("unchanged");
+    write_card_files(&dir, Some(&fp1), true, true);
+    let card = validate_card_cache_reuse(&dir, &fp1).expect("unchanged card should be reusable");
+    assert_eq!(card.generation_fingerprint.as_deref(), Some(fp1.as_str()));
+    assert_eq!(card.files.clip.as_deref(), Some("clip.mp4"));
+    assert_eq!(card.files.reference.as_deref(), Some("reference.png"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn source_dot_config_profile_and_signal_changes_alter_fingerprint_and_reject_reuse() {
+    let base_fp = base_fingerprint();
+    let rep = test_rep();
+    let signal = test_signal();
+    let stats = test_named_stats();
+    let finder = RepFinderConfig::default();
+    let profile_hash = profile_rubric_content_hash(None, None, None).unwrap();
+
+    // Source video bytes change.
+    let changed_source = fingerprint_for(
+        &"c".repeat(64),
+        &"b".repeat(64),
+        SegmentKind::Cycle,
+        &rep,
+        &signal,
+        &stats,
+        9,
+        &finder,
+        &profile_hash,
+    );
+    assert_ne!(base_fp, changed_source);
+
+    // Dot table bytes change.
+    let changed_dot = fingerprint_for(
+        &"a".repeat(64),
+        &"d".repeat(64),
+        SegmentKind::Cycle,
+        &rep,
+        &signal,
+        &stats,
+        9,
+        &finder,
+        &profile_hash,
+    );
+    assert_ne!(base_fp, changed_dot);
+
+    // Rep boundaries/kind change.
+    let mut changed_rep = rep.clone();
+    changed_rep.end_ms += 40;
+    assert_ne!(
+        base_fp,
+        fingerprint_for(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Cycle,
+            &changed_rep,
+            &signal,
+            &stats,
+            9,
+            &finder,
+            &profile_hash,
+        )
+    );
+    assert_ne!(
+        base_fp,
+        fingerprint_for(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Hold,
+            &rep,
+            &signal,
+            &stats,
+            9,
+            &finder,
+            &profile_hash,
+        )
+    );
+
+    // Primary signal input changes.
+    let changed_signal = SignalSpec::Builtin {
+        name: BuiltinSignalName::MeanHip,
+    };
+    assert_ne!(
+        base_fp,
+        fingerprint_for(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Cycle,
+            &rep,
+            &changed_signal,
+            &stats,
+            9,
+            &finder,
+            &profile_hash,
+        )
+    );
+
+    // Named-signal stats change.
+    let mut changed_stats = stats.clone();
+    changed_stats
+        .get_mut("trunk_sway")
+        .unwrap()
+        .max = 6.0;
+    assert_ne!(
+        base_fp,
+        fingerprint_for(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Cycle,
+            &rep,
+            &signal,
+            &changed_stats,
+            9,
+            &finder,
+            &profile_hash,
+        )
+    );
+
+    // Keyframe count / finder options change.
+    assert_ne!(
+        base_fp,
+        fingerprint_for(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Cycle,
+            &rep,
+            &signal,
+            &stats,
+            8,
+            &finder,
+            &profile_hash,
+        )
+    );
+    let mut changed_finder = finder.clone();
+    changed_finder.smoothing_window = 7;
+    assert_ne!(
+        base_fp,
+        fingerprint_for(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Cycle,
+            &rep,
+            &signal,
+            &stats,
+            9,
+            &changed_finder,
+            &profile_hash,
+        )
+    );
+
+    // Linked profile/rubric content changes.
+    let starter = starter_profile("squat", None).expect("starter squat profile");
+    let mut changed_profile = starter.clone();
+    changed_profile.title = "Changed title".to_string();
+    let starter_hash =
+        profile_rubric_content_hash(Some(&starter), None, None).unwrap();
+    let changed_profile_hash =
+        profile_rubric_content_hash(Some(&changed_profile), None, None).unwrap();
+    let error_profile_hash =
+        profile_rubric_content_hash(None, None, Some("profile load failed")).unwrap();
+    assert_ne!(profile_hash, starter_hash);
+    assert_ne!(starter_hash, changed_profile_hash);
+    assert_ne!(profile_hash, error_profile_hash);
+    assert_ne!(
+        base_fp,
+        fingerprint_for(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Cycle,
+            &rep,
+            &signal,
+            &stats,
+            9,
+            &finder,
+            &changed_profile_hash,
+        )
+    );
+
+    // A card provenanced with the old fingerprint is rejected when current
+    // inputs changed, so the builder regenerates it honestly.
+    let dir = temp_card_dir("changed");
+    write_card_files(&dir, Some(&base_fp), false, false);
+    let err = validate_card_cache_reuse(&dir, &changed_source)
+        .expect_err("changed source fingerprint must reject reuse");
+    assert!(err.contains("changed"), "unexpected error: {err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_and_incomplete_cards_are_readable_but_refreshed() {
+    let fp = base_fingerprint();
+
+    // Legacy card without generation_fingerprint remains deserializable.
+    let legacy_dir = temp_card_dir("legacy");
+    write_card_files(&legacy_dir, None, false, false);
+    let legacy_raw = fs::read(legacy_dir.join("task.json")).unwrap();
+    let legacy: RepTaskCard = serde_json::from_slice(&legacy_raw).expect("legacy card readable");
+    assert!(legacy.generation_fingerprint.is_none());
+    let err = validate_card_cache_reuse(&legacy_dir, &fp)
+        .expect_err("legacy/unprovenanced card must be refreshed");
+    assert!(err.contains("legacy") || err.contains("missing generation_fingerprint"), "{err}");
+    let _ = fs::remove_dir_all(&legacy_dir);
+
+    // Missing required files, corrupt PNG/JSON/hash, and missing referenced
+    // optional files all reject reuse.
+    let dir = temp_card_dir("invalid");
+    write_card_files(&dir, Some(&fp), false, false);
+    validate_card_cache_reuse(&dir, &fp).expect("baseline card valid");
+
+    fs::remove_file(dir.join("grid.png")).unwrap();
+    assert!(validate_card_cache_reuse(&dir, &fp).is_err());
+    write_card_files(&dir, Some(&fp), false, false);
+
+    fs::write(dir.join("chart.png"), b"not-a-png").unwrap();
+    assert!(validate_card_cache_reuse(&dir, &fp).is_err());
+    write_card_files(&dir, Some(&fp), false, false);
+
+    fs::write(dir.join("metrics.json"), b"not json").unwrap();
+    assert!(validate_card_cache_reuse(&dir, &fp).is_err());
+    write_card_files(&dir, Some(&fp), false, false);
+
+    fs::write(dir.join("grid.png"), b"\x89PNG\r\n\x1a\ntampered").unwrap();
+    assert!(validate_card_cache_reuse(&dir, &fp).is_err());
+    write_card_files(&dir, Some(&fp), false, false);
+
+    // Card references clip/reference but files are absent -> refresh.
+    write_card_files(&dir, Some(&fp), false, false);
+    let task_path = dir.join("task.json");
+    let mut task: Value = serde_json::from_slice(&fs::read(&task_path).unwrap()).unwrap();
+    task["files"]["clip"] = json!("clip.mp4");
+    fs::write(&task_path, serde_json::to_vec_pretty(&task).unwrap()).unwrap();
+    assert!(validate_card_cache_reuse(&dir, &fp).is_err());
+    write_card_files(&dir, Some(&fp), false, true);
+    let mut task: Value = serde_json::from_slice(&fs::read(&task_path).unwrap()).unwrap();
+    task["files"]["reference"] = json!("reference.png");
+    fs::write(&task_path, serde_json::to_vec_pretty(&task).unwrap()).unwrap();
+    validate_card_cache_reuse(&dir, &fp).expect("reference file present");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reference_fingerprint_changes_only_with_reference_content() {
+    let rep = test_rep();
+    let signal = test_signal();
+    let stats = test_named_stats();
+    let finder = RepFinderConfig::default();
+    let profile_hash = profile_rubric_content_hash(None, None, None).unwrap();
+
+    let reference_digest = |source: &str, dots: &str| ReferenceGenerationFingerprint {
+        grid_video: Some(ReferenceVideoFingerprint {
+            video_id: "vid_ref".to_string(),
+            source_video_sha256: source.to_string(),
+            dot_table_sha256: dots.to_string(),
+            width: 320,
+            height: 240,
+            camera_view: Some("side".to_string()),
+        }),
+        profile_videos: Vec::new(),
+    };
+
+    let fp = |reference: &ReferenceGenerationFingerprint| {
+        fingerprint_for_with_reference(
+            &"a".repeat(64),
+            &"b".repeat(64),
+            SegmentKind::Cycle,
+            &rep,
+            &signal,
+            &stats,
+            9,
+            &finder,
+            &profile_hash,
+            reference,
+        )
+    };
+
+    let base = reference_digest(&"1".repeat(64), &"2".repeat(64));
+    assert_eq!(fp(&base), fp(&base), "same reference inputs are deterministic");
+    assert_ne!(
+        fp(&base),
+        fp(&reference_digest(&"3".repeat(64), &"2".repeat(64))),
+        "changed reference video must change fingerprint"
+    );
+    assert_ne!(
+        fp(&base),
+        fp(&reference_digest(&"1".repeat(64), &"4".repeat(64))),
+        "changed reference dot table must change fingerprint"
+    );
+    assert_ne!(
+        fp(&base),
+        fp(&ReferenceGenerationFingerprint::default()),
+        "adding/removing selected reference must change fingerprint"
+    );
+}
+
+fn make_test_video(path: &Path, source: &str) {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+            "-t",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(path)
+        .status()
+        .expect("run ffmpeg to create test video");
+    assert!(status.success(), "ffmpeg failed creating {}", path.display());
+}
+
+#[test]
+fn reference_provenance_rebuilds_cards_on_content_change_and_ignores_unrelated_changes() {
+    let root = repo_root();
+    let work_dir = std::env::temp_dir().join(format!(
+        "motions_evidence_reference_fp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(work_dir.join("dots")).expect("create dots dir");
+
+    let subj_mp4 = work_dir.join("subject.mp4");
+    let ref_mp4 = work_dir.join("reference.mp4");
+    make_test_video(&subj_mp4, "testsrc=size=320x240:rate=30");
+    make_test_video(&ref_mp4, "testsrc=size=320x240:rate=30");
+
+    let subj_dots = work_dir.join("dots/subj_dots.json");
+    let ref_dots = work_dir.join("dots/ref_dots.json");
+    write_dot_table(&subj_dots, &make_test_dot_table("vid_subject", "p_subj"))
+        .expect("write subject dots");
+    write_dot_table(&ref_dots, &make_test_dot_table("vid_ref", "p_ref"))
+        .expect("write reference dots");
+
+    let data_dir = work_dir.join("data");
+    let subject = video_entry(
+        "vid_subject",
+        &subj_mp4,
+        "p_subj",
+        Split::Train,
+        false,
+        Some(&subj_dots),
+    );
+    let reference = video_entry(
+        "vid_ref",
+        &ref_mp4,
+        "p_ref",
+        Split::Test,
+        true,
+        Some(&ref_dots),
+    );
+    let all_videos = vec![subject.clone(), reference.clone()];
+
+    let signal = SignalSpec::Builtin {
+        name: BuiltinSignalName::MeanKnee,
+    };
+    let finder = RepFinderConfig::default();
+    let subj_table = read_dot_table(&subj_dots).expect("read subject dots");
+    let rep = find_reps(&subj_table, ExerciseId::Squat, &finder)
+        .into_iter()
+        .next()
+        .expect("at least one subject rep");
+
+    let build = |videos: &[VideoEntry]| {
+        let mut builder = EvidenceBuilder::new(
+            data_dir.clone(),
+            BuildVideoOptions {
+                keyframes: 5,
+                overwrite: false,
+                finder: RepFinderConfig::default(),
+            },
+        )
+        .with_repo_root(root.clone());
+        builder
+            .build_for_video_with_segments(
+                &subject,
+                videos,
+                "squat",
+                &signal,
+                SegmentKind::Cycle,
+                std::slice::from_ref(&rep),
+                &BTreeMap::new(),
+            )
+            .expect("build subject card")
+    };
+
+    let first = build(&all_videos);
+    assert_eq!((first.cards_built, first.cards_skipped), (1, 0));
+    let card_dir = data_dir
+        .join("label_tasks")
+        .join(format!("{}_r{}", subject.video_id, rep.index));
+    assert!(card_dir.join("reference.png").is_file());
+    let task_first = fs::read(card_dir.join("task.json")).expect("read task.json");
+    let fp_first = serde_json::from_slice::<Value>(&task_first).unwrap()
+        ["generation_fingerprint"]
+        .as_str()
+        .expect("stored fingerprint")
+        .to_string();
+
+    // Unchanged references reuse the existing card byte-for-byte.
+    let unchanged = build(&all_videos);
+    assert_eq!((unchanged.cards_built, unchanged.cards_skipped), (0, 1));
+    assert_eq!(
+        fs::read(card_dir.join("task.json")).unwrap(),
+        task_first,
+        "unchanged references must reuse task.json"
+    );
+
+    // Split-only metadata changes on the reference must not invalidate the card.
+    let mut split_changed = all_videos.clone();
+    split_changed[1].split = Split::Val;
+    let split_only = build(&split_changed);
+    assert_eq!((split_only.cards_built, split_only.cards_skipped), (0, 1));
+    assert_eq!(
+        fs::read(card_dir.join("task.json")).unwrap(),
+        task_first,
+        "reference split-only change must not regenerate"
+    );
+
+    // Unrelated references (different exercise or not selected) must not churn.
+    let extra_mp4 = work_dir.join("extra_reference.mp4");
+    fs::copy(&ref_mp4, &extra_mp4).unwrap();
+    let late_dots = work_dir.join("dots/late_dots.json");
+    write_dot_table(&late_dots, &make_test_dot_table("vid_zzz_late", "p_late"))
+        .expect("write late ref dots");
+    let other_dots = work_dir.join("dots/other_dots.json");
+    write_dot_table(
+        &other_dots,
+        &make_test_dot_table("vid_zzz_other", "p_other"),
+    )
+    .expect("write other exercise dots");
+    let late_reference = video_entry(
+        "vid_zzz_late",
+        &extra_mp4,
+        "p_late",
+        Split::Test,
+        true,
+        Some(&late_dots),
+    );
+    let mut other_exercise_reference = video_entry(
+        "vid_zzz_other",
+        &extra_mp4,
+        "p_other",
+        Split::Test,
+        true,
+        Some(&other_dots),
+    );
+    other_exercise_reference.exercise_id = "glute_bridge".to_string();
+    let mut with_unrelated = all_videos.clone();
+    with_unrelated.push(late_reference);
+    with_unrelated.push(other_exercise_reference);
+    let unrelated = build(&with_unrelated);
+    assert_eq!((unrelated.cards_built, unrelated.cards_skipped), (0, 1));
+    assert_eq!(
+        fs::read(card_dir.join("task.json")).unwrap(),
+        task_first,
+        "unselected/unrelated references must not regenerate"
+    );
+
+    // Changed reference dot table invalidates and regenerates when overwrite=false.
+    let mut changed_table = make_test_dot_table("vid_ref", "p_ref");
+    changed_table.header.pose_model_version = "1.0.1-changed".to_string();
+    changed_table.frames[0].keypoints[0].score = 0.5;
+    write_dot_table(&ref_dots, &changed_table).unwrap();
+    let dots_changed = build(&all_videos);
+    assert_eq!((dots_changed.cards_built, dots_changed.cards_skipped), (1, 0));
+    let task_after_dots = fs::read(card_dir.join("task.json")).unwrap();
+    assert_ne!(task_after_dots, task_first);
+    let fp_after_dots = serde_json::from_slice::<Value>(&task_after_dots).unwrap()
+        ["generation_fingerprint"]
+        .as_str()
+        .expect("stored fingerprint after dots change")
+        .to_string();
+    assert_ne!(fp_after_dots, fp_first);
+
+    // Changed reference video bytes invalidate and regenerate when overwrite=false.
+    let alt_ref_mp4 = work_dir.join("reference_alt.mp4");
+    make_test_video(&alt_ref_mp4, "testsrc2=size=320x240:rate=30");
+    fs::copy(&alt_ref_mp4, &ref_mp4).unwrap();
+    let video_changed = build(&all_videos);
+    assert_eq!((video_changed.cards_built, video_changed.cards_skipped), (1, 0));
+    let task_after_video = fs::read(card_dir.join("task.json")).unwrap();
+    assert_ne!(task_after_video, task_after_dots);
+    let fp_after_video = serde_json::from_slice::<Value>(&task_after_video).unwrap()
+        ["generation_fingerprint"]
+        .as_str()
+        .expect("stored fingerprint after video change")
+        .to_string();
+    assert_ne!(fp_after_video, fp_after_dots);
+
+    if std::env::var("MOTIONS_KEEP_TEST_DIR").as_deref() != Ok("1") {
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+}
+
+fn dot_table_canonical_hash(table: &DotTable) -> String {
+    let bytes = serde_json::to_vec(table).expect("serialize dot table for canonical hash");
+    let mut hasher = Sha256::new();
+    hasher.update(b"motions-evidence-dot-table-v1\n");
+    hasher.update(&bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn temp_test_work_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "motions_evidence_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test work dir");
+    dir
+}
+
+fn stored_fingerprint(card_dir: &Path) -> String {
+    serde_json::from_slice::<Value>(&fs::read(card_dir.join("task.json")).unwrap())
+        .unwrap()["generation_fingerprint"]
+        .as_str()
+        .expect("stored generation_fingerprint")
+        .to_string()
+}
+
+#[test]
+fn dot_table_fingerprint_uses_parameter_content_not_video_path() {
+    let root = repo_root();
+    let work_dir = temp_test_work_dir("divergent_dot_table");
+    let dots_dir = work_dir.join("dots");
+    fs::create_dir_all(&dots_dir).unwrap();
+    let subj_mp4 = work_dir.join("subject.mp4");
+    make_test_video(&subj_mp4, "testsrc=size=320x240:rate=30");
+
+    let param_table = make_test_dot_table("vid_subject", "p_subj");
+    let path_table = make_test_dot_table("vid_subject", "p_from_path");
+    let param_dots = dots_dir.join("param_dots.json");
+    let path_dots = dots_dir.join("path_dots.json");
+    write_dot_table(&param_dots, &param_table).unwrap();
+    write_dot_table(&path_dots, &path_table).unwrap();
+    assert_ne!(
+        dot_table_canonical_hash(&param_table),
+        sha256_file_hex(&path_dots).unwrap(),
+        "test fixture must make parameter and path content diverge"
+    );
+
+    let data_dir = work_dir.join("data");
+    let subject = video_entry(
+        "vid_subject",
+        &subj_mp4,
+        "p_subj",
+        Split::Train,
+        false,
+        Some(&path_dots),
+    );
+    let rep = test_rep();
+    let signal = test_signal();
+    let finder = RepFinderConfig::default();
+    let keyframes = 5usize;
+
+    // Resolve profile/rubric exactly like the builder does for the expected digest.
+    let (profile, rubric) =
+        match motions_workbench::profiles::load_profile_layered(&data_dir, &root, "squat") {
+            Ok(Some((profile, _source))) => {
+                let rubric = profile.to_rubric();
+                (Some(profile), Some(rubric))
+            }
+            Ok(None) => (
+                None,
+                motions_workbench::rubrics::load_rubric(&root.join("rubrics"), "squat").unwrap(),
+            ),
+            Err(err) => panic!("load profile failed: {err}"),
+        };
+    let profile_hash =
+        profile_rubric_content_hash(profile.as_ref(), rubric.as_ref(), None).unwrap();
+    let source_hash = sha256_file_hex(&subj_mp4).unwrap();
+    let param_dot_hash = dot_table_canonical_hash(&param_table);
+    let empty_stats = BTreeMap::new();
+    let expected = compute_generation_fingerprint(&CardGenerationFingerprintInputs {
+        cache_format_version: EVIDENCE_CACHE_FORMAT_VERSION,
+        video_id: &subject.video_id,
+        source_video_sha256: &source_hash,
+        dot_table_sha256: &param_dot_hash,
+        exercise_id: "squat",
+        person_id: &subject.person_id,
+        camera_view: subject.camera_view.as_deref(),
+        dataset: subject.dataset.as_deref(),
+        licence: subject.licence.as_deref(),
+        width: subject.width,
+        height: subject.height,
+        segment_kind: SegmentKind::Cycle,
+        rep: &rep,
+        primary_signal: &signal,
+        named_signal_stats: &empty_stats,
+        keyframes,
+        finder: &finder,
+        profile_rubric_sha256: &profile_hash,
+        reference: &ReferenceGenerationFingerprint::default(),
+    })
+    .unwrap();
+
+    let mut builder = EvidenceBuilder::new(
+        data_dir.clone(),
+        BuildVideoOptions {
+            keyframes,
+            overwrite: false,
+            finder: RepFinderConfig::default(),
+        },
+    )
+    .with_repo_root(root.clone());
+    let card_dir = data_dir.join("label_tasks/vid_subject_r0");
+    let card = builder
+        .build_rep_task_card(
+            &subject,
+            ExerciseId::Squat,
+            &param_table,
+            &rep,
+            &card_dir,
+            &[],
+        )
+        .expect("build direct card from parameter table");
+    assert_eq!(
+        card.generation_fingerprint.as_deref(),
+        Some(expected.as_str()),
+        "fingerprint must hash the in-memory table parameter, never video.dot_table_path"
+    );
+    assert_eq!(stored_fingerprint(&card_dir), expected);
+
+    // Pointing video.dot_table_path elsewhere (or nowhere) does not change the
+    // fingerprint while the rendered table parameter stays the same.
+    let mut no_path_subject = subject.clone();
+    no_path_subject.dot_table_path = None;
+    let no_path_dir = data_dir.join("label_tasks/vid_subject_r1");
+    let mut builder = EvidenceBuilder::new(
+        data_dir.clone(),
+        BuildVideoOptions {
+            keyframes,
+            overwrite: false,
+            finder: RepFinderConfig::default(),
+        },
+    )
+    .with_repo_root(root);
+    builder
+        .build_rep_task_card(
+            &no_path_subject,
+            ExerciseId::Squat,
+            &param_table,
+            &rep,
+            &no_path_dir,
+            &[],
+        )
+        .expect("build direct card without dot path");
+    assert_eq!(stored_fingerprint(&no_path_dir), expected);
+
+    if std::env::var("MOTIONS_KEEP_TEST_DIR").as_deref() != Ok("1") {
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+}
+
+#[test]
+fn broken_reference_dots_warn_and_rebuild_when_reference_becomes_available() {
+    let root = repo_root();
+    let work_dir = temp_test_work_dir("broken_reference");
+    let dots_dir = work_dir.join("dots");
+    fs::create_dir_all(&dots_dir).unwrap();
+
+    let subj_mp4 = work_dir.join("subject.mp4");
+    let ref_mp4 = work_dir.join("reference.mp4");
+    make_test_video(&subj_mp4, "testsrc=size=320x240:rate=30");
+    make_test_video(&ref_mp4, "testsrc=size=320x240:rate=30");
+
+    let subj_dots = dots_dir.join("subj_dots.json");
+    let ref_dots = dots_dir.join("ref_dots.json");
+    write_dot_table(&subj_dots, &make_test_dot_table("vid_subject", "p_subj"))
+        .expect("write subject dots");
+    write_dot_table(&ref_dots, &make_test_dot_table("vid_ref", "p_ref"))
+        .expect("write reference dots");
+
+    let data_dir = work_dir.join("data");
+    let subject = video_entry(
+        "vid_subject",
+        &subj_mp4,
+        "p_subj",
+        Split::Train,
+        false,
+        Some(&subj_dots),
+    );
+    let reference = video_entry(
+        "vid_ref",
+        &ref_mp4,
+        "p_ref",
+        Split::Test,
+        true,
+        Some(&ref_dots),
+    );
+    let all_videos = vec![subject.clone(), reference.clone()];
+
+    let signal = SignalSpec::Builtin {
+        name: BuiltinSignalName::MeanKnee,
+    };
+    let finder = RepFinderConfig::default();
+    let subj_table = read_dot_table(&subj_dots).expect("read subject dots");
+    let rep = find_reps(&subj_table, ExerciseId::Squat, &finder)
+        .into_iter()
+        .next()
+        .expect("at least one subject rep");
+
+    let build = |videos: &[VideoEntry]| {
+        let mut builder = EvidenceBuilder::new(
+            data_dir.clone(),
+            BuildVideoOptions {
+                keyframes: 5,
+                overwrite: false,
+                finder: RepFinderConfig::default(),
+            },
+        )
+        .with_repo_root(root.clone());
+        builder
+            .build_for_video_with_segments(
+                &subject,
+                videos,
+                "squat",
+                &signal,
+                SegmentKind::Cycle,
+                std::slice::from_ref(&rep),
+                &BTreeMap::new(),
+            )
+            .expect("subject card must still build when reference is broken")
+    };
+
+    let card_dir = data_dir
+        .join("label_tasks")
+        .join(format!("{}_r{}", subject.video_id, rep.index));
+
+    // Valid reference baseline.
+    let baseline = build(&all_videos);
+    assert_eq!((baseline.cards_built, baseline.cards_skipped), (1, 0));
+    assert!(card_dir.join("reference.png").is_file());
+    let fp_valid = stored_fingerprint(&card_dir);
+
+    // Corrupt/unreadable reference dots warn but do not fail the subject card.
+    fs::write(&ref_dots, b"{ not valid dot table json").unwrap();
+    let corrupt = build(&all_videos);
+    assert_eq!((corrupt.cards_built, corrupt.cards_skipped), (1, 0));
+    assert!(
+        corrupt
+            .warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("reference")),
+        "expected reference warning, got {:?}",
+        corrupt.warnings
+    );
+    assert!(!card_dir.join("reference.png").exists());
+    let fp_corrupt = stored_fingerprint(&card_dir);
+    assert_ne!(fp_corrupt, fp_valid);
+
+    // Same broken content stays deterministic and reuses the card.
+    let corrupt_again = build(&all_videos);
+    assert_eq!(
+        (corrupt_again.cards_built, corrupt_again.cards_skipped),
+        (0, 1)
+    );
+
+    // Restoring valid reference content rebuilds back to the original fingerprint.
+    write_dot_table(&ref_dots, &make_test_dot_table("vid_ref", "p_ref")).unwrap();
+    let restored = build(&all_videos);
+    assert_eq!((restored.cards_built, restored.cards_skipped), (1, 0));
+    assert!(card_dir.join("reference.png").is_file());
+    assert_eq!(stored_fingerprint(&card_dir), fp_valid);
+
+    // Permission-unreadable reference dots (existing file, open fails) become a
+    // deterministic unavailable marker and later recover naturally.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |path: &Path, mode: u32| {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(mode);
+            fs::set_permissions(path, perms).unwrap();
+        };
+
+        set_mode(&ref_dots, 0o000);
+        let unreadable = build(&all_videos);
+        set_mode(&ref_dots, 0o644);
+        assert_eq!((unreadable.cards_built, unreadable.cards_skipped), (1, 0));
+        assert!(
+            unreadable
+                .warnings
+                .iter()
+                .any(|w| w.to_lowercase().contains("reference")),
+            "expected reference warning, got {:?}",
+            unreadable.warnings
+        );
+        assert!(!card_dir.join("reference.png").exists());
+        let fp_unreadable = stored_fingerprint(&card_dir);
+        assert_ne!(fp_unreadable, fp_valid);
+
+        set_mode(&ref_dots, 0o000);
+        let unreadable_again = build(&all_videos);
+        set_mode(&ref_dots, 0o644);
+        assert_eq!(
+            (unreadable_again.cards_built, unreadable_again.cards_skipped),
+            (0, 1),
+            "unavailable-reference marker must be deterministic"
+        );
+
+        let readable_again = build(&all_videos);
+        assert_eq!(
+            (readable_again.cards_built, readable_again.cards_skipped),
+            (1, 0)
+        );
+        assert!(card_dir.join("reference.png").is_file());
+        assert_eq!(stored_fingerprint(&card_dir), fp_valid);
+    }
+
+    // Missing reference dot file is excluded while unavailable, then selected
+    // and rendered once it appears, changing the fingerprint naturally.
+    let missing_dots = dots_dir.join("missing_ref_dots.json");
+    let mut missing_ref_videos = all_videos.clone();
+    missing_ref_videos[1].dot_table_path = Some(missing_dots.display().to_string());
+    let missing = build(&missing_ref_videos);
+    assert_eq!((missing.cards_built, missing.cards_skipped), (1, 0));
+    assert!(!card_dir.join("reference.png").exists());
+    let fp_missing = stored_fingerprint(&card_dir);
+    assert_ne!(fp_missing, fp_valid);
+
+    write_dot_table(&missing_dots, &make_test_dot_table("vid_ref", "p_ref")).unwrap();
+    let appeared = build(&missing_ref_videos);
+    assert_eq!((appeared.cards_built, appeared.cards_skipped), (1, 0));
+    assert!(card_dir.join("reference.png").is_file());
+    assert_eq!(stored_fingerprint(&card_dir), fp_valid);
+
+    if std::env::var("MOTIONS_KEEP_TEST_DIR").as_deref() != Ok("1") {
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

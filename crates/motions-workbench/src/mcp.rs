@@ -635,13 +635,16 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_rw(
             "training_sessions_update",
-            "Rename, archive/unarchive, or annotate a Training session via PATCH /api/training-sessions/{session_id}.",
+            "Rename, archive/unarchive, or annotate a Training session via PATCH /api/training-sessions/{session_id}. The same PATCH also exposes guarded storage actions: `purge` (`\"dry_run\"` or `\"apply\"`) permanently deletes one session and its data, and `maintenance` (`\"dry_run\"` or `\"apply\"`) runs catalog-wide GC of shared media and dot-cache stores (the session_id in the URL only locates the workbench; the shared immutable model store is excluded). Always run the matching `dry_run` first. PURGE is only for archived sessions, requires `purge=\"apply\"` together with `purge_confirm=\"<session_id>\"`, and is never allowed for the connected session, the catalog root/default session, or while the target session engine is running. Never combine `purge` and `maintenance`, and never combine either with `title`, `status`, or `notes`.",
             schema(
                 json!({
                     "session_id": prop_str("Training session ID (e.g. session_0001)"),
                     "title": prop_str("Optional new session title"),
                     "status": { "type": "string", "enum": ["active", "archived"], "description": "Optional lifecycle status: 'active' or 'archived'" },
-                    "notes": prop_str("Optional session notes (full replacement when provided)")
+                    "notes": prop_str("Optional session notes (full replacement when provided)"),
+                    "purge": { "type": "string", "enum": ["dry_run", "apply"], "description": "Optional session purge action: 'dry_run' first to inspect plan/blockers, or 'apply' to permanently purge an archived session (requires purge_confirm=<session_id>; never connected/root/target engine running). Cannot combine with maintenance or title/status/notes" },
+                    "purge_confirm": prop_str("Optional confirmation for purge='apply'; must exactly equal session_id"),
+                    "maintenance": { "type": "string", "enum": ["dry_run", "apply"], "description": "Optional catalog-wide storage maintenance action: 'dry_run' first to inspect shared media/dot-cache GC candidates, or 'apply' to sweep them (session_id only locates the workbench URL; shared model store excluded). Cannot combine with purge or title/status/notes" }
                 }),
                 &["session_id"],
             ),
@@ -2928,6 +2931,21 @@ fn dispatch_tool(
             let Some(session_id) = non_empty_str(args, "session_id") else {
                 return Ok(fail_msg("training_sessions_update requires a non-empty 'session_id'"));
             };
+            let present = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+            let has_purge = present("purge");
+            let has_purge_confirm = present("purge_confirm");
+            let has_maintenance = present("maintenance");
+            let has_metadata = present("title") || present("status") || present("notes");
+            if has_purge && has_maintenance {
+                return Ok(fail_msg(
+                    "training_sessions_update cannot combine 'purge' and 'maintenance'; send one storage action at a time",
+                ));
+            }
+            if (has_purge || has_purge_confirm || has_maintenance) && has_metadata {
+                return Ok(fail_msg(
+                    "training_sessions_update storage actions ('purge', 'purge_confirm', 'maintenance') cannot be combined with 'title', 'status', or 'notes'",
+                ));
+            }
             let mut body = Map::new();
             if let Some(t) = non_empty_str(args, "title") {
                 body.insert("title".to_string(), json!(t));
@@ -2938,9 +2956,14 @@ fn dispatch_tool(
             if let Some(n) = args.get("notes").filter(|v| !v.is_null()) {
                 body.insert("notes".to_string(), n.clone());
             }
+            for key in ["purge", "purge_confirm", "maintenance"] {
+                if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+                    body.insert(key.to_string(), v.clone());
+                }
+            }
             if body.is_empty() {
                 return Ok(fail_msg(
-                    "training_sessions_update requires at least one field to update (title, status, or notes)",
+                    "training_sessions_update requires at least one field to update (title, status, notes, purge, purge_confirm, or maintenance)",
                 ));
             }
             from_api(client.patch(
@@ -4712,10 +4735,16 @@ mod tests {
         );
         assert_eq!(by_name("training_sessions_get")["inputSchema"]["required"], json!(["session_id"]));
         assert_eq!(by_name("training_sessions_update")["inputSchema"]["required"], json!(["session_id"]));
-        assert_eq!(
-            by_name("training_sessions_update")["inputSchema"]["properties"]["status"]["enum"],
-            json!(["active", "archived"])
-        );
+        let session_update = &by_name("training_sessions_update");
+        assert_eq!(session_update["inputSchema"]["properties"]["status"]["enum"], json!(["active", "archived"]));
+        assert_eq!(session_update["inputSchema"]["properties"]["purge"]["enum"], json!(["dry_run", "apply"]));
+        assert_eq!(session_update["inputSchema"]["properties"]["purge_confirm"]["type"], json!("string"));
+        assert_eq!(session_update["inputSchema"]["properties"]["maintenance"]["enum"], json!(["dry_run", "apply"]));
+        assert_eq!(session_update["annotations"]["destructiveHint"], json!(false));
+        let update_desc = session_update["description"].as_str().unwrap();
+        for expected in ["archived", "purge=\"apply\"", "purge_confirm", "connected", "root", "engine", "catalog", "dry_run", "model store"] {
+            assert!(update_desc.contains(expected), "training_sessions_update description missing '{expected}': {update_desc}");
+        }
         assert_eq!(by_name("experiment_lines_list")["inputSchema"]["properties"]["status"]["enum"], json!(["active", "paused", "completed", "archived"]));
         assert_eq!(by_name("experiment_lines_create")["inputSchema"]["required"], json!(["title"]));
         assert_eq!(by_name("experiment_lines_create")["inputSchema"]["properties"]["data_mode"]["enum"], json!(["follow_session", "pinned"]));
@@ -5255,6 +5284,89 @@ mod tests {
             scanner = &after[end + 1..];
         }
         assert!(checked >= 8, "expected to check suggested tool hints, got {checked}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn training_sessions_update_forwards_storage_actions_and_rejects_mixed_actions() {
+        use axum::{body::Bytes, extract::Path, routing::any, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let app = Router::new().route(
+            "/api/training-sessions/{id}",
+            any(move |Path(id): Path<String>, body: Bytes| {
+                let cap = cap.clone();
+                async move {
+                    cap.lock().unwrap().push(json!({
+                        "id": id,
+                        "body": serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null)
+                    }));
+                    Json(json!({ "ok": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = MotionsClient::new(&format!("http://{addr}"), "agent:mcp");
+        let cases = [
+            (json!({"session_id": "session_0002", "purge": "dry_run"}), json!({"purge": "dry_run"})),
+            (
+                json!({"session_id": "session_0002", "purge": "apply", "purge_confirm": "session_0002"}),
+                json!({"purge": "apply", "purge_confirm": "session_0002"}),
+            ),
+            (json!({"session_id": "session_0001", "maintenance": "apply"}), json!({"maintenance": "apply"})),
+            (json!({"session_id": "session_0001", "title": "Renamed", "notes": "hello"}), json!({"title": "Renamed", "notes": "hello"})),
+        ];
+        for (args, expected_body) in cases {
+            let res = handle_jsonrpc_message(
+                &client,
+                &json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "training_sessions_update", "arguments": args.clone()}
+                }),
+            )
+            .expect("response");
+            assert_eq!(res["result"]["isError"], json!(false), "{res}");
+            let seen = captured.lock().unwrap();
+            let last = seen.last().expect("captured request");
+            assert_eq!(last["id"], args["session_id"]);
+            assert_eq!(last["body"], expected_body);
+        }
+
+        // Schema rejects unknown storage-action values.
+        let defs = tool_definitions();
+        let schema = defs
+            .iter()
+            .find(|t| t["name"] == json!("training_sessions_update"))
+            .expect("tool exists")["inputSchema"]
+            .clone();
+        assert!(validate_tool_args("training_sessions_update", &schema, &json!({"session_id": "session_0002", "purge": "purge"})).is_err());
+        assert!(validate_tool_args("training_sessions_update", &schema, &json!({"session_id": "session_0001", "maintenance": "sweep"})).is_err());
+
+        // Mixed action/update arguments fail locally before any network round-trip.
+        let offline = MotionsClient::new("http://127.0.0.1:9", "agent:mcp");
+        for bad_args in [
+            json!({"session_id": "session_0002", "purge": "dry_run", "maintenance": "dry_run"}),
+            json!({"session_id": "session_0002", "purge": "dry_run", "title": "Nope"}),
+            json!({"session_id": "session_0002", "purge": "apply", "purge_confirm": "session_0002", "notes": "nope"}),
+            json!({"session_id": "session_0001", "maintenance": "dry_run", "status": "archived"}),
+            json!({"session_id": "session_0002", "purge_confirm": "session_0002", "title": "Nope"}),
+        ] {
+            let res = handle_jsonrpc_message(
+                &offline,
+                &json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "training_sessions_update", "arguments": bad_args}
+                }),
+            )
+            .expect("response");
+            assert_eq!(res["result"]["isError"], json!(true), "{res}");
+            let txt = res["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!txt.contains("cannot reach workbench"), "must fail locally before network: {txt}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

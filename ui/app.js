@@ -185,6 +185,16 @@
     adrNewSessionTitle: "",
     adrSessionRenameId: null,
     adrSwitchingSessionId: null,
+    adrPurgeSessionId: null,
+    adrPurgeReport: null,
+    adrPurgeConfirmInput: "",
+    adrPurgeBusy: false,
+    adrPurgeError: "",
+    adrGcOpen: false,
+    adrGcSessionId: null,
+    adrGcReport: null,
+    adrGcBusy: false,
+    adrGcError: "",
     adrNewLineOpen: false,
     adrNewLineDraft: { title: "", goal: "", baseRunIds: [], dataMode: "follow_session", rationale: "" },
     adrLineManageId: null,
@@ -907,6 +917,11 @@
   function adrClosePopovers() {
     state.sessionPopoverOpen = false;
     state.linePopoverOpen = null;
+    if (!state.adrPurgeBusy) adrResetPurgeUi();
+    if (!state.adrGcBusy) {
+      adrResetGcUi();
+      state.adrGcOpen = false;
+    }
     ["adrSessionPopover", "adrLinePopoverOverview", "adrLinePopoverStep"].forEach((pid) => {
       const el = $(pid);
       if (el) el.classList.add("hidden");
@@ -1020,6 +1035,7 @@
   function adrRenderSessionPopover() {
     const pop = $("adrSessionPopover");
     if (!pop) return;
+    adrReconcileSessionStorageUi();
     const sessions = state.trainingSessions || [];
     const connectedId = adrConnectedSessionId();
     const rows = sessions.length
@@ -1029,6 +1045,7 @@
           const isCurrent = sid === connectedId || Boolean(s.is_connected);
           const activeJobs = Number(s.active_jobs ?? 0) || 0;
           const archived = String(s.status || "").toLowerCase() === "archived";
+          const purgeOpen = state.adrPurgeSessionId === sid && archived && !isCurrent;
           const meta = adrSessionMetaHtml(s);
           const switching = state.adrSwitchingSessionId === sid;
           const pills = [
@@ -1045,7 +1062,7 @@
               <button type="button" class="btn btn-secondary btn-sm" data-adr-session-rename="${escapeHtml(sid)}">Cancel</button>
             </form>` : "";
           return `
-            <div class="adr-card${isCurrent ? " is-current" : ""}${archived ? " is-archived" : ""}${switching ? " is-switching" : ""}">
+            <div class="adr-card${isCurrent ? " is-current" : ""}${archived ? " is-archived" : ""}${switching ? " is-switching" : ""}${purgeOpen ? " is-purge-open" : ""}">
               <button type="button" class="adr-card-main" role="menuitem" data-adr-session-select="${escapeHtml(sid)}" aria-current="${isCurrent ? "true" : "false"}" ${switching ? "disabled" : ""}>
                 <span class="adr-card-title-row">
                   <strong class="adr-card-title">${escapeHtml(title)}</strong>
@@ -1059,9 +1076,11 @@
                 <span class="adr-card-actions">
                   <button type="button" class="adr-link-btn" data-adr-session-rename="${escapeHtml(sid)}" ${switching ? "disabled" : ""}>Rename</button>
                   <button type="button" class="adr-link-btn" data-adr-session-archive="${escapeHtml(sid)}" data-adr-session-status="${archived ? "active" : "archived"}" ${switching ? "disabled" : ""}>${archived ? "Restore" : "Archive"}</button>
+                  ${archived && !isCurrent ? `<button type="button" class="adr-link-btn" data-adr-purge-action="dry_run" data-session-id="${escapeHtml(sid)}" data-mode="dry_run" title="Permanently purge this archived session" ${switching || state.adrPurgeBusy ? "disabled" : ""}>Purge…</button>` : ""}
                 </span>
               </div>
               ${renameForm}
+              ${purgeOpen ? adrPurgePanelHtml(sid, title) : ""}
             </div>`;
         }).join("")
       : `<p class="adr-empty">No training sessions loaded yet. Connected: <strong>${escapeHtml(adrConnectedSessionTitle())}</strong> <span class="mono">${escapeHtml(connectedId)}</span>.</p>`;
@@ -1088,6 +1107,10 @@
           </form>` : `<button type="button" class="btn btn-secondary btn-sm adr-block-btn" data-adr-toggle-new-session aria-expanded="false">+ New empty session</button>`}
         <p class="adr-pop-hint">Click a session to switch this tab to its own engine. Other sessions keep running; active jobs are never interrupted.</p>
         <p class="adr-pop-hint">Same dataset, new model idea? Fork an <strong>Experiment line</strong> instead.</p>
+        <div class="adr-storage-foot">
+          <button type="button" class="adr-link-btn" data-adr-gc-action="toggle" data-session-id="${escapeHtml(connectedId)}" data-mode="toggle" aria-expanded="${state.adrGcOpen ? "true" : "false"}">Storage maintenance…</button>
+          ${state.adrGcOpen ? adrGcPanelHtml() : ""}
+        </div>
       </div>`;
     adrPositionSessionPopover();
   }
@@ -1189,6 +1212,11 @@
       const pop = $("adrSessionPopover");
       const btn = $("adrSessionButton");
       if (!pop) return;
+      if (!state.adrPurgeBusy) adrResetPurgeUi();
+      if (!state.adrGcBusy) {
+        adrResetGcUi();
+        state.adrGcOpen = false;
+      }
       adrRenderSessionPopover();
       pop.classList.remove("hidden");
       state.sessionPopoverOpen = true;
@@ -1525,6 +1553,530 @@
     await adrFetchSessions();
     adrRenderSessionPopover();
     return res;
+  }
+
+  // ADR-047 follow-up: guarded session purge + catalog storage maintenance in the session popover.
+  function adrStoragePatchValidationError(patch) {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return "Storage action payload must be an object.";
+    }
+    const keys = Object.keys(patch);
+    const allowed = new Set(["purge", "purge_confirm", "maintenance", "title", "status", "notes"]);
+    const unknown = keys.filter((key) => !allowed.has(key));
+    if (unknown.length) return `Unsupported session update field(s): ${unknown.join(", ")}.`;
+    const storageKeys = keys.filter((key) => key === "purge" || key === "purge_confirm" || key === "maintenance");
+    const editKeys = keys.filter((key) => key === "title" || key === "status" || key === "notes");
+    if (!storageKeys.length) return "Missing purge or maintenance storage action.";
+    if (editKeys.length) return "Storage actions cannot be mixed with title, status, or notes.";
+    if (keys.includes("purge") && keys.includes("maintenance")) {
+      return "Choose either a session purge or catalog storage maintenance, not both.";
+    }
+    if (keys.includes("purge") && !["dry_run", "apply"].includes(patch.purge)) {
+      return "Purge mode must be dry_run or apply.";
+    }
+    if (keys.includes("maintenance") && !["dry_run", "apply"].includes(patch.maintenance)) {
+      return "Maintenance mode must be dry_run or apply.";
+    }
+    if (keys.includes("purge_confirm") && patch.purge !== "apply") {
+      return "purge_confirm is only allowed with purge \"apply\".";
+    }
+    if (patch.purge === "apply" && (typeof patch.purge_confirm !== "string" || !patch.purge_confirm.trim())) {
+      return "Enter the exact session id to confirm purge apply.";
+    }
+    return "";
+  }
+
+  async function adrPatchSessionStorage(sessionId, patch) {
+    const invalid = adrStoragePatchValidationError(patch);
+    if (invalid) throw new Error(invalid);
+    const sid = String(sessionId || "").trim();
+    if (!sid) throw new Error("Missing training session id.");
+    return adrApi(`/api/training-sessions/${encodeURIComponent(sid)}`, { method: "PATCH", body: JSON.stringify(patch) });
+  }
+
+  function adrStorageReportFrom(payload, key) {
+    if (!payload || typeof payload !== "object") return null;
+    for (const node of [payload, payload.data, payload.report]) {
+      if (!node || typeof node !== "object") continue;
+      const report = node[key];
+      if (report && typeof report === "object" && !Array.isArray(report)) return report;
+    }
+    return null;
+  }
+
+  function adrStorageErrorText(err, fallback = "Request failed.") {
+    const body = err && typeof err.data === "object" && err.data ? err.data : {};
+    const rawError = body.error ?? body.message ?? err?.message ?? fallback;
+    let message = typeof rawError === "string"
+      ? rawError
+      : rawError && typeof rawError === "object"
+        ? JSON.stringify(rawError)
+        : String(rawError || fallback);
+    const code = String(body.reason_code || body.details?.reason_code || "");
+    if (code && !message.includes(code)) message = `${message} (${code})`;
+    return message;
+  }
+
+  function adrStorageBlockers(report) {
+    return report && Array.isArray(report.blockers) ? report.blockers : [];
+  }
+
+  function adrStorageBlockersHtml(blockers) {
+    const list = Array.isArray(blockers) ? blockers : [];
+    if (!list.length) return "";
+    return `<ul class="adr-storage-list">${list.map((blocker) => {
+      if (typeof blocker === "string") return `<li>${escapeHtml(blocker)}</li>`;
+      const kind = String(blocker?.kind || "").trim();
+      const message = String(blocker?.message || "").trim();
+      const path = String(blocker?.path || "").trim();
+      const sid = String(blocker?.session_id || "").trim();
+      const detail = path || sid;
+      return `<li>${kind ? `<strong class="mono">${escapeHtml(kind)}</strong> — ` : ""}${escapeHtml(message || kind || "Blocked.")}${detail ? ` <span class="mono">(${escapeHtml(detail)})</span>` : ""}</li>`;
+    }).join("")}</ul>`;
+  }
+
+  function adrStorageReasonLabel(reason) {
+    const labels = {
+      hardlink_nlink_gt_1: "hardlinked files (nlink > 1)",
+      modified_at_or_after_advisory_start: "modified while scanning",
+      mtime_unavailable: "modification time unavailable",
+      symlink_refused: "symlinks refused",
+      unsafe_mark_name: "unexpected store names ignored",
+      unsafe_non_utf8_name: "non-UTF-8 names ignored",
+      metadata_error: "unreadable metadata",
+      not_regular_file: "non-regular files ignored",
+    };
+    const key = String(reason || "other");
+    return labels[key] || key.replaceAll("_", " ");
+  }
+
+  function adrStorageReasonSummary(entries) {
+    const counts = new Map();
+    (Array.isArray(entries) ? entries : []).forEach((entry) => {
+      const reason = String(entry?.reason || "other");
+      counts.set(reason, (counts.get(reason) || 0) + 1);
+    });
+    if (!counts.size) return "";
+    return [...counts.entries()]
+      .map(([reason, count]) => `${count} ${adrStorageReasonLabel(reason)}`)
+      .join(", ");
+  }
+
+  function adrPurgeApplyReady(sessionId, report, confirmText) {
+    const sid = String(sessionId || "");
+    if (!sid || !report || typeof report !== "object") return false;
+    const reportSid = String(report.session_id || "");
+    if (reportSid && reportSid !== sid) return false;
+    if (report.dry_run === false || report.purged === true || report.applied === true) return false;
+    if (adrStorageBlockers(report).length > 0) return false;
+    if (Array.isArray(report.errors) && report.errors.length > 0) return false;
+    return String(confirmText ?? "").trim() === sid;
+  }
+
+  function adrGcApplyReady(sessionId, report, connectedId, errorText) {
+    const sid = String(sessionId || "");
+    if (!sid || sid !== String(connectedId || "")) return false;
+    if (String(errorText || "").trim()) return false;
+    if (!report || typeof report !== "object") return false;
+    if (report.dry_run !== true || report.applied === true || report.purged === true) return false;
+    if (adrStorageBlockers(report).length > 0) return false;
+    if (Array.isArray(report.errors) && report.errors.length > 0) return false;
+    if (report.reason_code) return false;
+    return true;
+  }
+
+  function adrResetPurgeUi() {
+    state.adrPurgeSessionId = null;
+    state.adrPurgeReport = null;
+    state.adrPurgeConfirmInput = "";
+    state.adrPurgeError = "";
+  }
+
+  function adrResetGcUi() {
+    state.adrGcSessionId = null;
+    state.adrGcReport = null;
+    state.adrGcError = "";
+  }
+
+  function adrReconcileSessionStorageUi() {
+    const sessions = state.trainingSessions || [];
+    const connectedId = adrConnectedSessionId();
+    if (state.adrPurgeSessionId) {
+      const sid = state.adrPurgeSessionId;
+      const row = sessions.find((s) => String(s.session_id || s.id || "") === sid);
+      const isCurrent = sid === connectedId || Boolean(row?.is_connected);
+      const archived = String(row?.status || "").toLowerCase() === "archived";
+      if (!row || !archived || isCurrent) adrResetPurgeUi();
+    }
+    if (state.adrPurgeSessionId && state.adrPurgeReport) {
+      const reportSid = String(state.adrPurgeReport.session_id || "");
+      if (reportSid && reportSid !== state.adrPurgeSessionId) {
+        state.adrPurgeReport = null;
+        state.adrPurgeConfirmInput = "";
+        state.adrPurgeError = "";
+      }
+    }
+    if (state.adrGcSessionId && state.adrGcSessionId !== connectedId) adrResetGcUi();
+  }
+
+  function adrPurgePanelHtml(sid, fallbackTitle) {
+    const report = state.adrPurgeSessionId === sid && state.adrPurgeReport && typeof state.adrPurgeReport === "object"
+      ? state.adrPurgeReport
+      : null;
+    const busy = Boolean(state.adrPurgeBusy);
+    const error = state.adrPurgeSessionId === sid ? String(state.adrPurgeError || "") : "";
+    const title = String(report?.title || fallbackTitle || sid || "Training session");
+    const reportSid = String(report?.session_id || sid || "");
+    const blockers = adrStorageBlockers(report);
+    const errors = report && Array.isArray(report.errors) ? report.errors : [];
+    const ready = adrPurgeApplyReady(sid, report, state.adrPurgeConfirmInput);
+    const locked = Boolean(report && report.test_split_locked);
+    const recordOnly = Boolean(report && (report.record_only === true || report.target_dir_exists === false));
+    const dataDir = report ? String(report.data_dir || "") : "";
+    const confirmDisabled = busy || !report || blockers.length > 0 || errors.length > 0;
+    return `
+      <div class="adr-storage-panel" data-adr-purge-panel="${escapeHtml(sid)}">
+        <div class="adr-storage-title">
+          <span>Purge archived session</span>
+          <button type="button" class="adr-link-btn" data-adr-purge-action="cancel" data-session-id="${escapeHtml(sid)}" data-mode="cancel" ${busy ? "disabled" : ""}>Close</button>
+        </div>
+        <p class="adr-storage-fact"><strong>${escapeHtml(title)}</strong> <span class="mono">${escapeHtml(reportSid)}</span></p>
+        ${busy && !report ? `<p class="adr-storage-hint">Running a dry run — checking the archived workspace…</p>` : ""}
+        ${!busy && !report && !error ? `<p class="adr-storage-hint">Run a dry run to preview what will be removed.</p>` : ""}
+        ${report ? `
+          ${locked
+            ? `<p class="adr-storage-warn">Test split is locked. The locked test budget applies within this session; the whole archived workspace is being removed.</p>`
+            : `<p class="adr-storage-hint">Test split is not locked.</p>`}
+          ${recordOnly
+            ? `<p class="adr-storage-fact">Only the catalog record remains; no session folder was found on disk.</p>`
+            : `<p class="adr-storage-fact">Removes this session's folder and catalog record. Shared global media and caches are not removed here.</p>`}
+          ${dataDir ? `<p class="adr-storage-hint">Folder: <span class="mono">${escapeHtml(dataDir)}</span></p>` : ""}
+          ${blockers.length ? `<p class="adr-storage-warn">Purge blocked — resolve these before applying:</p>${adrStorageBlockersHtml(blockers)}` : ""}
+          ${errors.length ? `<div class="adr-pop-alert" role="alert">${escapeHtml(errors.map(String).join(" "))}</div>` : ""}
+        ` : ""}
+        ${error ? `<div class="adr-pop-alert" role="alert">${escapeHtml(error)}</div>` : ""}
+        <form class="adr-storage-form" data-adr-purge-apply-form="${escapeHtml(sid)}">
+          <label class="adr-field-label" for="adr-purge-confirm-input">Type <span class="mono">${escapeHtml(reportSid)}</span> to confirm permanent removal</label>
+          <input type="text" id="adr-purge-confirm-input" data-adr-purge-confirm-input="${escapeHtml(sid)}" value="${escapeHtml(state.adrPurgeConfirmInput || "")}" autocomplete="off" spellcheck="false" ${confirmDisabled ? "disabled" : ""} />
+          <div class="adr-storage-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-adr-purge-action="dry_run" data-session-id="${escapeHtml(sid)}" data-mode="dry_run" ${busy ? "disabled" : ""}>Dry run</button>
+            <button type="submit" class="btn btn-sm adr-danger-btn" data-adr-purge-action="apply" data-session-id="${escapeHtml(sid)}" data-mode="apply" ${ready && !busy ? "" : "disabled"}>Purge archived session</button>
+          </div>
+        </form>
+      </div>`;
+  }
+
+  function adrGcPanelHtml() {
+    const sid = adrConnectedSessionId();
+    const report = state.adrGcSessionId === sid && state.adrGcReport && typeof state.adrGcReport === "object"
+      ? state.adrGcReport
+      : null;
+    const busy = Boolean(state.adrGcBusy);
+    const error = state.adrGcSessionId === sid ? String(state.adrGcError || "") : "";
+    const blockers = adrStorageBlockers(report);
+    const canApply = adrGcApplyReady(state.adrGcSessionId, report, sid, error);
+    let details = "";
+    if (report) {
+      const candidates = Array.isArray(report.candidates) ? report.candidates : [];
+      const skipped = Array.isArray(report.skipped) ? report.skipped : [];
+      const ignored = Array.isArray(report.ignored_entries) ? report.ignored_entries : [];
+      const orphans = Array.isArray(report.orphan_session_dirs) ? report.orphan_session_dirs : [];
+      const swept = Array.isArray(report.swept) ? report.swept : [];
+      const warnings = Array.isArray(report.warnings) ? report.warnings : [];
+      const errors = Array.isArray(report.errors) ? report.errors : [];
+      const skippedSummary = adrStorageReasonSummary(skipped);
+      const ignoredSummary = adrStorageReasonSummary(ignored);
+      const applied = report.applied === true;
+      details = `
+        ${applied
+          ? `<p class="adr-storage-fact"><strong>Cleanup complete</strong> — swept ${swept.length} unreferenced file${swept.length === 1 ? "" : "s"}. Candidates scanned: ${candidates.length}.</p>`
+          : report.dry_run === true
+            ? `<p class="adr-storage-fact">Would clean <strong>${candidates.length}</strong> unreferenced file${candidates.length === 1 ? "" : "s"}.</p>`
+            : `<p class="adr-storage-fact">Cleanup was not applied.</p>`}
+        ${report.reason_code ? `<p class="adr-storage-warn">Reason: <span class="mono">${escapeHtml(report.reason_code)}</span></p>` : ""}
+        ${blockers.length ? `<p class="adr-storage-warn">Blocked — resolve these before applying cleanup:</p>${adrStorageBlockersHtml(blockers)}` : ""}
+        <p class="adr-storage-hint">Skipped safely: ${skipped.length}${skippedSummary ? ` (${escapeHtml(skippedSummary)})` : ""}.</p>
+        <p class="adr-storage-hint">Ignored entries: ${ignored.length}${ignoredSummary ? ` (${escapeHtml(ignoredSummary)})` : ""}.</p>
+        <p class="adr-storage-hint">Orphan session directories: ${orphans.length} (reported only; not auto-deleted).</p>
+        ${warnings.length ? `<ul class="adr-storage-list">${warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul>` : ""}
+        ${errors.length ? `<div class="adr-pop-alert" role="alert">${escapeHtml(errors.map(String).join(" "))}</div>` : ""}
+        ${report.dry_run === true && !blockers.length && !errors.length && !report.reason_code ? `<p class="adr-storage-hint">Clean dry run ready — Apply cleanup is enabled.</p>` : ""}`;
+    }
+    return `
+      <div class="adr-storage-panel" id="adr-storage-maint-panel">
+        <p class="adr-storage-hint">Cleans only unreferenced global media and dot-cache files after running jobs settle. Models are not swept; session folders are not deleted.</p>
+        <div class="adr-storage-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-adr-gc-action="dry_run" data-session-id="${escapeHtml(sid)}" data-mode="dry_run" ${busy ? "disabled" : ""}>Dry run</button>
+          <button type="button" class="btn btn-sm adr-danger-btn" data-adr-gc-action="apply" data-session-id="${escapeHtml(sid)}" data-mode="apply" title="Run a clean dry run first" ${canApply && !busy ? "" : "disabled"}>Apply cleanup</button>
+        </div>
+        ${busy ? `<p class="adr-storage-hint">Working on catalog storage…</p>` : ""}
+        ${error ? `<div class="adr-pop-alert" role="alert">${escapeHtml(error)}</div>` : ""}
+        ${details || (!busy && !error ? `<p class="adr-storage-hint">Run Dry run to preview unreferenced files before cleaning.</p>` : "")}
+      </div>`;
+  }
+
+  function adrHandlePurgeConfirmInput(el) {
+    if (!el) return;
+    const sid = String(el.dataset?.adrPurgeConfirmInput || "");
+    if (!sid || sid !== state.adrPurgeSessionId) return;
+    state.adrPurgeConfirmInput = el.value || "";
+    adrSyncPurgeApplyButton();
+  }
+
+  function adrSyncPurgeApplyButton() {
+    const pop = $("adrSessionPopover");
+    if (!pop) return;
+    const sid = String(state.adrPurgeSessionId || "");
+    const ready = !state.adrPurgeBusy && adrPurgeApplyReady(sid, state.adrPurgeReport, state.adrPurgeConfirmInput);
+    pop.querySelectorAll('[data-adr-purge-action="apply"]').forEach((btn) => {
+      if (String(btn.dataset.sessionId || "") === sid) btn.disabled = !ready;
+    });
+  }
+
+  function adrSyncPurgeConfirmFromDom(sid) {
+    const pop = $("adrSessionPopover");
+    if (!pop) return;
+    const inputEl = pop.querySelector("[data-adr-purge-confirm-input]");
+    if (inputEl && String(inputEl.dataset.adrPurgeConfirmInput || "") === String(sid || "")) {
+      state.adrPurgeConfirmInput = inputEl.value || "";
+    }
+  }
+
+  async function adrStartPurgeDryRun(sessionId) {
+    const sid = String(sessionId || "").trim();
+    if (!sid || state.adrPurgeBusy) return;
+    const row = (state.trainingSessions || []).find((s) => String(s.session_id || s.id || "") === sid);
+    const isCurrent = sid === adrConnectedSessionId() || Boolean(row?.is_connected);
+    if (!row || String(row?.status || "").toLowerCase() !== "archived" || isCurrent) {
+      showToast("Only archived, non-connected sessions can be purged.", "error");
+      return;
+    }
+    if (state.adrPurgeSessionId !== sid) {
+      adrResetPurgeUi();
+      state.adrPurgeSessionId = sid;
+    } else {
+      state.adrPurgeReport = null;
+      state.adrPurgeConfirmInput = "";
+    }
+    state.adrPurgeError = "";
+    state.adrPurgeBusy = true;
+    if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    try {
+      const res = await adrPatchSessionStorage(sid, { purge: "dry_run" });
+      if (state.adrPurgeSessionId !== sid) return;
+      const report = adrStorageReportFrom(res, "purge");
+      if (!report) {
+        state.adrPurgeError = "Dry run did not return a purge report.";
+        showToast(`Purge dry run failed: ${state.adrPurgeError}`, "error");
+      } else {
+        state.adrPurgeReport = report;
+        if (report.dry_run === false) state.adrPurgeError = "Purge dry run did not return a dry-run report.";
+      }
+    } catch (err) {
+      if (state.adrPurgeSessionId === sid) {
+        const errReport = adrStorageReportFrom(err?.data, "purge");
+        if (errReport && adrStorageBlockers(errReport).length) state.adrPurgeReport = errReport;
+        state.adrPurgeError = adrStorageErrorText(err, "Purge dry run failed.");
+        showToast(`Purge dry run failed: ${state.adrPurgeError}`, "error");
+      }
+    } finally {
+      state.adrPurgeBusy = false;
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    }
+  }
+
+  async function adrSubmitPurgeApply(sessionId) {
+    if (state.adrPurgeBusy) return;
+    const sid = String(sessionId || "").trim();
+    adrSyncPurgeConfirmFromDom(sid);
+    if (!sid || sid !== state.adrPurgeSessionId) {
+      const message = "Purge target changed — run Dry run again.";
+      state.adrPurgeError = message;
+      showToast(message, "error");
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+      return;
+    }
+    const blockers = adrStorageBlockers(state.adrPurgeReport);
+    if (!adrPurgeApplyReady(sid, state.adrPurgeReport, state.adrPurgeConfirmInput)) {
+      let message = "Purge is not ready — run Dry run again.";
+      if (!state.adrPurgeReport) message = "Run a purge dry run first.";
+      else if (blockers.length) message = "Purge is blocked — resolve the blockers before applying.";
+      else if (state.adrPurgeReport.purged === true || state.adrPurgeReport.applied === true || state.adrPurgeReport.dry_run === false) {
+        message = "No dry-run preview is active — run Dry run again.";
+      } else if (String(state.adrPurgeConfirmInput || "").trim() !== sid) {
+        message = `Type the exact session id (${sid}) to confirm purge.`;
+      } else if (Array.isArray(state.adrPurgeReport.errors) && state.adrPurgeReport.errors.length) {
+        message = "Purge dry run reported errors — resolve them or run Dry run again.";
+      }
+      state.adrPurgeError = message;
+      showToast(message, "error");
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+      return;
+    }
+    const confirmText = String(state.adrPurgeConfirmInput || "").trim();
+    const previewTitle = String(state.adrPurgeReport?.title || sid);
+    state.adrPurgeError = "";
+    state.adrPurgeBusy = true;
+    if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    try {
+      const res = await adrPatchSessionStorage(sid, { purge: "apply", purge_confirm: confirmText });
+      const report = adrStorageReportFrom(res, "purge");
+      const purged = res?.purged === true || report?.purged === true;
+      if (purged) {
+        const title = String(report?.title || previewTitle || sid);
+        state.adrPurgeBusy = false;
+        adrResetPurgeUi();
+        showToast(`Purged archived session “${title}” (${sid}).`, "ok");
+        await adrFetchSessions();
+        adrRenderSessionButton();
+        return;
+      }
+      if (report) state.adrPurgeReport = report;
+      const reason = report?.reason_code ? ` (${report.reason_code})` : "";
+      state.adrPurgeError = adrStorageBlockers(report).length
+        ? "Purge was blocked — review the blockers above."
+        : `Server did not confirm purge${reason}.`;
+      showToast(`Could not purge session: ${state.adrPurgeError}`, "error");
+    } catch (err) {
+      if (state.adrPurgeSessionId === sid) {
+        const errReport = adrStorageReportFrom(err?.data, "purge");
+        if (errReport && adrStorageBlockers(errReport).length) state.adrPurgeReport = errReport;
+        state.adrPurgeError = adrStorageErrorText(err, "Purge failed.");
+        showToast(`Could not purge session: ${state.adrPurgeError}`, "error");
+      }
+    } finally {
+      state.adrPurgeBusy = false;
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    }
+  }
+
+  function adrCancelPurgeUi() {
+    if (state.adrPurgeBusy) return;
+    adrResetPurgeUi();
+    if (state.sessionPopoverOpen) adrRenderSessionPopover();
+  }
+
+  async function adrRunGcDryRun() {
+    if (state.adrGcBusy) return;
+    const sid = adrConnectedSessionId();
+    if (!sid) {
+      showToast("No connected training session found for storage maintenance.", "error");
+      return;
+    }
+    state.adrGcOpen = true;
+    state.adrGcSessionId = sid;
+    state.adrGcError = "";
+    state.adrGcBusy = true;
+    if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    try {
+      const res = await adrPatchSessionStorage(sid, { maintenance: "dry_run" });
+      if (state.adrGcSessionId !== sid) return;
+      const report = adrStorageReportFrom(res, "maintenance");
+      if (!report) throw new Error("Dry run did not return a maintenance report.");
+      state.adrGcReport = report;
+    } catch (err) {
+      if (state.adrGcSessionId === sid) {
+        const errReport = adrStorageReportFrom(err?.data, "maintenance");
+        if (errReport) state.adrGcReport = errReport;
+        state.adrGcError = adrStorageErrorText(err, "Storage dry run failed.");
+        showToast(`Storage dry run failed: ${state.adrGcError}`, "error");
+      }
+    } finally {
+      state.adrGcBusy = false;
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    }
+  }
+
+  async function adrRunGcApply() {
+    if (state.adrGcBusy) return;
+    const sid = adrConnectedSessionId();
+    if (!sid) {
+      showToast("No connected training session found for storage maintenance.", "error");
+      return;
+    }
+    if (!adrGcApplyReady(state.adrGcSessionId, state.adrGcReport, sid, state.adrGcError)) {
+      const message = state.adrGcError
+        ? state.adrGcError
+        : adrStorageBlockers(state.adrGcReport).length
+          ? "Storage cleanup is blocked — resolve the blockers and run Dry run again."
+          : "Run a clean Dry run before applying storage cleanup.";
+      state.adrGcError = message;
+      showToast(message, "error");
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+      return;
+    }
+    state.adrGcOpen = true;
+    state.adrGcError = "";
+    state.adrGcBusy = true;
+    if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    try {
+      const res = await adrPatchSessionStorage(sid, { maintenance: "apply" });
+      if (state.adrGcSessionId && state.adrGcSessionId !== sid) return;
+      const responseReport = res?.maintenance && typeof res.maintenance === "object" ? res.maintenance : null;
+      const report = adrStorageReportFrom(res, "maintenance") || responseReport;
+      const applied = responseReport?.applied === true || report?.applied === true;
+      if (applied) {
+        state.adrGcSessionId = sid;
+        state.adrGcReport = report || { dry_run: false, applied: true, swept: [] };
+        state.adrGcError = "";
+        const sweptCount = Array.isArray(report?.swept) ? report.swept.length : 0;
+        showToast(`Storage cleanup complete — swept ${sweptCount} unreferenced file${sweptCount === 1 ? "" : "s"}.`, "ok");
+        await adrFetchSessions();
+        refreshIndex();
+      } else {
+        if (report) state.adrGcReport = report;
+        const reason = report?.reason_code ? ` (${report.reason_code})` : "";
+        state.adrGcError = `Cleanup was not applied${reason}. Review blockers and run Dry run again.`;
+        showToast(`Storage cleanup failed: ${state.adrGcError}`, "error");
+      }
+    } catch (err) {
+      if (state.adrGcSessionId === sid || !state.adrGcSessionId) {
+        const errReport = adrStorageReportFrom(err?.data, "maintenance");
+        if (errReport) state.adrGcReport = errReport;
+        state.adrGcError = adrStorageErrorText(err, "Storage cleanup failed.");
+        showToast(`Storage cleanup failed: ${state.adrGcError}`, "error");
+      }
+    } finally {
+      state.adrGcBusy = false;
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+    }
+  }
+
+  function adrHandlePurgeActionEl(el) {
+    if (!el) return;
+    const action = String(el.dataset.adrPurgeAction || "");
+    const sid = String(el.dataset.sessionId || "");
+    if (action === "open" || action === "dry_run") {
+      adrStartPurgeDryRun(sid);
+      return;
+    }
+    if (action === "apply") {
+      adrSubmitPurgeApply(sid);
+      return;
+    }
+    if (action === "cancel") adrCancelPurgeUi();
+  }
+
+  function adrHandleGcActionEl(el) {
+    if (!el) return;
+    const action = String(el.dataset.adrGcAction || "");
+    if (action === "toggle") {
+      state.adrGcOpen = !state.adrGcOpen;
+      adrReconcileSessionStorageUi();
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+      return;
+    }
+    const sid = String(el.dataset.sessionId || adrConnectedSessionId());
+    const connectedId = adrConnectedSessionId();
+    if (sid !== connectedId) {
+      state.adrGcError = "Connected session changed — reopen Storage maintenance and run a new Dry run.";
+      showToast(state.adrGcError, "error");
+      adrReconcileSessionStorageUi();
+      if (state.sessionPopoverOpen) adrRenderSessionPopover();
+      return;
+    }
+    if (action === "dry_run") adrRunGcDryRun();
+    else if (action === "apply") adrRunGcApply();
   }
 
   async function adrSwitchSession(sessionId) {
@@ -6394,6 +6946,20 @@
       adrPatchSession(sid, { status }).then(() => showToast(status === "archived" ? "Training session archived." : "Training session restored.", "ok")).catch((err) => showToast(`Could not update session: ${err.message}`, "error"));
       return;
     }
+    const purgeAction = e.target.closest("[data-adr-purge-action]");
+    if (purgeAction) {
+      e.preventDefault();
+      e.stopPropagation();
+      adrHandlePurgeActionEl(purgeAction);
+      return;
+    }
+    const gcAction = e.target.closest("[data-adr-gc-action]");
+    if (gcAction) {
+      e.preventDefault();
+      e.stopPropagation();
+      adrHandleGcActionEl(gcAction);
+      return;
+    }
     const toggleNew = e.target.closest("[data-adr-toggle-new-session]");
     if (toggleNew) {
       e.preventDefault();
@@ -6403,8 +6969,17 @@
   });
   $("adrSessionPopover")?.addEventListener("input", (e) => {
     if (e.target?.id === "adrNewSessionTitle") state.adrNewSessionTitle = e.target.value || "";
+    if (e.target?.dataset?.adrPurgeConfirmInput !== undefined) adrHandlePurgeConfirmInput(e.target);
   });
   $("adrSessionPopover")?.addEventListener("submit", (e) => {
+    if (e.target?.dataset?.adrPurgeApplyForm) {
+      e.preventDefault();
+      e.stopPropagation();
+      const sid = e.target.dataset.adrPurgeApplyForm;
+      adrSyncPurgeConfirmFromDom(sid);
+      adrSubmitPurgeApply(sid);
+      return;
+    }
     if (e.target && (e.target.id === "adrNewSessionForm" || e.target.dataset.adrSessionRenameForm)) {
       e.preventDefault();
       handleWorkspaceSubmit(e.target);
@@ -13091,6 +13666,20 @@
         adrPatchSession(sid2, { status: st2 }).then(() => showToast(st2 === "archived" ? "Training session archived." : "Training session restored.", "ok")).catch((err) => showToast(`Could not update session: ${err.message}`, "error"));
         return;
       }
+      const adrPurgeAction = e.target.closest("[data-adr-purge-action]");
+      if (adrPurgeAction && root.contains(adrPurgeAction)) {
+        e.preventDefault();
+        e.stopPropagation();
+        adrHandlePurgeActionEl(adrPurgeAction);
+        return;
+      }
+      const adrGcAction = e.target.closest("[data-adr-gc-action]");
+      if (adrGcAction && root.contains(adrGcAction)) {
+        e.preventDefault();
+        e.stopPropagation();
+        adrHandleGcActionEl(adrGcAction);
+        return;
+      }
       const adrToggleNewSession = e.target.closest("[data-adr-toggle-new-session]");
       if (adrToggleNewSession) { e.preventDefault(); state.adrNewSessionOpen = !state.adrNewSessionOpen; adrRenderSessionPopover(); return; }
       const adrToggleNewLine = e.target.closest("[data-adr-toggle-new-line]");
@@ -13207,6 +13796,13 @@
     });
 
     root.addEventListener("submit", (e) => {
+      if (e.target?.dataset?.adrPurgeApplyForm) {
+        e.preventDefault();
+        const sid = e.target.dataset.adrPurgeApplyForm;
+        adrSyncPurgeConfirmFromDom(sid);
+        adrSubmitPurgeApply(sid);
+        return;
+      }
       if (e.target && (e.target.id || e.target.dataset.adrSessionRenameForm)) {
         e.preventDefault();
         handleWorkspaceSubmit(e.target);
@@ -13222,6 +13818,7 @@
         adrStep7Draft().rationale = e.target.value || "";
       }
       if (e.target?.id === "adrNewSessionTitle") state.adrNewSessionTitle = e.target.value || "";
+      if (e.target?.dataset?.adrPurgeConfirmInput !== undefined) adrHandlePurgeConfirmInput(e.target);
     });
 
     root.addEventListener("change", (e) => {

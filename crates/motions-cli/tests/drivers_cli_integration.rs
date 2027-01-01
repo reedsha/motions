@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use motions_core::{AngleRange, KeyframePhase, PeakLeftRightDiff, RepMetrics, RepSegment, RepSmoothness, Split};
 use motions_workbench::evidence::{CardFiles, NotSureFlags, RepCardMetrics, RepTaskCard, TiledKeyframe};
-use motions_workbench::state::{VideoEntry, now_ms};
+use motions_workbench::state::{StorageOrigin, VideoEntry, now_ms};
 use axum::response::IntoResponse;
 use motions_workbench::{AppState, build_router};
 use serde_json::{Value, json};
@@ -123,6 +123,7 @@ fn write_card(repo_root: &Path, data_dir: &Path, video_id: &str, rep_id: &str, p
         rubric: rubric_json,
         warnings: vec![],
         card_sha256: sha.to_string(),
+        generation_fingerprint: None,
     };
     fs::write(dir.join("task.json"), serde_json::to_vec_pretty(&task).unwrap()).unwrap();
     fs::write(
@@ -177,6 +178,8 @@ async fn new_driver_and_calibration_cli_commands_work_end_to_end() {
                 camera_view: Some("side".to_string()),
                 reps_proposed: false,
                 tags: Vec::new(),
+                source_sha256: None,
+                storage_origin: StorageOrigin::ExternalReference,
             });
         }
         idx.save_atomic(&state.index_path).unwrap();

@@ -8,7 +8,9 @@ person, 4 windows per split, tiny hidden/embed dims, 1 distill epoch.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -326,6 +328,8 @@ def test_ensemble_exports_self_contained_onnx_matching_torch(tmp_path: Path) -> 
     assert set(manifest["parent_run_ids"]) == {"run_a", "run_b"}
     assert (bundle_dir / pose_path.name).is_file()
     assert (bundle_dir / "parity_probe.json").is_file()
+    # External pose sources are mutable, so combine must copy rather than link them.
+    assert not os.path.samefile(pose_path, bundle_dir / pose_path.name)
 
 
 # --------------------------------------------------------------------------- #
@@ -413,6 +417,51 @@ def test_weight_average_soup_warns_without_shared_ancestor(tmp_path: Path) -> No
         str(out_dir / "movement_encoder.onnx"), providers=["CPUExecutionProvider"]
     )
     assert [o.name for o in session.get_outputs()] == cr.ONNX_OUTPUT_NAMES
+
+
+@pytest.mark.parametrize("strategy", ["ensemble", "distill", "weight_average"])
+def test_write_bundle_hardlinks_managed_pose_blob_for_all_strategies(
+    tmp_path: Path, strategy: str
+) -> None:
+    from export_bundle import sha256_file
+
+    out_dir = tmp_path / f"out_{strategy}"
+    out_dir.mkdir()
+    (out_dir / "movement_encoder.onnx").write_bytes(b"judging-model-bytes")
+    (out_dir / "references.json").write_text(
+        json.dumps({"embedding_dim": 64, "exercises": {}}), encoding="utf-8"
+    )
+    pose_bytes = b"managed-pose-bytes"
+    sha = hashlib.sha256(pose_bytes).hexdigest()
+    blob = tmp_path / "models" / "blobs" / f"{sha}.onnx"
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    blob.write_bytes(pose_bytes)
+    bundle_dir = tmp_path / f"bundle_{strategy}"
+
+    cr._write_bundle(
+        bundle_dir=bundle_dir,
+        out_dir=out_dir,
+        pose_model=blob,
+        profiles_dir=None,
+        strategy=strategy,
+        selected_model=f"{strategy}_model",
+        parent_run_ids=["parent_a"],
+        inference_cost={},
+        experimental=strategy == "weight_average",
+        embed_dim=8,
+        num_joints=17,
+        label_summary={},
+    )
+
+    pose_dst = bundle_dir / blob.name
+    manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["strategy"] == strategy
+    assert manifest["models"]["pose"]["path"] == blob.name
+    assert manifest["models"]["pose"]["sha256"] == sha == sha256_file(pose_dst)
+    try:
+        assert os.path.samefile(blob, pose_dst)
+    except OSError:
+        pytest.skip("hard links are not supported on this filesystem")
 
 
 def test_weight_average_rejects_mismatched_shapes(tmp_path: Path) -> None:

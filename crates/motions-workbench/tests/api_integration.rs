@@ -1487,6 +1487,8 @@ async fn testing_videos_import_and_evaluate_enforce_isolation_and_no_fallback() 
             detector_model_sha256: None,
             source_joint_map: None,
             source_landmarks_sha256: None,
+            source_video_sha256: None,
+            extraction_config_fingerprint: None,
         },
         frames,
     };
@@ -1997,6 +1999,8 @@ async fn slice_1a_custom_exercises_signals_cards_intervals_and_mcp_e2e() {
                 detector_model_sha256: None,
                 source_joint_map: None,
                 source_landmarks_sha256: None,
+                source_video_sha256: None,
+                extraction_config_fingerprint: None,
             },
             frames,
         }
@@ -2569,6 +2573,8 @@ async fn slice_1b_tags_reference_rule_p1_p4_and_mcp_tools_e2e() {
                 detector_model_sha256: None,
                 source_joint_map: None,
                 source_landmarks_sha256: None,
+                source_video_sha256: None,
+                extraction_config_fingerprint: None,
             },
             frames,
         }
@@ -3808,7 +3814,7 @@ async fn slice_3_models_register_joint_map_validation_e2e() {
 async fn slice_3_dots_import_canonical_raw_sidecar_and_promotion_boundary_e2e() {
     use std::collections::BTreeMap;
     use motions_core::{CoordinateSpace, SkeletonId, Split};
-    use motions_workbench::state::VideoEntry;
+    use motions_workbench::state::{StorageOrigin, VideoEntry};
     use sha2::{Digest, Sha256};
 
     let work = s23_work_dir("s3_import_dots_it");
@@ -3855,6 +3861,8 @@ async fn slice_3_dots_import_canonical_raw_sidecar_and_promotion_boundary_e2e() 
             camera_view: Some("side".to_string()),
             reps_proposed: false,
             tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
         });
         idx.save_atomic(&state.index_path).unwrap();
     }
@@ -4565,7 +4573,7 @@ async fn v011_rubric_target_joints_roundtrip_migration_and_card_split_freshness(
     use std::fs;
     use motions_core::Split;
     use motions_workbench::migrate_legacy_data_rubrics;
-    use motions_workbench::state::VideoEntry;
+    use motions_workbench::state::{StorageOrigin, VideoEntry};
 
     let work = std::env::temp_dir().join(format!(
         "motions_v011_rubric_it_{}_{}",
@@ -4805,6 +4813,8 @@ async fn v011_rubric_target_joints_roundtrip_migration_and_card_split_freshness(
             camera_view: Some("side".to_string()),
             reps_proposed: true,
             tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
         });
         idx.save_atomic(&state.index_path).unwrap();
     }
@@ -4917,7 +4927,8 @@ async fn adr038_sessions_lines_lineage_and_combine_e2e() {
     use motions_core::{CoordinateSpace, DotTable, DotTableFrame, DotTableHeader, Keypoint, Split};
     use motions_inference::write_dot_table;
     use motions_workbench::state::{
-        LabelStatus, ModelEntry, RepLabel, TrainingRunEntry, TrainingRunMetrics, VideoEntry,
+        LabelStatus, ModelEntry, RepLabel, StorageOrigin, TrainingRunEntry, TrainingRunMetrics,
+        VideoEntry,
     };
     use motions_workbench::{RunPromotionStatus, TrainingSessionStatus};
 
@@ -5052,6 +5063,8 @@ async fn adr038_sessions_lines_lineage_and_combine_e2e() {
                 detector_model_sha256: None,
                 source_joint_map: None,
                 source_landmarks_sha256: None,
+                source_video_sha256: None,
+                extraction_config_fingerprint: None,
             },
             frames,
         };
@@ -5080,6 +5093,8 @@ async fn adr038_sessions_lines_lineage_and_combine_e2e() {
             camera_view: None,
             reps_proposed: false,
             tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
         };
         let mut idx = state.index.write().await;
         idx.videos = vec![
@@ -5491,6 +5506,1928 @@ async fn adr038_sessions_lines_lineage_and_combine_e2e() {
         assert!(parsed.is_object(), "{uri} context must be a JSON object: {parsed}");
         assert!(text.contains(must_contain), "{uri} context must mention {must_contain}: {text}");
     }
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_model_registry_dedupes_local_registration_and_new_session_discovers_without_active() {
+    use sha2::{Digest, Sha256};
+
+    let work = s23_work_dir("shared_models_it");
+    let fake_root = s23_fake_root(&work);
+    let catalog = work.join("catalog");
+    let data_dir2_parent = catalog.join("sessions");
+    let state1 = AppState::new(
+        fake_root.clone(),
+        catalog.clone(),
+        repo_root().join("ui"),
+        work.join("bundle1"),
+    )
+    .unwrap();
+    let shared_models = state1.shared_models_dir.clone();
+    assert_eq!(shared_models, catalog.join("models"));
+    let app = build_router(state1.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state1.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let source = work.join("local_pose.onnx");
+    let bytes = b"synthetic shared-registry pose model weights";
+    std::fs::write(&source, bytes).unwrap();
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let expected_blob = shared_models.join("blobs").join(format!("{sha}.onnx"));
+    let anchors_map = json!({
+        "left_shoulder": 0,
+        "right_shoulder": 1,
+        "left_hip": 2,
+        "right_hip": 3
+    });
+
+    let (code, reg_a) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": "local_alias_a",
+            "name": "Local Alias A",
+            "local_path": source.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": "Apache-2.0",
+            "commercial_ok": true,
+            "input_size": [1, 128, 128, 3],
+            "output_format": "move_net17",
+            "joint_map": anchors_map,
+            "source_keypoint_count": 4
+        })),
+    )
+    .await;
+    assert_eq!(code, 201, "register alias A failed: {reg_a}");
+    assert_eq!(
+        reg_a["local_path"],
+        json!(expected_blob.display().to_string()),
+        "local registration must point at content-addressed shared blob: {reg_a}"
+    );
+    assert_eq!(reg_a["sha256"], json!(sha));
+
+    let (code, reg_b) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": "local_alias_b",
+            "name": "Local Alias B",
+            "local_path": source.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": "Apache-2.0",
+            "commercial_ok": false,
+            "input_size": [1, 256, 256, 3],
+            "output_format": "simple_keypoints"
+        })),
+    )
+    .await;
+    assert_eq!(code, 201, "register alias B failed: {reg_b}");
+    assert_eq!(
+        reg_b["local_path"],
+        json!(expected_blob.display().to_string())
+    );
+    assert_eq!(reg_b["sha256"], json!(sha));
+
+    assert_eq!(std::fs::read(&expected_blob).unwrap(), bytes);
+    assert!(source.is_file(), "original local model file must be preserved");
+    let blob_count = std::fs::read_dir(shared_models.join("blobs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("onnx"))
+        .count();
+    assert_eq!(blob_count, 1, "identical weights registered twice must share one blob");
+
+    {
+        let idx = state1.index.read().await;
+        assert_eq!(idx.models.len(), 2, "both aliases stay separate entries");
+        let a = idx.models.iter().find(|m| m.model_id == "local_alias_a").unwrap();
+        let b = idx.models.iter().find(|m| m.model_id == "local_alias_b").unwrap();
+        assert_eq!(a.name, "Local Alias A");
+        assert_eq!(a.output_format, motions_inference::OneStageFormat::MoveNet17);
+        assert_eq!(
+            a.joint_map,
+            Some(
+                anchors_map
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_u64().unwrap() as usize))
+                    .collect()
+            )
+        );
+        assert_eq!(a.source_keypoint_count, Some(4));
+        assert_eq!(b.name, "Local Alias B");
+        assert_eq!(b.output_format, motions_inference::OneStageFormat::SimpleKeypoints);
+        assert_eq!(b.joint_map, None);
+        assert!(!b.commercial_ok);
+        assert_eq!(idx.active_pose_model_id.as_deref(), Some("local_alias_b"));
+    }
+
+    // Create a genuinely empty second session, then open it with AppState::new.
+    let (code, created) = s23_http(
+        addr,
+        "POST",
+        "/api/training-sessions",
+        Some(&json!({ "title": "Second Shared Session" })),
+    )
+    .await;
+    assert_eq!(code, 201, "create session 2 failed: {created}");
+    assert_eq!(created["session"]["session_id"], json!("session_0002"));
+    let data_dir2 = PathBuf::from(created["session"]["data_dir"].as_str().unwrap());
+    assert!(data_dir2.starts_with(&data_dir2_parent));
+    let session2_file_text = std::fs::read_to_string(data_dir2.join("project_index.json")).unwrap();
+    let session2_file_index: motions_workbench::ProjectIndex =
+        serde_json::from_str(&session2_file_text).unwrap();
+    assert!(session2_file_index.models.is_empty());
+    assert_eq!(
+        session2_file_index.benchmark_report_path,
+        motions_workbench::state::session_benchmark_report_path(&data_dir2)
+            .display()
+            .to_string()
+    );
+
+    let state2 = AppState::new(
+        fake_root.clone(),
+        data_dir2.clone(),
+        repo_root().join("ui"),
+        work.join("bundle2"),
+    )
+    .unwrap();
+    assert_eq!(state2.shared_models_dir, shared_models);
+    {
+        let idx2 = state2.index.read().await;
+        assert!(
+            idx2.active_pose_model_id.is_none(),
+            "new session must not inherit active_pose_model_id"
+        );
+        assert!(
+            !idx2.step_updated_at_ms.contains_key("seeing_model"),
+            "new session must not mark Step 1 chosen/updated"
+        );
+        let a = idx2
+            .models
+            .iter()
+            .find(|m| m.model_id == "local_alias_a")
+            .expect("alias_a discovered from shared registry");
+        let b = idx2
+            .models
+            .iter()
+            .find(|m| m.model_id == "local_alias_b")
+            .expect("alias_b discovered from shared registry");
+        assert_eq!(a.local_path.as_deref(), Some(expected_blob.to_str().unwrap()));
+        assert_eq!(b.local_path.as_deref(), Some(expected_blob.to_str().unwrap()));
+        assert_eq!(a.name, "Local Alias A");
+        assert_eq!(a.output_format, motions_inference::OneStageFormat::MoveNet17);
+        assert_eq!(a.source_keypoint_count, Some(4));
+        assert!(a.joint_map.is_some());
+        assert_eq!(b.name, "Local Alias B");
+        assert_eq!(b.output_format, motions_inference::OneStageFormat::SimpleKeypoints);
+        assert_eq!(b.joint_map, None);
+        let pipeline = motions_workbench::compute_pipeline_status(&idx2, false, false, 0);
+        assert!(
+            !pipeline.steps[0].done,
+            "available binaries must not mark seeing_model done: {pipeline:?}"
+        );
+        assert_eq!(pipeline.next_action.unwrap().step_id, "seeing_model");
+    }
+    assert_eq!(
+        std::fs::read_dir(shared_models.join("blobs"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("onnx"))
+            .count(),
+        1,
+        "second session must not create duplicate blobs"
+    );
+    let session2_models_dir = data_dir2.join("models");
+    if let Ok(entries) = std::fs::read_dir(&session2_models_dir) {
+        assert!(
+            entries
+                .filter_map(|e| e.ok())
+                .all(|e| e.path().extension().and_then(|s| s.to_str()) != Some("onnx")),
+            "second session must not copy ONNX bytes into its local models dir"
+        );
+    }
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_model_metadata_conflict_rejects_same_id_different_sha_without_overwriting_state() {
+    use sha2::{Digest, Sha256};
+
+    let work = s23_work_dir("shared_model_conflict_it");
+    let fake_root = s23_fake_root(&work);
+    let catalog = work.join("catalog");
+    let state = AppState::new(
+        fake_root,
+        catalog.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let shared_models = state.shared_models_dir.clone();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let source_a = work.join("conflict_a.onnx");
+    let bytes_a = b"synthetic shared conflict weights A";
+    std::fs::write(&source_a, bytes_a).unwrap();
+    let sha_a = format!("{:x}", Sha256::digest(bytes_a));
+    let expected_blob_a = shared_models.join("blobs").join(format!("{sha_a}.onnx"));
+
+    let (code, reg_a) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": "conflict_alias",
+            "name": "Conflict Alias",
+            "local_path": source_a.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": "Apache-2.0",
+            "commercial_ok": true,
+            "input_size": [1, 192, 192, 3],
+            "output_format": "simple_keypoints"
+        })),
+    )
+    .await;
+    assert_eq!(code, 201, "initial register failed: {reg_a}");
+    assert_eq!(reg_a["sha256"], json!(sha_a));
+    assert_eq!(
+        reg_a["local_path"],
+        json!(expected_blob_a.display().to_string())
+    );
+
+    let source_b = work.join("conflict_b.onnx");
+    let bytes_b = b"different bytes for the same model_id";
+    std::fs::write(&source_b, bytes_b).unwrap();
+    let sha_b = format!("{:x}", Sha256::digest(bytes_b));
+    assert_ne!(sha_a, sha_b);
+
+    let (code, conflict) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": "conflict_alias",
+            "name": "Conflict Alias",
+            "local_path": source_b.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": "Apache-2.0",
+            "commercial_ok": true,
+            "input_size": [1, 192, 192, 3],
+            "output_format": "simple_keypoints"
+        })),
+    )
+    .await;
+    assert_eq!(
+        code, 409,
+        "same-ID/different-SHA registration must be a CONFLICT, not a 500: {conflict}"
+    );
+    let err_text = conflict["error"].as_str().unwrap_or_default();
+    assert!(
+        err_text.contains("shared model metadata conflict"),
+        "conflict error must surface clearly: {conflict}"
+    );
+    assert!(
+        err_text.contains(&sha_a) && err_text.contains(&sha_b),
+        "conflict error should mention both SHAs: {conflict}"
+    );
+
+    // Same id/SHA but conflicting provenance metadata is also a 409 conflict.
+    let (code, config_conflict) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": "conflict_alias",
+            "name": "Conflict Alias",
+            "local_path": source_a.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": "Proprietary",
+            "commercial_ok": false,
+            "input_size": [1, 192, 192, 3],
+            "output_format": "simple_keypoints"
+        })),
+    )
+    .await;
+    assert_eq!(
+        code, 409,
+        "same-ID/same-SHA metadata conflict must be a CONFLICT: {config_conflict}"
+    );
+    assert!(
+        config_conflict["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("shared model metadata conflict"),
+        "config conflict error must surface clearly: {config_conflict}"
+    );
+
+    // Existing index entry and metadata remain pinned to the original SHA.
+    {
+        let idx = state.index.read().await;
+        let entries: Vec<_> = idx
+            .models
+            .iter()
+            .filter(|m| m.model_id == "conflict_alias")
+            .collect();
+        assert_eq!(entries.len(), 1, "conflicting registration must not add an entry");
+        assert_eq!(entries[0].sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(
+            entries[0].local_path.as_deref(),
+            Some(expected_blob_a.to_str().unwrap())
+        );
+        assert_eq!(idx.active_pose_model_id.as_deref(), Some("conflict_alias"));
+    }
+    let discovered = motions_workbench::sessions::discover_shared_models(&shared_models);
+    let discovered_conflicts: Vec<_> = discovered
+        .iter()
+        .filter(|m| m.model_id == "conflict_alias")
+        .collect();
+    assert_eq!(discovered_conflicts.len(), 1);
+    assert_eq!(discovered_conflicts[0].sha256.as_deref(), Some(sha_a.as_str()));
+
+    let (code, models_resp) = s23_http(addr, "GET", "/api/models", None).await;
+    assert_eq!(code, 200, "{models_resp}");
+    let listed = models_resp.as_array().expect("models array");
+    let listed_conflicts: Vec<_> = listed
+        .iter()
+        .filter(|m| m["model_id"] == json!("conflict_alias"))
+        .collect();
+    assert_eq!(listed_conflicts.len(), 1);
+    assert_eq!(listed_conflicts[0]["sha256"], json!(sha_a));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn official_downloadable_same_sha_local_registration_returns_created_when_cached() {
+    use sha2::{Digest, Sha256};
+
+    let spec = motions_workbench::state::downloadable_seeing_models()
+        .into_iter()
+        .find(|m| m.model_id == "movenet_lightning")
+        .expect("official movenet_lightning spec");
+    let mut candidates = Vec::new();
+    if let Some(p) = std::env::var_os("MOTIONS_TEST_OFFICIAL_MOVENET_LIGHTNING") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        candidates.push(
+            PathBuf::from(xdg)
+                .join("org.motions.lab")
+                .join("models")
+                .join("movenet_lightning.onnx"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("org.motions.lab")
+                .join("models")
+                .join("movenet_lightning.onnx"),
+        );
+    }
+    let Some(official_path) = candidates.into_iter().find(|p| p.is_file()) else {
+        eprintln!(
+            "skipping official same-SHA local registration test: no cached movenet_lightning.onnx"
+        );
+        return;
+    };
+    let actual_sha = {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&official_path).expect("open cached official model");
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).expect("read cached official model");
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        format!("{:x}", hasher.finalize())
+    };
+    if !actual_sha.eq_ignore_ascii_case(&spec.sha256) {
+        eprintln!(
+            "skipping official same-SHA local registration test: cached file SHA mismatch"
+        );
+        return;
+    }
+
+    let work = s23_work_dir("official_local_register_it");
+    let fake_root = s23_fake_root(&work);
+    let catalog = work.join("catalog");
+    let state = AppState::new(
+        fake_root,
+        catalog.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let shared_models = state.shared_models_dir.clone();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (code, created) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": spec.model_id.clone(),
+            "name": spec.name.clone(),
+            "local_path": official_path.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": spec.licence.clone(),
+            "commercial_ok": spec.commercial_ok,
+            "input_size": spec.input_size.clone(),
+            "output_format": "move_net17"
+        })),
+    )
+    .await;
+    assert_eq!(
+        code, 201,
+        "official same-SHA local registration must return 201 CREATED: {created}"
+    );
+    assert_eq!(created["model_id"], json!(spec.model_id));
+    assert_eq!(created["sha256"], json!(actual_sha));
+    let expected_blob = shared_models.join("blobs").join(format!("{actual_sha}.onnx"));
+    assert_eq!(
+        created["local_path"],
+        json!(expected_blob.display().to_string())
+    );
+    assert!(expected_blob.is_file());
+    {
+        let idx = state.index.read().await;
+        assert_eq!(
+            idx.active_pose_model_id.as_deref(),
+            Some(spec.model_id.as_str())
+        );
+        let entry = idx
+            .models
+            .iter()
+            .find(|m| m.model_id == spec.model_id)
+            .expect("official local model entry");
+        assert_eq!(entry.sha256.as_deref(), Some(actual_sha.as_str()));
+    }
+
+    // Conflicting provenance for an official id is a 409 and leaves state unchanged.
+    let (code, conflict) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": spec.model_id.clone(),
+            "name": spec.name.clone(),
+            "local_path": official_path.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": "Proprietary",
+            "commercial_ok": false,
+            "input_size": spec.input_size.clone(),
+            "output_format": "move_net17"
+        })),
+    )
+    .await;
+    assert_eq!(
+        code, 409,
+        "official metadata conflict must be 409 CONFLICT: {conflict}"
+    );
+    assert!(
+        conflict["error"].as_str().unwrap_or_default().contains("reserved"),
+        "official conflict error must clearly name the conflict: {conflict}"
+    );
+    {
+        let idx = state.index.read().await;
+        let entries: Vec<_> = idx
+            .models
+            .iter()
+            .filter(|m| m.model_id == spec.model_id)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].sha256.as_deref(), Some(actual_sha.as_str()));
+        assert_eq!(entries[0].licence, spec.licence);
+        assert_eq!(
+            idx.active_pose_model_id.as_deref(),
+            Some(spec.model_id.as_str())
+        );
+    }
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn model_metadata_io_failure_stays_internal_server_error() {
+    let work = s23_work_dir("model_metadata_io_it");
+    let fake_root = s23_fake_root(&work);
+    let catalog = work.join("catalog");
+    let state = AppState::new(
+        fake_root,
+        catalog.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let shared_models = state.shared_models_dir.clone();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let source = work.join("io_fail.onnx");
+    std::fs::write(&source, b"synthetic IO failure weights").unwrap();
+    // Make metadata persistence fail with an IO error after blob ingest succeeds.
+    std::fs::create_dir_all(&shared_models).unwrap();
+    std::fs::write(shared_models.join("metadata"), b"not a directory").unwrap();
+
+    let (code, body) = s23_http(
+        addr,
+        "POST",
+        "/api/models/register",
+        Some(&json!({
+            "model_id": "io_fail_alias",
+            "name": "IO Fail Alias",
+            "local_path": source.display().to_string(),
+            "skeleton_id": "coco17",
+            "licence": "Apache-2.0",
+            "commercial_ok": true,
+            "input_size": [1, 192, 192, 3],
+            "output_format": "simple_keypoints"
+        })),
+    )
+    .await;
+    assert_eq!(
+        code, 500,
+        "non-conflict metadata IO failure must remain 500: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("failed to record shared model metadata"),
+        "IO failure body must surface metadata persistence error: {body}"
+    );
+    assert!(state.index.read().await.models.is_empty());
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extract_job_waits_for_fingerprint_lock_cancels_cleanly_and_reuses_published_cache() {
+    use motions_core::{
+        CoordinateSpace, DotTable, DotTableFrame, DotTableHeader, Keypoint, SkeletonId, Split,
+    };
+    use motions_inference::OneStageFormat;
+    use motions_workbench::dot_cache::{
+        DOT_EXTRACTION_CACHE_VERSION, ExtractionDecoderConfig, ExtractionFingerprintInputs,
+        compute_extraction_fingerprint, dot_cache_lock_path, dot_cache_path,
+        publish_cached_dot_table, stamp_table_provenance,
+    };
+    use motions_workbench::state::{ModelEntry, StorageOrigin, VideoEntry};
+
+    let work = s23_work_dir("extract_lock_it");
+    let fake_root = s23_fake_root(&work);
+    let data_dir = work.join("data");
+    let state = AppState::new(
+        fake_root,
+        data_dir.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Deliberately invalid media/ONNX bytes: only cache reuse paths may succeed.
+    let source_path = work.join("shared_source.mp4");
+    std::fs::write(&source_path, b"api integration shared source bytes").unwrap();
+    let model_path = work.join("fake_pose.onnx");
+    std::fs::write(&model_path, b"api integration invalid onnx bytes").unwrap();
+    let source_sha = motions_inference::sha256_file(&source_path).unwrap();
+    let model_sha = motions_inference::sha256_file(&model_path).unwrap();
+    let model_id = "lock_pose".to_string();
+    let tracker_cfg = state.index.read().await.settings.tracker;
+    {
+        let mut idx = state.index.write().await;
+        idx.models.push(ModelEntry {
+            model_id: model_id.clone(),
+            name: "Lock Pose".to_string(),
+            architecture: "1-stage".to_string(),
+            skeleton_id: SkeletonId::Coco17,
+            licence: "Apache-2.0".to_string(),
+            commercial_ok: true,
+            status: "registered".to_string(),
+            local_path: Some(model_path.display().to_string()),
+            sha256: Some(model_sha.clone()),
+            input_size: vec![1, 192, 192, 3],
+            output_format: OneStageFormat::MoveNet17,
+            joint_map: None,
+            source_keypoint_count: None,
+            notes: "lock integration fixture".to_string(),
+        });
+        idx.active_pose_model_id = Some(model_id.clone());
+        idx.videos.push(VideoEntry {
+            video_id: "vid_lock".to_string(),
+            filename: "vid_lock.mp4".to_string(),
+            local_path: source_path.display().to_string(),
+            person_id: "person_lock".to_string(),
+            exercise_id: "squat".to_string(),
+            split: Split::Train,
+            is_reference: false,
+            width: 640,
+            height: 480,
+            fps: 30.0,
+            duration_ms: 1000,
+            dot_table_path: None,
+            imported_at_ms: 1_700_000_000_000,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: Some("side".to_string()),
+            reps_proposed: false,
+            tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
+        });
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+    let inputs = ExtractionFingerprintInputs {
+        cache_format_version: DOT_EXTRACTION_CACHE_VERSION,
+        source_video_sha256: source_sha.clone(),
+        pose_model_id: model_id.clone(),
+        pose_model_version: "1.0.0".to_string(),
+        pose_model_sha256: model_sha.clone(),
+        detector_model_id: None,
+        detector_model_sha256: None,
+        skeleton_id: SkeletonId::Coco17,
+        decoder: ExtractionDecoderConfig {
+            output_format: OneStageFormat::MoveNet17,
+            input_width: 192,
+            input_height: 192,
+        },
+        joint_map: None,
+        tracker: tracker_cfg,
+    };
+    let fp = compute_extraction_fingerprint(&inputs);
+    let lock_path = dot_cache_lock_path(&state.catalog_root, &fp);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().expect("hold extraction fingerprint lock");
+
+    async fn wait_for_started(addr: SocketAddr, job_id: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (code, job) = s23_http(addr, "GET", &format!("/api/jobs/{job_id}"), None).await;
+            assert_eq!(code, 200, "{job}");
+            let started = job["logs"].as_array().is_some_and(|logs| {
+                logs.iter().any(|line| {
+                    line.as_str()
+                        .is_some_and(|l| l.contains("Starting Rust dot extraction"))
+                })
+            });
+            if started {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "job did not start: {job}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    // 1) Cancellation while waiting on the lock settles promptly without committing output.
+    let (code, started) = s23_http(
+        addr,
+        "POST",
+        "/api/jobs/extract",
+        Some(&json!({
+            "video_ids": ["vid_lock"],
+            "pose_model_id": model_id.clone(),
+            "skip_existing": false,
+            "reextract_mismatched": false
+        })),
+    )
+    .await;
+    assert_eq!(code, 202, "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+    wait_for_started(addr, &job_id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let cancel_started = std::time::Instant::now();
+    let (code, cancelled) =
+        s23_http(addr, "POST", &format!("/api/jobs/{job_id}/cancel"), Some(&json!({}))).await;
+    assert_eq!(code, 200, "{cancelled}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (_, job) = s23_http(addr, "GET", &format!("/api/jobs/{job_id}"), None).await;
+        if job["status"] == json!("cancelled") && state.active_job_count() == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "cancel did not settle: {job}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancel_started.elapsed() < std::time::Duration::from_secs(3),
+        "cancellation while waiting for lock must be prompt"
+    );
+    assert!(!data_dir.join("dots/vid_lock.json").exists());
+    assert!(!dot_cache_path(&state.catalog_root, &fp).exists());
+    assert!(lock_path.is_file(), "lock file must remain stable");
+
+    // 2) Another extractor publishes while this job waits; the waiter re-checks the cache
+    // after acquiring the lock and reuses the result without running ffmpeg/ONNX.
+    let (code, started) = s23_http(
+        addr,
+        "POST",
+        "/api/jobs/extract",
+        Some(&json!({
+            "video_ids": ["vid_lock"],
+            "pose_model_id": model_id.clone(),
+            "skip_existing": false,
+            "reextract_mismatched": false
+        })),
+    )
+    .await;
+    assert_eq!(code, 202, "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+    wait_for_started(addr, &job_id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let skeleton = SkeletonId::Coco17;
+    let mut cached_table = DotTable {
+        header: DotTableHeader {
+            video_id: "origin_video".to_string(),
+            person_id: "origin_person".to_string(),
+            source_fps: 30.0,
+            width: 640,
+            height: 480,
+            duration_ms: 33,
+            skeleton_id: skeleton,
+            joint_names: skeleton
+                .joint_names()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            coordinate_space: CoordinateSpace::Pixels,
+            pose_model_id: model_id.clone(),
+            pose_model_version: "1.0.0".to_string(),
+            pose_model_sha256: model_sha.clone(),
+            detector_model_id: None,
+            detector_model_sha256: None,
+            source_joint_map: None,
+            source_landmarks_sha256: None,
+            source_video_sha256: None,
+            extraction_config_fingerprint: None,
+        },
+        frames: vec![DotTableFrame {
+            frame_index: 0,
+            timestamp_ms: 0,
+            person_bbox: None,
+            keypoints: vec![Keypoint::new(12.0, 34.0, 0.9); skeleton.num_joints()],
+        }],
+    };
+    stamp_table_provenance(&mut cached_table, &inputs).unwrap();
+    publish_cached_dot_table(&state.catalog_root, &inputs, &cached_table).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (_, waiting_job) = s23_http(addr, "GET", &format!("/api/jobs/{job_id}"), None).await;
+    assert_eq!(
+        waiting_job["status"],
+        json!("running"),
+        "publication must not let the waiter bypass the still-held lock: {waiting_job}"
+    );
+    drop(lock_file);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let finished = loop {
+        let (_, job) = s23_http(addr, "GET", &format!("/api/jobs/{job_id}"), None).await;
+        if matches!(
+            job["status"].as_str().unwrap_or(""),
+            "succeeded" | "failed" | "cancelled"
+        ) {
+            break job;
+        }
+        assert!(std::time::Instant::now() < deadline, "job did not finish: {job}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(finished["status"], json!("succeeded"), "{finished}");
+    assert_eq!(finished["stats"]["extracted"], json!(1), "{finished}");
+    assert_eq!(finished["stats"]["cache_hits"], json!(1), "{finished}");
+    assert!(
+        finished["logs"].as_array().is_some_and(|logs| logs.iter().any(|l| {
+            l.as_str()
+                .is_some_and(|line| line.contains("Reused cached dot table"))
+        })),
+        "{finished}"
+    );
+    let session_dots = data_dir.join("dots/vid_lock.json");
+    assert!(session_dots.is_file(), "session dot table must be committed from cache");
+    let table = motions_inference::read_dot_table(&session_dots).unwrap();
+    assert_eq!(table.header.video_id, "vid_lock");
+    assert_eq!(table.header.person_id, "person_lock");
+    assert_eq!(table.header.source_video_sha256, Some(source_sha));
+    assert_eq!(table.header.extraction_config_fingerprint, Some(fp));
+
+    // Wait for the background job scope to release before cleanup.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.active_job_count() > 0 {
+        assert!(std::time::Instant::now() < deadline, "job scope did not release");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_waits_bounded_for_shared_python_env_lock_and_recovers() {
+    let work = s23_work_dir("health_python_lock_it");
+    let fake_root = s23_fake_root(&work);
+    let catalog = work.join("catalog");
+    let state = AppState::new(
+        fake_root,
+        catalog.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let lock_path = catalog.join("training").join(".venv.lock");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().expect("hold exclusive python env lock");
+
+    let started = std::time::Instant::now();
+    let (code, health) = s23_http(addr, "GET", "/api/health", None).await;
+    let elapsed = started.elapsed();
+    assert_eq!(code, 200, "health schema remains 200: {health}");
+    assert_eq!(health["ok"], json!(true));
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "health must not wait unbounded for python env lock: elapsed={elapsed:?}"
+    );
+    assert_eq!(health["environment"]["python_training_ready"], json!(false));
+    let issue = health["environment"]["python_issue"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        issue.contains("busy") && issue.contains("lock"),
+        "health must report the bounded lock wait clearly: {health}"
+    );
+    assert!(health["environment"]["training_scripts_ready"].is_boolean());
+
+    drop(lock_file);
+    let (code, health_after) = s23_http(addr, "GET", "/api/health", None).await;
+    assert_eq!(code, 200, "{health_after}");
+    let issue_after = health_after["environment"]["python_issue"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !issue_after.contains("busy"),
+        "health must recover once the exclusive lock is released: {health_after}"
+    );
+    assert_eq!(
+        health_after["environment"]["training_scripts_ready"],
+        json!(true),
+        "health must refresh runtime training files after acquiring the shared lock: {health_after}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+// ============================================================================
+// Bounded raw media storage & ownership semantics.
+// ============================================================================
+
+#[tokio::test]
+async fn video_deletion_cleans_only_owned_or_contained_legacy_media() {
+    use motions_core::Split;
+    use motions_workbench::state::{StorageOrigin, TestingVideoEntry, VideoEntry};
+
+    let work = s23_work_dir("media_delete_policy");
+    let data_dir = work.join("data");
+    let state = AppState::new(
+        repo_root(),
+        data_dir.clone(),
+        repo_root().join("ui"),
+        data_dir.join("bundle"),
+    )
+    .unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let videos_dir = data_dir.join("videos");
+    let testing_dir = data_dir.join("testing_videos");
+    let media_blobs = state.catalog_root.join("media_blobs");
+    std::fs::create_dir_all(&videos_dir).unwrap();
+    std::fs::create_dir_all(&testing_dir).unwrap();
+    std::fs::create_dir_all(&media_blobs).unwrap();
+
+    let external = work.join("external_source.mp4");
+    std::fs::write(&external, b"external source").unwrap();
+    let legacy_outside = work.join("legacy_outside.mp4");
+    std::fs::write(&legacy_outside, b"legacy outside").unwrap();
+    let legacy_inside = videos_dir.join("vid_legacy_upload.mp4");
+    std::fs::write(&legacy_inside, b"legacy owned upload").unwrap();
+    let legacy_testing_inside = testing_dir.join("testvid_legacy_upload.mp4");
+    std::fs::write(&legacy_testing_inside, b"legacy owned testing upload").unwrap();
+
+    let managed_bytes = b"managed blob bytes";
+    let managed_sha = motions_inference::sha256_bytes(managed_bytes);
+    let global_blob = media_blobs.join(&managed_sha);
+    std::fs::write(&global_blob, managed_bytes).unwrap();
+    let managed_train_link = videos_dir.join("vid_managed_clip.mp4");
+    let managed_test_link = testing_dir.join("testvid_managed_clip.mp4");
+    std::fs::hard_link(&global_blob, &managed_train_link).unwrap();
+    std::fs::hard_link(&global_blob, &managed_test_link).unwrap();
+
+    let testing_external = work.join("testing_external.mp4");
+    std::fs::write(&testing_external, b"testing external").unwrap();
+
+    let make_video = |id: &str, path: &std::path::Path, origin: StorageOrigin, sha: Option<String>| {
+        let mut v = VideoEntry {
+            video_id: id.to_string(),
+            filename: "clip.mp4".to_string(),
+            local_path: path.display().to_string(),
+            person_id: "p_media".to_string(),
+            exercise_id: "squat".to_string(),
+            split: Split::Train,
+            is_reference: false,
+            width: 160,
+            height: 120,
+            fps: 10.0,
+            duration_ms: 300,
+            dot_table_path: None,
+            imported_at_ms: 1,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: None,
+            reps_proposed: false,
+            tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
+        };
+        v.set_media_storage(sha, origin);
+        v
+    };
+    {
+        let mut idx = state.index.write().await;
+        idx.videos.push(make_video(
+            "vid_external",
+            &external,
+            StorageOrigin::ExternalReference,
+            Some("a".repeat(64)),
+        ));
+        idx.videos.push(make_video(
+            "vid_legacy_outside",
+            &legacy_outside,
+            StorageOrigin::ExternalReference,
+            None,
+        ));
+        idx.videos.push(make_video(
+            "vid_legacy_inside",
+            &legacy_inside,
+            StorageOrigin::ExternalReference,
+            None,
+        ));
+        idx.videos.push(make_video(
+            "vid_managed",
+            &managed_train_link,
+            StorageOrigin::ManagedBlobLink,
+            Some(managed_sha.clone()),
+        ));
+        idx.testing_videos.push(TestingVideoEntry {
+            video_id: "testvid_external".to_string(),
+            filename: "testing_external.mp4".to_string(),
+            local_path: testing_external.display().to_string(),
+            exercise_id: "squat".to_string(),
+            width: 160,
+            height: 120,
+            fps: 10.0,
+            duration_ms: 300,
+            dot_table_path: None,
+            uploaded_at_ms: 1,
+            source_sha256: Some("b".repeat(64)),
+            storage_origin: StorageOrigin::ExternalReference,
+        });
+        idx.testing_videos.push(TestingVideoEntry {
+            video_id: "testvid_legacy_inside".to_string(),
+            filename: "testvid_legacy_upload.mp4".to_string(),
+            local_path: legacy_testing_inside.display().to_string(),
+            exercise_id: "squat".to_string(),
+            width: 160,
+            height: 120,
+            fps: 10.0,
+            duration_ms: 300,
+            dot_table_path: None,
+            uploaded_at_ms: 1,
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
+        });
+        idx.testing_videos.push(TestingVideoEntry {
+            video_id: "testvid_managed".to_string(),
+            filename: "testvid_managed_clip.mp4".to_string(),
+            local_path: managed_test_link.display().to_string(),
+            exercise_id: "squat".to_string(),
+            width: 160,
+            height: 120,
+            fps: 10.0,
+            duration_ms: 300,
+            dot_table_path: None,
+            uploaded_at_ms: 1,
+            source_sha256: Some(managed_sha.clone()),
+            storage_origin: StorageOrigin::ManagedBlobLink,
+        });
+        idx.save_atomic(&state.index_path).unwrap();
+    }
+
+    for id in [
+        "vid_external",
+        "vid_legacy_outside",
+        "vid_legacy_inside",
+        "vid_managed",
+    ] {
+        let resp = raw_http(addr, "DELETE", &format!("/api/videos/{id}"), "", None).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "delete {id}: {resp}");
+    }
+    for id in [
+        "testvid_external",
+        "testvid_legacy_inside",
+        "testvid_managed",
+    ] {
+        let resp = raw_http(addr, "DELETE", &format!("/api/testing/videos/{id}"), "", None).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "delete {id}: {resp}");
+    }
+
+    assert!(external.is_file(), "explicit external reference must be preserved");
+    assert!(legacy_outside.is_file(), "arbitrary external legacy path must never be deleted");
+    assert!(!legacy_inside.exists(), "contained legacy training upload should be cleaned");
+    assert!(
+        !legacy_testing_inside.exists(),
+        "contained legacy testing upload should be cleaned"
+    );
+    assert!(!managed_train_link.exists(), "managed training link should be removed");
+    assert!(!managed_test_link.exists(), "managed testing link should be removed");
+    assert!(testing_external.is_file(), "testing external reference must be preserved");
+    assert!(global_blob.is_file(), "shared global media blob must never be deleted");
+    assert_eq!(std::fs::read(&global_blob).unwrap(), managed_bytes);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+async fn post_media_multipart(
+    addr: SocketAddr,
+    path: &str,
+    fields: &[(&str, &str)],
+    file_name: &str,
+    file_bytes: &[u8],
+) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let boundary = "----MotionsMediaStoreBoundary";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: video/mp4\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let code: u16 = text
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = text
+        .find("\r\n\r\n")
+        .map(|idx| text[idx + 4..].to_string())
+        .unwrap_or_default();
+    let parsed = serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body }));
+    (code, parsed)
+}
+
+#[tokio::test]
+async fn managed_media_uploads_dedupe_across_sessions_and_pipelines() {
+    use std::os::unix::fs::MetadataExt;
+
+    let work = s23_work_dir("media_upload_dedupe");
+    let sample_mp4 = work.join("sample.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:r=10:d=0.3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            sample_mp4.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("ffmpeg must be installed to run media upload test");
+    assert!(status.success(), "ffmpeg failed generating sample.mp4");
+    let mp4_bytes = std::fs::read(&sample_mp4).unwrap();
+    let mp4_sha = motions_inference::sha256_bytes(&mp4_bytes);
+
+    let catalog_root = work.join("catalog");
+    let state1 = AppState::new(
+        repo_root(),
+        catalog_root.clone(),
+        repo_root().join("ui"),
+        catalog_root.join("bundle"),
+    )
+    .unwrap();
+    let session2_dir = catalog_root.join("sessions/session_0002");
+    let state2 = AppState::new(
+        repo_root(),
+        session2_dir.clone(),
+        repo_root().join("ui"),
+        session2_dir.join("bundle"),
+    )
+    .unwrap();
+    assert_eq!(state1.catalog_root, state2.catalog_root);
+    assert_eq!(state1.catalog_root, catalog_root);
+
+    let start = |state: AppState| async move {
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.set_listen_addr(addr);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, server)
+    };
+    let (addr1, server1) = start(state1.clone()).await;
+    let (addr2, server2) = start(state2.clone()).await;
+
+    let import_body = json!({ "path": sample_mp4.display().to_string(), "exercise_id": "squat" });
+    let resp1 = raw_http(addr1, "POST", "/api/testing/videos/import", "", Some(&import_body)).await;
+    assert!(resp1.starts_with("HTTP/1.1 201"), "session1 testing import: {resp1}");
+    let tv1 = json_body(&resp1);
+    let resp2 = raw_http(addr2, "POST", "/api/testing/videos/import", "", Some(&import_body)).await;
+    assert!(resp2.starts_with("HTTP/1.1 201"), "session2 testing import: {resp2}");
+    let tv2 = json_body(&resp2);
+
+    let local1 = PathBuf::from(tv1["local_path"].as_str().unwrap());
+    let local2 = PathBuf::from(tv2["local_path"].as_str().unwrap());
+    assert_ne!(local1, local2);
+    assert_ne!(local1, catalog_root.join("media_blobs").join(&mp4_sha));
+    assert_ne!(local2, catalog_root.join("media_blobs").join(&mp4_sha));
+    assert!(local1.starts_with(catalog_root.join("testing_videos")));
+    assert!(local2.starts_with(session2_dir.join("testing_videos")));
+    assert_eq!(tv1["source_sha256"], json!(mp4_sha));
+    assert_eq!(tv2["source_sha256"], json!(mp4_sha));
+    assert_eq!(tv1["storage_origin"], json!("managed_blob_link"));
+    assert_eq!(tv2["storage_origin"], json!("managed_blob_link"));
+    assert!(sample_mp4.is_file(), "testing import must preserve the source path");
+
+    let global_blob = catalog_root.join("media_blobs").join(&mp4_sha);
+    assert!(global_blob.is_file());
+    assert_eq!(std::fs::read(&global_blob).unwrap(), mp4_bytes);
+    assert_eq!(std::fs::read(&local1).unwrap(), mp4_bytes);
+    assert_eq!(std::fs::read(&local2).unwrap(), mp4_bytes);
+    let global_ino = std::fs::metadata(&global_blob).unwrap().ino();
+    assert_eq!(std::fs::metadata(&local1).unwrap().ino(), global_ino);
+    assert_eq!(std::fs::metadata(&local2).unwrap().ino(), global_ino);
+    let blob_files: Vec<_> = std::fs::read_dir(catalog_root.join("media_blobs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(blob_files, vec![mp4_sha.clone()], "identical content must share one global blob");
+
+    // Training multipart upload of the same bytes reuses the same global blob while
+    // staying isolated in the Training pipeline list.
+    let (upload_code, train_created) = post_media_multipart(
+        addr1,
+        "/api/videos/upload",
+        &[("person_id", "p_shared"), ("exercise_id", "squat")],
+        "train_clip.mp4",
+        &mp4_bytes,
+    )
+    .await;
+    assert_eq!(upload_code, 201, "training upload: {train_created}");
+    assert_eq!(train_created["source_sha256"], json!(mp4_sha));
+    assert_eq!(train_created["storage_origin"], json!("managed_blob_link"));
+    let train_local = PathBuf::from(train_created["local_path"].as_str().unwrap());
+    assert!(train_local.is_file());
+    assert!(train_local.starts_with(catalog_root.join("videos")));
+    assert_ne!(train_local, local1);
+    assert_eq!(std::fs::metadata(&train_local).unwrap().ino(), global_ino);
+    let blob_files_after_train: Vec<_> = std::fs::read_dir(catalog_root.join("media_blobs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(blob_files_after_train, vec![mp4_sha.clone()]);
+
+    // Training/Testing lists stay isolated even though both entries share one blob.
+    let train_list = raw_http(addr1, "GET", "/api/videos", "", None).await;
+    assert!(train_list.starts_with("HTTP/1.1 200"));
+    let train_list = json_body(&train_list);
+    assert_eq!(train_list["total"], json!(1));
+    assert_eq!(train_list["videos"][0]["video_id"], train_created["video_id"]);
+    let testing_list = raw_http(addr1, "GET", "/api/testing/videos", "", None).await;
+    assert!(testing_list.starts_with("HTTP/1.1 200"));
+    let testing_list = json_body(&testing_list);
+    assert_eq!(testing_list["total"], json!(1));
+    assert_eq!(testing_list["videos"][0]["video_id"], tv1["video_id"]);
+
+    // Deleting one session's entry removes only its own link/copy.
+    let del_test = raw_http(
+        addr1,
+        "DELETE",
+        &format!("/api/testing/videos/{}", tv1["video_id"].as_str().unwrap()),
+        "",
+        None,
+    )
+    .await;
+    assert!(del_test.starts_with("HTTP/1.1 200"), "{del_test}");
+    assert!(!local1.exists());
+    assert!(local2.is_file());
+    assert!(train_local.is_file());
+    assert!(global_blob.is_file());
+    assert!(sample_mp4.is_file());
+
+    // Save failure after managed ingestion removes the newly created session link
+    // without deleting the global blob or the user's source.
+    let session3_dir = catalog_root.join("sessions/session_0003");
+    let state3 = AppState::new(
+        repo_root(),
+        session3_dir.clone(),
+        repo_root().join("ui"),
+        session3_dir.join("bundle"),
+    )
+    .unwrap();
+    let stuck_index = session3_dir.join("blocked_index_target");
+    std::fs::create_dir_all(&stuck_index).unwrap();
+    let mut broken_state = state3.clone();
+    broken_state.index_path = stuck_index;
+    let (addr3, server3) = start(broken_state).await;
+    let failed_import = raw_http(
+        addr3,
+        "POST",
+        "/api/testing/videos/import",
+        "",
+        Some(&import_body),
+    )
+    .await;
+    assert!(
+        failed_import.starts_with("HTTP/1.1 500"),
+        "save failure should return 500: {failed_import}"
+    );
+    let leftover_links: Vec<_> = std::fs::read_dir(session3_dir.join("testing_videos"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        leftover_links.is_empty(),
+        "failed index save must clean up session link: {leftover_links:?}"
+    );
+    assert!(
+        state3.index.read().await.testing_videos.is_empty(),
+        "failed index save must not leave a ghost in-memory entry"
+    );
+    assert!(global_blob.is_file(), "global blob must remain for catalog-aware GC");
+    assert!(sample_mp4.is_file(), "user source must remain untouched");
+
+    server1.abort();
+    server2.abort();
+    server3.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_maintenance_and_purge_routes_e2e() {
+    use motions_core::Split;
+    use motions_workbench::autostart::{ServerRecord, write_server_record};
+    use motions_workbench::state::{ProjectIndex, StorageOrigin, VideoEntry};
+
+    fn age_path(path: &std::path::Path) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap_or_else(|e| panic!("open {} to age mtime: {e}", path.display()));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .expect("set old mtime");
+    }
+
+    fn add_managed_video(
+        data_dir: &std::path::Path,
+        video_id: &str,
+        local_link: &std::path::Path,
+        sha: &str,
+    ) {
+        let index_path = data_dir.join("project_index.json");
+        let mut idx: ProjectIndex =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        idx.videos.push(VideoEntry {
+            video_id: video_id.to_string(),
+            filename: format!("{video_id}.mp4"),
+            local_path: local_link.display().to_string(),
+            person_id: "person_e2e".to_string(),
+            exercise_id: "squat".to_string(),
+            split: Split::Train,
+            is_reference: false,
+            width: 160,
+            height: 120,
+            fps: 10.0,
+            duration_ms: 300,
+            dot_table_path: None,
+            imported_at_ms: 1,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: None,
+            reps_proposed: false,
+            tags: Vec::new(),
+            source_sha256: Some(sha.to_string()),
+            storage_origin: StorageOrigin::ManagedBlobLink,
+        });
+        idx.save_atomic(&index_path).unwrap();
+    }
+
+    let work = s23_work_dir("storage_maintenance_routes_e2e");
+    let fake_root = s23_fake_root(&work);
+    let data_dir = work.join("data");
+    let state = AppState::new(
+        fake_root,
+        data_dir.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    assert_eq!(state.session_id, "session_0001");
+    let catalog_root = state.catalog_root.clone();
+
+    let (code, created2) = s23_http(
+        addr,
+        "POST",
+        "/api/training-sessions",
+        Some(&json!({ "title": "Disposable" })),
+    )
+    .await;
+    assert_eq!(code, 201, "create session_0002: {created2}");
+    let session2_id = created2["session"]["session_id"].as_str().unwrap().to_string();
+    let session2_dir = PathBuf::from(created2["session"]["data_dir"].as_str().unwrap());
+
+    let (code, created3) = s23_http(
+        addr,
+        "POST",
+        "/api/training-sessions",
+        Some(&json!({ "title": "Keeper" })),
+    )
+    .await;
+    assert_eq!(code, 201, "create session_0003: {created3}");
+    let session3_id = created3["session"]["session_id"].as_str().unwrap().to_string();
+    let session3_dir = PathBuf::from(created3["session"]["data_dir"].as_str().unwrap());
+
+    // --- action field conflict + confirmation validation ---
+    let patch_session = |sid: String, body: serde_json::Value| async move {
+        s23_http(
+            addr,
+            "PATCH",
+            &format!("/api/training-sessions/{sid}"),
+            Some(&body),
+        )
+        .await
+    };
+    let (code, conflict1) = patch_session(
+        session2_id.clone(),
+        json!({ "purge": "dry_run", "title": "Mixed" }),
+    )
+    .await;
+    assert_eq!(code, 400, "purge+title conflict: {conflict1}");
+    assert_eq!(conflict1["reason_code"], json!("storage_action_fields_conflict"));
+    let (code, conflict2) = patch_session(
+        session2_id.clone(),
+        json!({
+            "maintenance": "dry_run",
+            "purge": "apply",
+            "purge_confirm": session2_id,
+        }),
+    )
+    .await;
+    assert_eq!(code, 400, "purge+maintenance conflict: {conflict2}");
+    assert_eq!(conflict2["reason_code"], json!("storage_action_fields_conflict"));
+    let (code, stale_confirm) = patch_session(
+        session2_id.clone(),
+        json!({ "purge": "dry_run", "purge_confirm": session2_id }),
+    )
+    .await;
+    assert_eq!(code, 400, "stale purge_confirm: {stale_confirm}");
+    assert_eq!(stale_confirm["reason_code"], json!("storage_action_fields_conflict"));
+    let (code, missing_confirm) =
+        patch_session(session2_id.clone(), json!({ "purge": "apply" })).await;
+    assert_eq!(code, 400, "missing purge_confirm: {missing_confirm}");
+    assert_eq!(missing_confirm["reason_code"], json!("purge_confirmation_required"));
+    let (code, mismatch_confirm) = patch_session(
+        session2_id.clone(),
+        json!({ "purge": "apply", "purge_confirm": "session_9999" }),
+    )
+    .await;
+    assert_eq!(code, 400, "mismatched purge_confirm: {mismatch_confirm}");
+    assert_eq!(mismatch_confirm["reason_code"], json!("purge_confirmation_mismatch"));
+    let (code, missing_session) = patch_session(
+        "session_9999".to_string(),
+        json!({ "maintenance": "dry_run" }),
+    )
+    .await;
+    assert_eq!(code, 404, "missing session maintenance: {missing_session}");
+    assert_eq!(missing_session["reason_code"], json!("session_not_found"));
+
+    // --- seed orphan global dot/media entries + old GC trash, then maintenance dry-run ---
+    let blobs_dir = catalog_root.join("media_blobs");
+    let dot_cache_dir = catalog_root.join("dot_cache");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    std::fs::create_dir_all(&dot_cache_dir).unwrap();
+    let orphan_blob = blobs_dir.join("1".repeat(64));
+    std::fs::write(&orphan_blob, b"orphan media bytes").unwrap();
+    age_path(&orphan_blob);
+    let orphan_dot = dot_cache_dir.join(format!("{}.json", "2".repeat(64)));
+    std::fs::write(&orphan_dot, b"{}").unwrap();
+    age_path(&orphan_dot);
+    let gc_old_dir = catalog_root.join(".maintenance_trash").join("gc-old");
+    std::fs::create_dir_all(&gc_old_dir).unwrap();
+    std::fs::write(gc_old_dir.join("leftover"), b"old").unwrap();
+
+    let (code, dry) = patch_session(
+        "session_0001".to_string(),
+        json!({ "maintenance": "dry_run" }),
+    )
+    .await;
+    assert_eq!(code, 200, "maintenance dry_run: {dry}");
+    assert_eq!(dry["maintenance"]["dry_run"], json!(true));
+    assert_eq!(dry["maintenance"]["applied"], json!(false));
+    let dry_candidates = dry["maintenance"]["candidates"].as_array().unwrap();
+    assert!(
+        dry_candidates
+            .iter()
+            .any(|c| c["path"] == json!(orphan_blob.display().to_string())),
+        "orphan media blob should be a dry-run candidate: {dry}"
+    );
+    assert!(
+        dry_candidates
+            .iter()
+            .any(|c| c["path"] == json!(orphan_dot.display().to_string())),
+        "orphan dot cache file should be a dry-run candidate: {dry}"
+    );
+    assert!(orphan_blob.exists());
+    assert!(orphan_dot.exists());
+    assert!(gc_old_dir.exists(), "dry-run must not delete old GC trash");
+
+    // --- purge guards: connected, nonarchived, root ---
+    let (code, connected_purge) = patch_session(
+        "session_0001".to_string(),
+        json!({ "purge": "apply", "purge_confirm": "session_0001" }),
+    )
+    .await;
+    assert_eq!(code, 409, "connected purge must refuse: {connected_purge}");
+    assert_eq!(
+        connected_purge["reason_code"],
+        json!("cannot_purge_connected_session")
+    );
+    let (code, active_purge) = patch_session(
+        session2_id.clone(),
+        json!({ "purge": "apply", "purge_confirm": session2_id }),
+    )
+    .await;
+    assert_eq!(code, 409, "nonarchived purge must refuse: {active_purge}");
+    assert_eq!(active_purge["reason_code"], json!("session_not_archived"));
+
+    let catalog_file = catalog_root.join("sessions.json");
+    let catalog_before_root_test = std::fs::read_to_string(&catalog_file).unwrap();
+    let mut catalog_json: serde_json::Value =
+        serde_json::from_str(&catalog_before_root_test).unwrap();
+    catalog_json["default_session_id"] = json!(session3_id);
+    std::fs::write(&catalog_file, serde_json::to_string_pretty(&catalog_json).unwrap()).unwrap();
+    let (code, root_purge) = patch_session(
+        session3_id.clone(),
+        json!({ "purge": "apply", "purge_confirm": session3_id }),
+    )
+    .await;
+    assert_eq!(code, 409, "root/default purge must refuse: {root_purge}");
+    assert_eq!(root_purge["reason_code"], json!("cannot_purge_root_session"));
+    std::fs::write(&catalog_file, catalog_before_root_test).unwrap();
+
+    // Archive the disposable session.
+    let (code, archived) = patch_session(
+        session2_id.clone(),
+        json!({ "status": "archived" }),
+    )
+    .await;
+    assert_eq!(code, 200, "archive session_0002: {archived}");
+    assert_eq!(archived["session"]["status"], json!("archived"));
+
+    // Seed a stale/dead-PID engine record on the archived safe target.
+    let mut dead_child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("exit 0")
+        .spawn()
+        .expect("spawn short-lived helper child");
+    let dead_pid = dead_child.id();
+    dead_child.wait().expect("wait helper child");
+    let make_dead_record = |dir: &std::path::Path| ServerRecord {
+        url: "http://127.0.0.1:9".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 9,
+        pid: dead_pid,
+        version: "test".to_string(),
+        bin_path: "/bin/false".to_string(),
+        data_dir: dir.display().to_string(),
+        started_at_ms: 1,
+    };
+    std::fs::create_dir_all(&session2_dir).unwrap();
+    write_server_record(&session2_dir, &make_dead_record(&session2_dir)).unwrap();
+    std::fs::create_dir_all(&session3_dir).unwrap();
+    write_server_record(&session3_dir, &make_dead_record(&session3_dir)).unwrap();
+
+    // Seed shared global media blobs: A becomes unreferenced after purge,
+    // B stays referenced by session_0003.
+    let shared_a = "a".repeat(64);
+    let shared_b = "b".repeat(64);
+    let blob_a = blobs_dir.join(&shared_a);
+    let blob_b = blobs_dir.join(&shared_b);
+    std::fs::write(&blob_a, b"shared a bytes").unwrap();
+    age_path(&blob_a);
+    std::fs::write(&blob_b, b"shared b bytes").unwrap();
+    age_path(&blob_b);
+    let session2_videos = session2_dir.join("videos");
+    std::fs::create_dir_all(&session2_videos).unwrap();
+    let session2_link = session2_videos.join("vid_shared_a.mp4");
+    std::fs::hard_link(&blob_a, &session2_link).unwrap();
+    add_managed_video(&session2_dir, "vid_shared_a", &session2_link, &shared_a);
+    let session3_link = session3_dir.join("videos").join("vid_shared_b.mp4");
+    add_managed_video(&session3_dir, "vid_shared_b", &session3_link, &shared_b);
+
+    // Active-job guard blocks maintenance apply and purge apply with 409.
+    let (_job_id, job_guard) = state
+        .try_create_exclusive_job("test_guard_job", "storage_test_scope")
+        .await
+        .expect("create active job guard");
+    let (code, busy_maint) = patch_session(
+        "session_0001".to_string(),
+        json!({ "maintenance": "apply" }),
+    )
+    .await;
+    assert_eq!(code, 409, "active job must block maintenance apply: {busy_maint}");
+    assert_eq!(busy_maint["reason_code"], json!("catalog_engines_busy"));
+    let (code, busy_purge) = patch_session(
+        session2_id.clone(),
+        json!({ "purge": "apply", "purge_confirm": session2_id }),
+    )
+    .await;
+    assert_eq!(code, 409, "active job must block purge apply: {busy_purge}");
+    assert_eq!(busy_purge["reason_code"], json!("catalog_engines_busy"));
+    assert!(session2_dir.is_dir());
+    drop(job_guard);
+
+    // --- purge dry-run (no removal even with stale dead-PID record), then apply ---
+    let (code, purge_dry) = patch_session(
+        session2_id.clone(),
+        json!({ "purge": "dry_run" }),
+    )
+    .await;
+    assert_eq!(code, 200, "purge dry_run: {purge_dry}");
+    assert_eq!(purge_dry["purge"]["dry_run"], json!(true));
+    assert_eq!(purge_dry["purge"]["purged"], json!(false));
+    assert_eq!(purge_dry["purge"]["session_id"], json!(session2_id));
+    assert!(session2_dir.is_dir(), "dry-run must not remove session dir");
+    assert!(catalog_root.join("media_blobs").join(&shared_a).is_file());
+    let (_, listed_before_purge) =
+        s23_http(addr, "GET", "/api/training-sessions", None).await;
+    assert!(
+        listed_before_purge["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["session_id"] == json!(session2_id)),
+        "dry-run must keep catalog record"
+    );
+
+    let (code, purge_applied) = patch_session(
+        session2_id.clone(),
+        json!({ "purge": "apply", "purge_confirm": session2_id }),
+    )
+    .await;
+    assert_eq!(code, 200, "purge apply: {purge_applied}");
+    assert_eq!(purge_applied["purged"], json!(true));
+    assert_eq!(purge_applied["delete"], json!(true));
+    assert_eq!(purge_applied["purge"]["purged"], json!(true));
+    assert_eq!(purge_applied["purge"]["catalog_record_removed"], json!(true));
+    assert!(!session2_dir.exists(), "purged per-session dir must be removed");
+    assert!(session3_dir.is_dir());
+    assert!(blob_a.is_file(), "shared global blob must survive purge");
+    assert!(blob_b.is_file());
+    assert!(orphan_blob.is_file() && orphan_dot.is_file());
+    let (_, listed_after_purge) =
+        s23_http(addr, "GET", "/api/training-sessions", None).await;
+    assert!(
+        !listed_after_purge["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["session_id"] == json!(session2_id)),
+        "purged catalog record must be removed: {listed_after_purge}"
+    );
+    let (code, open_purged) = s23_http(
+        addr,
+        "POST",
+        &format!("/api/training-sessions/{session2_id}/open"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        code, 404,
+        "open after completed purge must report session_not_found: {open_purged}"
+    );
+    assert_eq!(open_purged["reason_code"], json!("session_not_found"));
+    assert!(
+        !session2_dir.exists(),
+        "open must not relaunch or recreate a purged session directory"
+    );
+
+    // --- maintenance apply refusal path with a blocker, then clean success ---
+    let idx3_path = session3_dir.join("project_index.json");
+    let idx3_good = std::fs::read_to_string(&idx3_path).unwrap();
+    std::fs::write(&idx3_path, "{not valid json").unwrap();
+    let (code, refused) = patch_session(
+        "session_0001".to_string(),
+        json!({ "maintenance": "apply" }),
+    )
+    .await;
+    assert_eq!(code, 409, "blocked maintenance apply: {refused}");
+    assert_eq!(refused["reason_code"], json!("maintenance_apply_refused"));
+    assert_eq!(refused["maintenance"]["applied"], json!(false));
+    assert!(
+        refused["details"]["blockers"]
+            .as_array()
+            .is_some_and(|b| !b.is_empty()),
+        "details must contain full report/blockers: {refused}"
+    );
+    assert_eq!(refused["details"]["maintenance"]["applied"], json!(false));
+    assert!(orphan_blob.is_file() && orphan_dot.is_file());
+    std::fs::write(&idx3_path, idx3_good).unwrap();
+
+    let (code, maint_applied) = patch_session(
+        "session_0001".to_string(),
+        json!({ "maintenance": "apply" }),
+    )
+    .await;
+    assert_eq!(code, 200, "clean maintenance apply: {maint_applied}");
+    assert_eq!(maint_applied["maintenance"]["dry_run"], json!(false));
+    assert_eq!(maint_applied["maintenance"]["applied"], json!(true));
+    let swept: Vec<&str> = maint_applied["maintenance"]["swept"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        swept.contains(&orphan_blob.display().to_string().as_str()),
+        "orphan media blob should be swept: {swept:?}"
+    );
+    assert!(
+        swept.contains(&orphan_dot.display().to_string().as_str()),
+        "orphan dot cache should be swept: {swept:?}"
+    );
+    assert!(
+        swept.contains(&blob_a.display().to_string().as_str()),
+        "now-unreferenced shared blob should be swept: {swept:?}"
+    );
+    assert!(
+        !swept.contains(&blob_b.display().to_string().as_str()),
+        "referenced shared blob must not be swept: {swept:?}"
+    );
+    assert!(!orphan_blob.exists());
+    assert!(!orphan_dot.exists());
+    assert!(!blob_a.exists());
+    assert!(blob_b.is_file(), "referenced shared blob must remain");
+    assert!(!gc_old_dir.exists(), "leftover gc-* trash should be recovered");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_writers_and_uploads_refuse_while_maintenance_lock_is_held() {
+    let work = s23_work_dir("maintenance_lock_writers_e2e");
+    let fake_root = s23_fake_root(&work);
+    let data_dir = work.join("data");
+    let state = AppState::new(
+        fake_root,
+        data_dir.clone(),
+        repo_root().join("ui"),
+        work.join("bundle"),
+    )
+    .unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.set_listen_addr(addr);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let catalog_root = state.catalog_root.clone();
+    std::fs::create_dir_all(&catalog_root).unwrap();
+    let lock_path = catalog_root.join(".maintenance.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().expect("hold exclusive maintenance lock");
+    let catalog_before = std::fs::read_to_string(catalog_root.join("sessions.json")).unwrap();
+
+    let blocked_update_body = json!({ "title": "Blocked rename" });
+    let blocked_create_body = json!({ "title": "Blocked create" });
+    let update_fut = s23_http(
+        addr,
+        "PATCH",
+        "/api/training-sessions/session_0001",
+        Some(&blocked_update_body),
+    );
+    let create_fut = s23_http(
+        addr,
+        "POST",
+        "/api/training-sessions",
+        Some(&blocked_create_body),
+    );
+    let upload_testing_fut = post_media_multipart(
+        addr,
+        "/api/testing/videos/upload",
+        &[("exercise_id", "squat")],
+        "blocked_test.mp4",
+        b"not a real video",
+    );
+    let upload_training_fut = post_media_multipart(
+        addr,
+        "/api/videos/upload",
+        &[("person_id", "p_blocked"), ("exercise_id", "squat")],
+        "blocked_train.mp4",
+        b"not a real video",
+    );
+    let list_sessions_fut = s23_http(addr, "GET", "/api/training-sessions", None);
+    let open_session_fut = s23_http(
+        addr,
+        "POST",
+        "/api/training-sessions/session_0001/open",
+        None,
+    );
+    let (
+        (code_u, upd),
+        (code_c, created),
+        (code_t, testing_up),
+        (code_v, video_up),
+        (code_l, listed),
+        (code_o, opened),
+    ) = tokio::join!(
+        update_fut,
+        create_fut,
+        upload_testing_fut,
+        upload_training_fut,
+        list_sessions_fut,
+        open_session_fut
+    );
+    assert_eq!(code_u, 409, "update should refuse while maintenance lock held: {upd}");
+    assert_eq!(upd["reason_code"], json!("catalog_maintenance_busy"));
+    assert_eq!(code_c, 409, "create should refuse while maintenance lock held: {created}");
+    assert_eq!(created["reason_code"], json!("catalog_maintenance_busy"));
+    assert_eq!(code_t, 409, "testing upload should refuse while lock held: {testing_up}");
+    assert_eq!(testing_up["reason_code"], json!("catalog_maintenance_busy"));
+    assert_eq!(code_v, 409, "training upload should refuse while lock held: {video_up}");
+    assert_eq!(video_up["reason_code"], json!("catalog_maintenance_busy"));
+    assert_eq!(
+        code_l, 409,
+        "session list/ensure should refuse while maintenance lock held: {listed}"
+    );
+    assert_eq!(listed["reason_code"], json!("catalog_maintenance_busy"));
+    assert_eq!(
+        code_o, 409,
+        "session open should refuse while maintenance lock held: {opened}"
+    );
+    assert_eq!(opened["reason_code"], json!("catalog_maintenance_busy"));
+    assert_eq!(
+        std::fs::read_to_string(catalog_root.join("sessions.json")).unwrap(),
+        catalog_before,
+        "failed maintenance lock acquisition must never mutate sessions.json"
+    );
+    assert!(
+        state.index.read().await.videos.is_empty(),
+        "failed upload lock must not mutate index"
+    );
+    assert!(
+        state.index.read().await.testing_videos.is_empty(),
+        "failed testing upload lock must not mutate index"
+    );
+    assert!(!catalog_root.join("sessions/session_0002").exists());
+    drop(lock_file);
+
+    let (code_ok, renamed) = s23_http(
+        addr,
+        "PATCH",
+        "/api/training-sessions/session_0001",
+        Some(&json!({ "title": "Allowed rename" })),
+    )
+    .await;
+    assert_eq!(code_ok, 200, "update should succeed after lock release: {renamed}");
+    assert_eq!(renamed["session"]["title"], json!("Allowed rename"));
 
     server.abort();
     let _ = std::fs::remove_dir_all(&work);

@@ -11,10 +11,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 use ab_glyph::{FontArc, PxScale};
 use anyhow::{Context, Result, bail};
@@ -64,6 +65,12 @@ pub const GRID_COLS: usize = 3;
 /// Chart canvas dimensions.
 pub const CHART_W: u32 = 1000;
 pub const CHART_H: u32 = 360;
+
+/// Explicit format version for cached task-card provenance. Bump this whenever
+/// card generation semantics or fingerprint inputs change so old cards refresh.
+pub const EVIDENCE_CACHE_FORMAT_VERSION: u32 = 3;
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 const TILE_H: u32 = TILE_IMG_H + CAPTION_H;
 const GRID_GAP: u32 = 8;
@@ -153,6 +160,71 @@ pub fn not_applicable_verdict_reason(fault: &RubricFault, view: &str) -> String 
     )
 }
 
+fn reference_camera_view(camera_view: Option<&str>) -> Option<String> {
+    camera_view
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "side" | "front"))
+}
+
+/// Reference videos used by `reference_rule` pose profiles.
+///
+/// Sorted by `video_id`; filters to the exercise and existing dot tables. For a
+/// known `camera_view` (`side`/`front`) prefers matching views and falls back to
+/// all references when none match.
+fn reference_videos_for_profile<'a>(
+    videos: &'a [VideoEntry],
+    exercise_id: &str,
+    camera_view: Option<&str>,
+) -> Vec<&'a VideoEntry> {
+    let mut refs: Vec<&VideoEntry> = videos
+        .iter()
+        .filter(|v| {
+            v.is_reference
+                && v.exercise_id == exercise_id
+                && v.dot_table_path
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file())
+        })
+        .collect();
+    refs.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+    if let Some(view) = reference_camera_view(camera_view) {
+        let matching: Vec<&VideoEntry> = refs
+            .iter()
+            .copied()
+            .filter(|v| {
+                v.camera_view
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    == Some(view.clone())
+            })
+            .collect();
+        if !matching.is_empty() {
+            refs = matching;
+        }
+    }
+    refs
+}
+
+/// Reference video used for `reference.png` grids: first existing-dot-table
+/// reference for the exercise, ordered by `video_id` (camera view is ignored).
+fn reference_video_for_grid<'a>(
+    videos: &'a [VideoEntry],
+    exercise_key: &str,
+) -> Option<&'a VideoEntry> {
+    let mut refs: Vec<&VideoEntry> = videos
+        .iter()
+        .filter(|v| {
+            v.is_reference
+                && v.exercise_id == exercise_key
+                && v.dot_table_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file())
+        })
+        .collect();
+    refs.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+    refs.first().copied()
+}
+
 /// Computes the mean reference pose profile for `(exercise_id, camera_view)`.
 ///
 /// Finds all `is_reference: true` videos for the exercise whose dot table exists.
@@ -169,38 +241,9 @@ pub fn compute_reference_pose_profile(
     min_keypoint_score: f32,
     finder: &RepFinderConfig,
 ) -> std::result::Result<Option<BTreeMap<String, f32>>, String> {
-    let mut refs: Vec<&VideoEntry> = videos
-        .iter()
-        .filter(|v| {
-            v.is_reference
-                && v.exercise_id == exercise_id
-                && v.dot_table_path
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file())
-        })
-        .collect();
-    refs.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+    let refs = reference_videos_for_profile(videos, exercise_id, camera_view);
     if refs.is_empty() {
         return Ok(None);
-    }
-
-    let known_view = camera_view
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "side" | "front"));
-    if let Some(view) = &known_view {
-        let matching: Vec<&VideoEntry> = refs
-            .iter()
-            .copied()
-            .filter(|v| {
-                v.camera_view
-                    .as_deref()
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    == Some(view.clone())
-            })
-            .collect();
-        if !matching.is_empty() {
-            refs = matching;
-        }
     }
 
     let mut sums: BTreeMap<String, f64> = BTreeMap::new();
@@ -285,6 +328,214 @@ pub struct RepTaskCard {
     pub rubric: Option<serde_json::Value>,
     pub warnings: Vec<String>,
     pub card_sha256: String,
+    /// Deterministic fingerprint of the inputs that generated this card.
+    /// Absent on legacy cards, which are readable but refreshed on reuse checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_fingerprint: Option<String>,
+}
+
+/// Provenance digest for one reference video that influences generated card
+/// content (`reference.png` or `reference_rule` code faults).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReferenceVideoFingerprint {
+    pub video_id: String,
+    pub source_video_sha256: String,
+    pub dot_table_sha256: String,
+    pub width: u32,
+    pub height: u32,
+    pub camera_view: Option<String>,
+}
+
+/// Deterministic digest of the references actually selected for a card build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReferenceGenerationFingerprint {
+    /// First reference video used to render `reference.png` (starter cycles only).
+    pub grid_video: Option<ReferenceVideoFingerprint>,
+    /// References averaged into `reference_rule` pose profiles, in selection order.
+    pub profile_videos: Vec<ReferenceVideoFingerprint>,
+}
+
+/// Structured, deterministic inputs used to fingerprint one generated card.
+///
+/// Serialized with serde (stable field order + `BTreeMap` ordering), never with
+/// `Debug`, so the fingerprint is stable across runs and platforms.
+#[derive(Debug, Clone, Serialize)]
+pub struct CardGenerationFingerprintInputs<'a> {
+    pub cache_format_version: u32,
+    pub video_id: &'a str,
+    pub source_video_sha256: &'a str,
+    pub dot_table_sha256: &'a str,
+    pub exercise_id: &'a str,
+    pub person_id: &'a str,
+    pub camera_view: Option<&'a str>,
+    pub dataset: Option<&'a str>,
+    pub licence: Option<&'a str>,
+    pub width: u32,
+    pub height: u32,
+    pub segment_kind: SegmentKind,
+    pub rep: &'a RepSegment,
+    pub primary_signal: &'a SignalSpec,
+    pub named_signal_stats: &'a BTreeMap<String, SignalStats>,
+    pub keyframes: usize,
+    pub finder: &'a RepFinderConfig,
+    pub profile_rubric_sha256: &'a str,
+    pub reference: &'a ReferenceGenerationFingerprint,
+}
+
+/// Computes the deterministic generation fingerprint for a task card.
+pub fn compute_generation_fingerprint(
+    inputs: &CardGenerationFingerprintInputs<'_>,
+) -> Result<String> {
+    let bytes = serde_json::to_vec(inputs).context("serialize generation fingerprint inputs")?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"motions-evidence-generation-fingerprint-v1\n");
+    hasher.update(&bytes);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Hashes the profile/rubric content linked to a card's evidence.
+pub fn profile_rubric_content_hash(
+    profile: Option<&ExerciseProfile>,
+    rubric: Option<&Rubric>,
+    load_error: Option<&str>,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        profile: Option<&'a ExerciseProfile>,
+        rubric: Option<&'a Rubric>,
+        load_error: Option<&'a str>,
+    }
+    let payload = Payload {
+        profile,
+        rubric,
+        load_error,
+    };
+    let bytes = serde_json::to_vec(&payload).context("serialize profile/rubric for fingerprint")?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"motions-evidence-profile-rubric-v1\n");
+    hasher.update(&bytes);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Streams a file through SHA-256.
+pub fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("open {} for hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read {} for hashing", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn sha256_json_value<T: Serialize>(domain: &[u8], value: &T) -> Result<String> {
+    let bytes = serde_json::to_vec(value).context("serialize for content hash")?;
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(b"\n");
+    hasher.update(&bytes);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Verifies that an existing card directory is safe to reuse for the current
+/// generation fingerprint. Returns `Err(reason)` when regeneration is required.
+pub fn validate_card_cache_reuse(
+    dir: &Path,
+    expected_fingerprint: &str,
+) -> std::result::Result<RepTaskCard, String> {
+    let task_path = dir.join("task.json");
+    let raw = fs::read_to_string(&task_path).map_err(|e| format!("read task.json: {e}"))?;
+    let card: RepTaskCard =
+        serde_json::from_str(&raw).map_err(|e| format!("parse task.json: {e}"))?;
+
+    let Some(stored_fingerprint) = card.generation_fingerprint.as_deref() else {
+        return Err("missing generation_fingerprint (legacy/unprovenanced card)".to_string());
+    };
+    if stored_fingerprint != expected_fingerprint {
+        return Err("generation_fingerprint changed".to_string());
+    }
+
+    if card.files.grid != "grid.png"
+        || card.files.chart != "chart.png"
+        || card.files.metrics != "metrics.json"
+    {
+        return Err("unexpected required card file names".to_string());
+    }
+    let grid_path = dir.join("grid.png");
+    let chart_path = dir.join("chart.png");
+    let metrics_path = dir.join("metrics.json");
+    for (name, path) in [
+        ("grid.png", &grid_path),
+        ("chart.png", &chart_path),
+        ("metrics.json", &metrics_path),
+    ] {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("required card file {name} missing: {e}"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("required card file {name} is missing or empty"));
+        }
+    }
+
+    let grid_bytes = fs::read(&grid_path).map_err(|e| format!("read grid.png: {e}"))?;
+    let chart_bytes = fs::read(&chart_path).map_err(|e| format!("read chart.png: {e}"))?;
+    let metrics_bytes = fs::read(&metrics_path).map_err(|e| format!("read metrics.json: {e}"))?;
+    if !grid_bytes.starts_with(PNG_MAGIC) {
+        return Err("grid.png is not a valid PNG".to_string());
+    }
+    if !chart_bytes.starts_with(PNG_MAGIC) {
+        return Err("chart.png is not a valid PNG".to_string());
+    }
+    serde_json::from_slice::<serde_json::Value>(&metrics_bytes)
+        .map_err(|e| format!("metrics.json is not valid JSON: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&grid_bytes);
+    hasher.update(&chart_bytes);
+    hasher.update(&metrics_bytes);
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if actual_sha != card.card_sha256 {
+        return Err("card_sha256 does not match required card files".to_string());
+    }
+
+    if let Some(clip) = card.files.clip.as_deref() {
+        if clip != "clip.mp4" {
+            return Err("unexpected clip file name".to_string());
+        }
+        let meta = fs::metadata(dir.join(clip))
+            .map_err(|e| format!("referenced clip.mp4 missing: {e}"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err("referenced clip.mp4 is missing or empty".to_string());
+        }
+    }
+    if let Some(reference) = card.files.reference.as_deref() {
+        if reference != "reference.png" {
+            return Err("unexpected reference file name".to_string());
+        }
+        let ref_path = dir.join(reference);
+        let meta = fs::metadata(&ref_path)
+            .map_err(|e| format!("referenced reference.png missing: {e}"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err("referenced reference.png is missing or empty".to_string());
+        }
+        let mut header = [0u8; 8];
+        let mut file = fs::File::open(&ref_path)
+            .map_err(|e| format!("open reference.png: {e}"))?;
+        let n = file
+            .read(&mut header)
+            .map_err(|e| format!("read reference.png header: {e}"))?;
+        if n != header.len() || &header != PNG_MAGIC {
+            return Err("reference.png is not a valid PNG".to_string());
+        }
+    }
+
+    Ok(card)
 }
 
 #[derive(Debug, Clone)]
@@ -426,6 +677,28 @@ pub struct EvidenceBuilder {
     pub opts: BuildVideoOptions,
     pub repo_root: Option<PathBuf>,
     ref_cache: BTreeMap<String, std::result::Result<Option<Vec<u8>>, String>>,
+    file_hash_cache: BTreeMap<PathBuf, CachedFileHash>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFileHash {
+    len: u64,
+    modified_nanos: Option<u128>,
+    sha256: String,
+}
+
+struct ResolvedCardProfile {
+    profile: Option<ExerciseProfile>,
+    rubric: Option<Rubric>,
+    load_error: Option<String>,
+}
+
+struct CardGenerationContext {
+    source_video_sha256: String,
+    dot_table_sha256: String,
+    profile_rubric_sha256: String,
+    reference_fingerprint: ReferenceGenerationFingerprint,
+    resolved_profile: ResolvedCardProfile,
 }
 
 impl EvidenceBuilder {
@@ -435,6 +708,7 @@ impl EvidenceBuilder {
             opts,
             repo_root: None,
             ref_cache: BTreeMap::new(),
+            file_hash_cache: BTreeMap::new(),
         }
     }
 
@@ -487,6 +761,257 @@ impl EvidenceBuilder {
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn resolve_card_profile(&self, exercise_id: &str) -> ResolvedCardProfile {
+        match self.load_card_profile_and_rubric(exercise_id) {
+            Ok((profile, rubric)) => ResolvedCardProfile {
+                profile,
+                rubric,
+                load_error: None,
+            },
+            Err(err) => ResolvedCardProfile {
+                profile: None,
+                rubric: None,
+                load_error: Some(err),
+            },
+        }
+    }
+
+    /// Returns a content hash for a file, cached per builder job keyed by path
+    /// plus size/mtime so repeated reps do not re-read the same bytes.
+    fn cached_file_sha256(&mut self, path: &Path) -> Result<String> {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("stat {} for hashing", path.display()))?;
+        let len = meta.len();
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        if let Some(entry) = self.file_hash_cache.get(path)
+            && entry.len == len
+            && entry.modified_nanos == modified_nanos
+        {
+            return Ok(entry.sha256.clone());
+        }
+        let sha256 = sha256_file_hex(path)?;
+        self.file_hash_cache.insert(
+            path.to_path_buf(),
+            CachedFileHash {
+                len,
+                modified_nanos,
+                sha256: sha256.clone(),
+            },
+        );
+        Ok(sha256)
+    }
+
+    fn source_video_content_hash(&mut self, video: &VideoEntry) -> Result<String> {
+        let path = Path::new(&video.local_path);
+        if path.is_file() {
+            return self
+                .cached_file_sha256(path)
+                .with_context(|| format!("hash source video for '{}'", video.video_id));
+        }
+        // Preserve direct single-card builders that can still render placeholder
+        // tiles when the source file is absent, while never treating it as valid
+        // video content.
+        sha256_json_value(
+            b"motions-evidence-missing-source-video-v1",
+            &video.local_path,
+        )
+    }
+
+    /// Hashes the actual in-memory dot table that was used to render the card.
+    /// Never reads `video.dot_table_path`, so direct builders and cached/loaded
+    /// tables fingerprint the rendered bytes even when the index path diverges.
+    fn dot_table_content_hash(table: &DotTable) -> Result<String> {
+        sha256_json_value(b"motions-evidence-dot-table-v1", table)
+    }
+
+    fn unavailable_reference_marker(domain: &[u8], path: &str, reason: &str) -> String {
+        #[derive(Serialize)]
+        struct Marker<'a> {
+            path: &'a str,
+            reason: &'a str,
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(domain);
+        hasher.update(b"\n");
+        if let Ok(bytes) = serde_json::to_vec(&Marker { path, reason }) {
+            hasher.update(bytes);
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Best-effort reference source hash. Reference rendering is warning-based,
+    /// so missing/unreadable reference files become a deterministic marker
+    /// instead of failing the subject card build.
+    fn reference_source_video_hash(&mut self, video: &VideoEntry) -> String {
+        match self.source_video_content_hash(video) {
+            Ok(sha256) => sha256,
+            Err(_) => Self::unavailable_reference_marker(
+                b"motions-evidence-reference-source-unavailable-v1",
+                &video.local_path,
+                "unreadable",
+            ),
+        }
+    }
+
+    /// Best-effort reference dot-table fingerprint. Available content hashes
+    /// the file bytes; missing/unreadable content gets a deterministic error
+    /// marker so later availability changes the fingerprint and rebuilds.
+    fn reference_dot_table_hash(&mut self, video: &VideoEntry) -> String {
+        let Some(raw_path) = video
+            .dot_table_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return Self::unavailable_reference_marker(
+                b"motions-evidence-reference-dot-table-unavailable-v1",
+                "",
+                "missing_path",
+            );
+        };
+        let path = Path::new(raw_path);
+        if !path.is_file() {
+            return Self::unavailable_reference_marker(
+                b"motions-evidence-reference-dot-table-unavailable-v1",
+                raw_path,
+                "missing_file",
+            );
+        }
+        match self.cached_file_sha256(path) {
+            Ok(sha256) => sha256,
+            Err(_) => Self::unavailable_reference_marker(
+                b"motions-evidence-reference-dot-table-unavailable-v1",
+                raw_path,
+                "unreadable",
+            ),
+        }
+    }
+
+    fn reference_video_fingerprint(&mut self, video: &VideoEntry) -> ReferenceVideoFingerprint {
+        let source_video_sha256 = self.reference_source_video_hash(video);
+        let dot_table_sha256 = self.reference_dot_table_hash(video);
+        ReferenceVideoFingerprint {
+            video_id: video.video_id.clone(),
+            source_video_sha256,
+            dot_table_sha256,
+            width: video.width,
+            height: video.height,
+            camera_view: video.camera_view.clone(),
+        }
+    }
+
+    fn reference_fingerprint_for_card(
+        &mut self,
+        all_videos: &[VideoEntry],
+        exercise_id: &str,
+        camera_view: Option<&str>,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        resolved_profile: &ResolvedCardProfile,
+    ) -> ReferenceGenerationFingerprint {
+        let grid_video = if starter_cycle_exercise(exercise_id, signal_spec, segment_kind).is_some()
+        {
+            reference_video_for_grid(all_videos, exercise_id)
+                .map(|ref_video| self.reference_video_fingerprint(ref_video))
+        } else {
+            None
+        };
+
+        let needs_profile = resolved_profile
+            .rubric
+            .as_ref()
+            .is_some_and(|r| r.faults.iter().any(|f| f.reference_rule.is_some()));
+        let profile_videos = if needs_profile {
+            let refs = reference_videos_for_profile(all_videos, exercise_id, camera_view);
+            let mut digests = Vec::with_capacity(refs.len());
+            for ref_video in refs {
+                digests.push(self.reference_video_fingerprint(ref_video));
+            }
+            digests
+        } else {
+            Vec::new()
+        };
+
+        ReferenceGenerationFingerprint {
+            grid_video,
+            profile_videos,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn card_generation_context(
+        &mut self,
+        video: &VideoEntry,
+        all_videos: &[VideoEntry],
+        exercise_id: &str,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        table: &DotTable,
+    ) -> Result<CardGenerationContext> {
+        let source_video_sha256 = self.source_video_content_hash(video)?;
+        let dot_table_sha256 = Self::dot_table_content_hash(table)?;
+        let resolved_profile = self.resolve_card_profile(exercise_id);
+        let reference_fingerprint = self.reference_fingerprint_for_card(
+            all_videos,
+            exercise_id,
+            video.camera_view.as_deref(),
+            signal_spec,
+            segment_kind,
+            &resolved_profile,
+        );
+        let profile_rubric_sha256 = profile_rubric_content_hash(
+            resolved_profile.profile.as_ref(),
+            resolved_profile.rubric.as_ref(),
+            resolved_profile.load_error.as_deref(),
+        )?;
+        Ok(CardGenerationContext {
+            source_video_sha256,
+            dot_table_sha256,
+            profile_rubric_sha256,
+            reference_fingerprint,
+            resolved_profile,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generation_fingerprint_for_segment(
+        &self,
+        video: &VideoEntry,
+        exercise_id: &str,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        seg: &RepSegment,
+        extra_signal_stats: &BTreeMap<String, SignalStats>,
+        context: &CardGenerationContext,
+    ) -> Result<String> {
+        let inputs = CardGenerationFingerprintInputs {
+            cache_format_version: EVIDENCE_CACHE_FORMAT_VERSION,
+            video_id: &video.video_id,
+            source_video_sha256: &context.source_video_sha256,
+            dot_table_sha256: &context.dot_table_sha256,
+            exercise_id,
+            person_id: &video.person_id,
+            camera_view: video.camera_view.as_deref(),
+            dataset: video.dataset.as_deref(),
+            licence: video.licence.as_deref(),
+            width: video.width,
+            height: video.height,
+            segment_kind,
+            rep: seg,
+            primary_signal: signal_spec,
+            named_signal_stats: extra_signal_stats,
+            keyframes: self.opts.keyframes,
+            finder: &self.opts.finder,
+            profile_rubric_sha256: &context.profile_rubric_sha256,
+            reference: &context.reference_fingerprint,
+        };
+        compute_generation_fingerprint(&inputs)
     }
 
     /// Legacy starter-cycle entry point: finds reps for `squat` /
@@ -606,16 +1131,39 @@ impl EvidenceBuilder {
             ..VideoBuildSummary::default()
         };
 
+        // Resolve per-video inputs once per job so multiple reps share the same
+        // source/dot-table/reference hashes and profile/rubric digest.
+        let generation_context = self.card_generation_context(
+            video,
+            all_videos,
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            table,
+        )?;
+
         for seg in segments {
             let rep_id = format!("{}_r{}", video.video_id, seg.index);
             let dir = self.label_tasks_dir().join(&rep_id);
             let task_path = dir.join("task.json");
-            if task_path.is_file() && !self.opts.overwrite {
+            let fingerprint = self.generation_fingerprint_for_segment(
+                video,
+                exercise_id,
+                signal_spec,
+                segment_kind,
+                seg,
+                extra_signal_stats,
+                &generation_context,
+            )?;
+            if task_path.is_file()
+                && !self.opts.overwrite
+                && validate_card_cache_reuse(&dir, &fingerprint).is_ok()
+            {
                 summary.cards_skipped += 1;
                 continue;
             }
 
-            let built = self.build_one_card_general(
+            let built = self.build_one_card_general_with_context(
                 video,
                 exercise_id,
                 signal_spec,
@@ -625,6 +1173,8 @@ impl EvidenceBuilder {
                 extra_signal_stats,
                 &dir,
                 all_videos,
+                &generation_context,
+                &fingerprint,
             )?;
             summary.warnings.extend(built.warnings.iter().map(|w| {
                 format!("{}: {}", rep_id, w)
@@ -747,6 +1297,53 @@ impl EvidenceBuilder {
         dir: &Path,
         all_videos: &[VideoEntry],
     ) -> Result<RepTaskCard> {
+        let generation_context = self.card_generation_context(
+            video,
+            all_videos,
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            table,
+        )?;
+        let fingerprint = self.generation_fingerprint_for_segment(
+            video,
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            seg,
+            extra_signal_stats,
+            &generation_context,
+        )?;
+        self.build_one_card_general_with_context(
+            video,
+            exercise_id,
+            signal_spec,
+            segment_kind,
+            table,
+            seg,
+            extra_signal_stats,
+            dir,
+            all_videos,
+            &generation_context,
+            &fingerprint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_one_card_general_with_context(
+        &mut self,
+        video: &VideoEntry,
+        exercise_id: &str,
+        signal_spec: &SignalSpec,
+        segment_kind: SegmentKind,
+        table: &DotTable,
+        seg: &RepSegment,
+        extra_signal_stats: &BTreeMap<String, SignalStats>,
+        dir: &Path,
+        all_videos: &[VideoEntry],
+        generation_context: &CardGenerationContext,
+        generation_fingerprint: &str,
+    ) -> Result<RepTaskCard> {
         fs::create_dir_all(dir).with_context(|| format!("create card dir {}", dir.display()))?;
         let rep_id = dir
             .file_name()
@@ -799,13 +1396,11 @@ impl EvidenceBuilder {
             signal_spec,
             self.opts.finder.min_keypoint_score,
         );
-        let (profile_opt, rubric_opt) = match self.load_card_profile_and_rubric(exercise_id) {
-            Ok(pair) => pair,
-            Err(err_msg) => {
-                warnings.push(format!("Rubric for '{}' omitted: {}", exercise_id, err_msg));
-                (None, None)
-            }
-        };
+        let profile_opt = generation_context.resolved_profile.profile.clone();
+        let rubric_opt = generation_context.resolved_profile.rubric.clone();
+        if let Some(err_msg) = &generation_context.resolved_profile.load_error {
+            warnings.push(format!("Rubric for '{}' omitted: {}", exercise_id, err_msg));
+        }
         let required_joints: &[String] = profile_opt
             .as_ref()
             .map(|p| p.required_joints.as_slice())
@@ -955,6 +1550,7 @@ impl EvidenceBuilder {
             rubric: rubric_json,
             warnings,
             card_sha256,
+            generation_fingerprint: Some(generation_fingerprint.to_string()),
         };
 
         // Write task.json LAST via atomic rename: its presence marks a complete card.
@@ -998,16 +1594,7 @@ impl EvidenceBuilder {
         else {
             return Ok(None);
         };
-        let mut refs: Vec<&VideoEntry> = all_videos
-            .iter()
-            .filter(|v| {
-                v.is_reference
-                    && v.exercise_id == exercise_key
-                    && v.dot_table_path.as_deref().is_some_and(|p| Path::new(p).is_file())
-            })
-            .collect();
-        refs.sort_by(|a, b| a.video_id.cmp(&b.video_id));
-        let Some(ref_video) = refs.first() else {
+        let Some(ref_video) = reference_video_for_grid(all_videos, exercise_key) else {
             return Ok(None);
         };
         let Some(dot_path) = ref_video.dot_table_path.as_deref() else {
@@ -3065,6 +3652,7 @@ mod tests {
             rubric: None,
             warnings: Vec::new(),
             card_sha256: "abc123".to_string(),
+            generation_fingerprint: None,
         }
     }
 
@@ -3079,6 +3667,10 @@ mod tests {
         let parsed: RepTaskCard = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.segment_kind, SegmentKind::Cycle);
         assert_eq!(parsed.exercise_id, "side_plank");
+        assert!(
+            parsed.generation_fingerprint.is_none(),
+            "legacy task.json without generation_fingerprint must load as None"
+        );
 
         // Hold serializes cleanly as the snake_case string "hold".
         let hold_value =
@@ -3153,5 +3745,89 @@ mod tests {
             })
         );
         assert_eq!(starter_signal_spec_for("side_plank"), None);
+    }
+
+    #[test]
+    fn reference_selection_matches_grid_and_profile_camera_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_ref_select_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dots_a = dir.join("a.json");
+        let dots_b = dir.join("b.json");
+        fs::write(&dots_a, b"dots-a").unwrap();
+        fs::write(&dots_b, b"dots-b").unwrap();
+
+        let make_video = |video_id: &str,
+                          exercise_id: &str,
+                          camera_view: Option<&str>,
+                          is_reference: bool,
+                          dot: &Path| VideoEntry {
+            video_id: video_id.to_string(),
+            filename: format!("{video_id}.mp4"),
+            local_path: dir.join(format!("{video_id}.mp4")).display().to_string(),
+            person_id: format!("p_{video_id}"),
+            exercise_id: exercise_id.to_string(),
+            split: Split::Train,
+            is_reference,
+            width: 320,
+            height: 240,
+            fps: 30.0,
+            duration_ms: 3000,
+            dot_table_path: Some(dot.display().to_string()),
+            imported_at_ms: 0,
+            dataset: None,
+            licence: None,
+            commercial_ok: None,
+            camera_view: camera_view.map(str::to_string),
+            reps_proposed: false,
+            tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: crate::state::StorageOrigin::ExternalReference,
+        };
+
+        let early_front = make_video("vid_a_front", "squat", Some("front"), true, &dots_a);
+        let late_side = make_video("vid_b_side", "squat", Some("side"), true, &dots_b);
+        let other_exercise = make_video("vid_0_other", "glute_bridge", Some("side"), true, &dots_a);
+        let subject = make_video("vid_0_subject", "squat", Some("side"), false, &dots_a);
+        let videos = vec![
+            late_side.clone(),
+            other_exercise,
+            subject,
+            early_front.clone(),
+        ];
+
+        // Grid selection ignores camera_view and picks the first reference by video_id.
+        let grid = reference_video_for_grid(&videos, "squat").expect("grid reference");
+        assert_eq!(grid.video_id, "vid_a_front");
+
+        // Profile selection prefers the matching camera view and skips non-refs/other exercises.
+        let profile_side = reference_videos_for_profile(&videos, "squat", Some("side"));
+        let ids: Vec<&str> = profile_side
+            .iter()
+            .map(|v| v.video_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["vid_b_side"]);
+
+        // Unknown camera views do not filter by camera_view.
+        let profile_unknown = reference_videos_for_profile(&videos, "squat", None);
+        let unknown_ids: Vec<&str> = profile_unknown
+            .iter()
+            .map(|v| v.video_id.as_str())
+            .collect();
+        assert_eq!(unknown_ids, vec!["vid_a_front", "vid_b_side"]);
+
+        // With no matching-view reference, profile selection falls back to all references.
+        let front_only = vec![early_front.clone()];
+        let fallback = reference_videos_for_profile(&front_only, "squat", Some("side"));
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].video_id, "vid_a_front");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

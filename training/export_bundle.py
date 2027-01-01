@@ -8,9 +8,12 @@ import argparse
 from collections.abc import Iterable
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import sys
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -32,6 +35,87 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_MANAGED_BLOB_STEM_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_managed_pose_blob(source: Path) -> bool:
+    """True when `source` resolves to a verified shared content-addressed blob.
+
+    Managed blobs live at `.../models/blobs/<sha256>.onnx` and are immutable by
+    registry contract (registered model aliases point at a blob hash and never
+    mutate published blob bytes in place). Both the directory layout and the
+    filename/content SHA-256 match must hold before hard-linking.
+    """
+    try:
+        resolved = Path(source).resolve()
+    except OSError:
+        return False
+    if (
+        not resolved.is_file()
+        or resolved.parent.name != "blobs"
+        or resolved.parent.parent.name != "models"
+        or resolved.suffix != ".onnx"
+    ):
+        return False
+    expected = resolved.stem
+    if not _MANAGED_BLOB_STEM_RE.fullmatch(expected):
+        return False
+    try:
+        return sha256_file(resolved) == expected
+    except OSError:
+        return False
+
+
+def _hardlink_atomic(source: Path, destination: Path) -> bool:
+    """Atomically publishes a hard link to `source` at `destination`.
+
+    Returns `False` on hard-link failure (cross-filesystem, unsupported, or
+    permission errors) so the caller can fall back to `shutil.copy2`.
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        tmp.unlink()
+        try:
+            os.link(source, tmp)
+        except OSError:
+            return False
+        os.replace(tmp, destination)
+        return True
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def copy_pose_model_into_bundle(pose_model: Path, destination: Path) -> None:
+    """Installs a pose ONNX into a bundle snapshot, deduplicating managed blobs.
+
+    A fully resolved source that is a verified shared `models/blobs/<sha256>.onnx`
+    file is hard-linked (falling back to `copy2` only when linking fails).
+    Arbitrary external pose files are always copied, because the user may mutate
+    them later. Writers must never mutate a linked bundle destination in place
+    (nor mutate published shared blobs); they must replace files atomically.
+    """
+    pose_model = Path(pose_model)
+    destination = Path(destination)
+    try:
+        if pose_model.resolve() == destination.resolve():
+            return
+    except OSError:
+        pass
+    if _is_managed_pose_blob(pose_model):
+        if _hardlink_atomic(pose_model.resolve(), destination):
+            return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pose_model, destination)
 
 
 def parse_input_size(raw: str) -> list[int]:
@@ -322,10 +406,9 @@ def main() -> None:
     )
     assert all(np.isfinite(o).all() for o in outs)
 
-    # 2. Copy and checksum the real user-supplied ONNX pose model
+    # 2. Copy/hard-link and checksum the real user-supplied ONNX pose model
     pose_dst = args.bundle_dir / args.pose_model.name
-    if args.pose_model.resolve() != pose_dst.resolve():
-        shutil.copy2(args.pose_model, pose_dst)
+    copy_pose_model_into_bundle(args.pose_model, pose_dst)
     pose_sha = sha256_file(pose_dst)
 
     # 3. Copy references.json if present; its exercise keys drive manifest.exercises

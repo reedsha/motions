@@ -8,18 +8,22 @@ exercise keys (starter 3 are never spuriously added), enriched via
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 import onnx
 from onnx import TensorProto, helper
+import pytest
 import torch
 
 TRAINING_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TRAINING_DIR))
 
+import export_bundle  # noqa: E402
 from models import MovementEncoder  # noqa: E402
 
 FRONT_LUNGE_PHASE_LABELS = {
@@ -271,3 +275,80 @@ def test_train_and_eval_parser_accepts_profiles_dir(tmp_path: Path) -> None:
     )
     assert args.profiles_dir == profiles_dir
     assert args.rubrics_dir == rubrics_dir
+
+
+def _make_managed_blob(tmp_path: Path, source: Path) -> tuple[Path, str]:
+    sha = export_bundle.sha256_file(source)
+    blob = tmp_path / "models" / "blobs" / f"{sha}.onnx"
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    blob.write_bytes(source.read_bytes())
+    return blob, sha
+
+
+def test_export_bundle_hardlinks_verified_shared_pose_blob(tmp_path: Path) -> None:
+    artifacts, bundle_dir, pose_path = _setup_export_inputs(tmp_path, ["squat"])
+    blob, sha = _make_managed_blob(tmp_path, pose_path)
+
+    manifest = _run_export(artifacts, bundle_dir, blob, [])
+    pose_dst = bundle_dir / blob.name
+    assert manifest["models"]["pose"]["path"] == blob.name
+    assert manifest["models"]["pose"]["sha256"] == sha
+    try:
+        assert os.path.samefile(blob, pose_dst)
+    except OSError:
+        pytest.skip("hard links are not supported on this filesystem")
+    # Bundle snapshot is self-contained even if the shared blob link disappears.
+    blob.unlink()
+    assert pose_dst.is_file()
+    assert export_bundle.sha256_file(pose_dst) == sha
+
+
+def test_export_bundle_copies_external_pose_without_linking(tmp_path: Path) -> None:
+    artifacts, bundle_dir, pose_path = _setup_export_inputs(tmp_path, ["squat"])
+
+    manifest = _run_export(artifacts, bundle_dir, pose_path, [])
+    pose_dst = bundle_dir / pose_path.name
+    assert manifest["models"]["pose"]["path"] == pose_path.name
+    assert manifest["models"]["pose"]["sha256"] == export_bundle.sha256_file(pose_path)
+    assert not os.path.samefile(pose_path, pose_dst)
+    assert pose_dst.read_bytes() == pose_path.read_bytes()
+
+
+def test_copy_pose_model_falls_back_to_copy_on_hardlink_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "pose.onnx"
+    source.write_bytes(b"managed-pose-bytes")
+    blob, sha = _make_managed_blob(tmp_path, source)
+    dest = tmp_path / "bundle" / blob.name
+
+    attempts: list[tuple[Path, Path]] = []
+
+    def _cross_device_link(src: Path, dst: Path) -> None:
+        attempts.append((Path(src), Path(dst)))
+        raise OSError(errno.EXDEV, "cross-device link not permitted")
+
+    monkeypatch.setattr(export_bundle.os, "link", _cross_device_link)
+    export_bundle.copy_pose_model_into_bundle(blob, dest)
+
+    assert attempts, "managed blob should attempt a hard link first"
+    assert dest.read_bytes() == blob.read_bytes()
+    assert export_bundle.sha256_file(dest) == sha
+    assert not os.path.samefile(blob, dest)
+    assert [p.name for p in dest.parent.iterdir()] == [dest.name]
+
+
+def test_copy_pose_model_does_not_link_unverified_blob_name(tmp_path: Path) -> None:
+    source = tmp_path / "pose.onnx"
+    source.write_bytes(b"pose-bytes")
+    # Filename looks content-addressed but its SHA does not match the bytes.
+    wrong_sha = "0" * 64
+    blob = tmp_path / "models" / "blobs" / f"{wrong_sha}.onnx"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(source.read_bytes())
+    dest = tmp_path / "bundle" / blob.name
+
+    export_bundle.copy_pose_model_into_bundle(blob, dest)
+
+    assert dest.read_bytes() == blob.read_bytes()
+    assert not os.path.samefile(blob, dest)

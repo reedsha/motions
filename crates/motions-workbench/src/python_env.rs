@@ -10,15 +10,17 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::embedded;
 use crate::is_dev_checkout;
@@ -324,39 +326,581 @@ fn venv_python_path(venv_dir: &Path) -> PathBuf {
     }
 }
 
-/// Resolves the target venv directory (`<repo_root>/training/.venv` in a dev checkout,
-/// otherwise `<data_dir>/training/.venv`).
-pub fn target_venv_dir(repo_root: &Path, data_dir: &Path) -> PathBuf {
+/// Shared non-dev training root: `<catalog_root>` derived from `data_dir`
+/// (`sessions/session_NNNN` collapses to its parent catalog root).
+fn shared_training_root(data_dir: &Path) -> PathBuf {
+    crate::sessions::resolve_catalog_root(data_dir)
+}
+
+/// Runtime root for embedded training scripts and shared runtime files.
+///
+/// Dev checkouts use `repo_root`; non-dev installs use the shared catalog root derived
+/// from `data_dir` (collapsing nested `sessions/session_NNNN` layouts).
+pub(crate) fn runtime_training_root(repo_root: &Path, data_dir: &Path) -> PathBuf {
     if is_dev_checkout(repo_root) {
-        repo_root.join("training").join(".venv")
+        repo_root.to_path_buf()
     } else {
-        data_dir.join("training").join(".venv")
+        shared_training_root(data_dir)
     }
+}
+
+/// Refreshes embedded training scripts for non-dev installs and returns the runtime root.
+///
+/// Dev checkouts keep scripts in the checkout untouched; non-dev installs compare and
+/// rewrite embedded scripts under the shared catalog root so every selftest, health check,
+/// and training/evaluation/combine job uses the same refreshed scripts.
+pub(crate) fn refresh_runtime_training_files(repo_root: &Path, data_dir: &Path) -> Result<PathBuf> {
+    let runtime_root = runtime_training_root(repo_root, data_dir);
+    if !is_dev_checkout(repo_root) {
+        embedded::materialize_runtime_files(&runtime_root).with_context(|| {
+            format!(
+                "failed to materialize training runtime files under {}",
+                runtime_root.display()
+            )
+        })?;
+    }
+    Ok(runtime_root)
+}
+
+/// Default grace period used while waiting for the shared catalog venv lock.
+pub(crate) const DEFAULT_PYTHON_ENV_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Cross-process shared/exclusive lock mode for the shared catalog Python venv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PythonEnvLockMode {
+    Shared,
+    Exclusive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PythonEnvLockMetadata {
+    pid: u32,
+    mode: String,
+    operation: String,
+    acquired_at_ms: u64,
+}
+
+/// RAII cross-process lock guard for the shared catalog training venv.
+///
+/// Uses OS advisory file locks (released automatically on process crash) plus PID/timestamp
+/// metadata in the lock file for clear contention errors. Dev checkouts and explicit
+/// `MOTIONS_PYTHON` overrides return a no-op guard because they do not manage the shared venv.
+pub(crate) struct PythonEnvLockGuard {
+    file: Option<fs::File>,
+    exclusive: bool,
+}
+
+impl PythonEnvLockGuard {
+    fn noop() -> Self {
+        Self {
+            file: None,
+            exclusive: false,
+        }
+    }
+}
+
+impl Drop for PythonEnvLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            if self.exclusive {
+                let _ = file.set_len(0);
+                let _ = file.sync_data();
+            }
+            let _ = file.unlock();
+        }
+    }
+}
+
+fn python_override_active() -> bool {
+    std::env::var("MOTIONS_PYTHON")
+        .ok()
+        .is_some_and(|raw| !raw.trim().is_empty())
+}
+
+fn python_env_lock_path(repo_root: &Path, data_dir: &Path) -> PathBuf {
+    runtime_training_root(repo_root, data_dir)
+        .join("training")
+        .join(".venv.lock")
+}
+
+fn python_env_lock_metadata_at(path: &Path) -> Option<PythonEnvLockMetadata> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_python_env_lock_metadata(
+    file: &mut fs::File,
+    metadata: &PythonEnvLockMetadata,
+) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(metadata)?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Acquires a cross-process shared reader or exclusive writer lock for the shared catalog venv.
+///
+/// ``mode`` is `Shared` for training/evaluation/combine jobs and `Exclusive` for setup/recreate/pip
+/// repairs. Stale metadata from crashed processes never blocks work because the OS releases the
+/// actual lock on process exit. Waiting honors cancellation and a timeout with a clear error.
+pub(crate) fn acquire_python_env_lock(
+    repo_root: &Path,
+    data_dir: &Path,
+    mode: PythonEnvLockMode,
+    operation: &str,
+    timeout: Duration,
+    cancel_check: &dyn Fn() -> bool,
+) -> Result<PythonEnvLockGuard> {
+    if is_dev_checkout(repo_root) || python_override_active() {
+        return Ok(PythonEnvLockGuard::noop());
+    }
+    let lock_path = python_env_lock_path(repo_root, data_dir);
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create Python environment lock directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let mode_label = match mode {
+        PythonEnvLockMode::Shared => "shared",
+        PythonEnvLockMode::Exclusive => "exclusive",
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel_check() {
+            bail!(
+                "Cancelled while waiting for Python environment {mode_label} lock ({operation}) at {}",
+                lock_path.display()
+            );
+        }
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| {
+                format!(
+                    "failed to open Python environment lock {}",
+                    lock_path.display()
+                )
+            })?;
+        let attempt = match mode {
+            PythonEnvLockMode::Shared => file.try_lock_shared(),
+            PythonEnvLockMode::Exclusive => file.try_lock(),
+        };
+        match attempt {
+            Ok(()) => {
+                if mode == PythonEnvLockMode::Exclusive {
+                    let metadata = PythonEnvLockMetadata {
+                        pid: std::process::id(),
+                        mode: mode_label.to_string(),
+                        operation: operation.to_string(),
+                        acquired_at_ms: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                    };
+                    if let Err(e) = write_python_env_lock_metadata(&mut file, &metadata) {
+                        let _ = file.unlock();
+                        return Err(e).with_context(|| {
+                            format!(
+                                "failed to record Python environment lock metadata at {}",
+                                lock_path.display()
+                            )
+                        });
+                    }
+                }
+                return Ok(PythonEnvLockGuard {
+                    file: Some(file),
+                    exclusive: mode == PythonEnvLockMode::Exclusive,
+                });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                drop(file);
+                if Instant::now() >= deadline {
+                    let owner = match python_env_lock_metadata_at(&lock_path) {
+                        Some(meta) if crate::routes::session_pid_alive(meta.pid) => format!(
+                            "held by pid {} ({}, operation '{}', since {} ms)",
+                            meta.pid, meta.mode, meta.operation, meta.acquired_at_ms
+                        ),
+                        Some(meta) => format!(
+                            "stale metadata from pid {} ({}, operation '{}') while the OS lock is still busy",
+                            meta.pid, meta.mode, meta.operation
+                        ),
+                        None => "held by another process or session".to_string(),
+                    };
+                    bail!(
+                        "Timed out after {} ms waiting for Python environment {mode_label} lock ({operation}) at {}: {owner}. Wait for the active Python job to finish or cancel it, then retry.",
+                        timeout.as_millis(),
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to acquire Python environment {mode_label} lock ({operation}) at {}",
+                        lock_path.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// Resolves the target venv directory (`<repo_root>/training/.venv` in a dev checkout,
+/// otherwise `<catalog_root>/training/.venv`, where `catalog_root` strips a trailing
+/// `sessions/session_<digits>` from `data_dir`).
+pub fn target_venv_dir(repo_root: &Path, data_dir: &Path) -> PathBuf {
+    runtime_training_root(repo_root, data_dir)
+        .join("training")
+        .join(".venv")
+}
+
+/// Resolves the target directory for setup-materialized and downloaded `motions_py` wheels.
+///
+/// Dev checkout keeps the existing `<data_dir>/training/wheels` download location;
+/// non-dev/session layouts use one shared `<catalog_root>/training/wheels` directory.
+pub fn target_wheels_dir(repo_root: &Path, data_dir: &Path) -> PathBuf {
+    if is_dev_checkout(repo_root) {
+        data_dir.join("training").join("wheels")
+    } else {
+        shared_training_root(data_dir)
+            .join("training")
+            .join("wheels")
+    }
+}
+
+fn training_python_candidates(repo_root: &Path, data_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if is_dev_checkout(repo_root) {
+        push_unique(venv_python_path(&repo_root.join("training").join(".venv")));
+    }
+    push_unique(venv_python_path(
+        &shared_training_root(data_dir).join("training").join(".venv"),
+    ));
+    push_unique(venv_python_path(&data_dir.join("training").join(".venv")));
+    candidates
+}
+
+fn probe_result_is_ready(probe: &ProbeResult) -> bool {
+    probe.missing_packages.is_empty() && probe.issue.is_none()
+}
+
+fn candidate_python_ready(path: &Path) -> bool {
+    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+    probe_result_is_ready(&probe_cached(path, mtime, false))
+}
+
+fn select_training_python_with_probe<P>(
+    candidates: &[PathBuf],
+    fallback: PathBuf,
+    mut is_ready: P,
+) -> PathBuf
+where
+    P: FnMut(&Path) -> bool,
+{
+    let mut first_existing: Option<PathBuf> = None;
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        if first_existing.is_none() {
+            first_existing = Some(candidate.clone());
+        }
+        if is_ready(candidate) {
+            return candidate.clone();
+        }
+    }
+    // None ready: fall back to the first existing candidate (keeps legacy/session
+    // diagnostics intact) or the target venv path when no venv exists yet.
+    first_existing.unwrap_or(fallback)
+}
+
+fn resolve_training_python_with_override_and_probe<P>(
+    repo_root: &Path,
+    data_dir: &Path,
+    override_path: Option<&Path>,
+    is_ready: P,
+) -> PathBuf
+where
+    P: FnMut(&Path) -> bool,
+{
+    if let Some(path) = override_path {
+        return path.to_path_buf();
+    }
+    let candidates = training_python_candidates(repo_root, data_dir);
+    let fallback = venv_python_path(&target_venv_dir(repo_root, data_dir));
+    select_training_python_with_probe(&candidates, fallback, is_ready)
+}
+
+fn resolve_training_python_with_override(
+    repo_root: &Path,
+    data_dir: &Path,
+    override_path: Option<&Path>,
+) -> PathBuf {
+    resolve_training_python_with_override_and_probe(
+        repo_root,
+        data_dir,
+        override_path,
+        candidate_python_ready,
+    )
 }
 
 /// Resolves the Python interpreter path used for local training.
 ///
-/// Order: `MOTIONS_PYTHON` env override → `<repo_root>/training/.venv` →
-/// `<data_dir>/training/.venv`, supporting both Unix and Windows layouts.
+/// Order: `MOTIONS_PYTHON` env override → first READY candidate among repo dev
+/// `<repo_root>/training/.venv`, shared `<catalog_root>/training/.venv` (non-dev), then
+/// legacy `<data_dir>/training/.venv`, supporting both Unix and Windows layouts.
 pub fn resolve_training_python(repo_root: &Path, data_dir: &Path) -> PathBuf {
-    if let Ok(raw) = std::env::var("MOTIONS_PYTHON") {
+    let override_path = std::env::var("MOTIONS_PYTHON").ok().and_then(|raw| {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    });
+    resolve_training_python_with_override(repo_root, data_dir, override_path.as_deref())
+}
+
+fn wheel_filename_supports_platform(name: &str, os: &str, arch: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("motions_py-") || !lower.ends_with(".whl") {
+        return false;
+    }
+    let stem = &lower[..lower.len() - ".whl".len()];
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() < 5 {
+        return false;
+    }
+    let py_tag = parts[parts.len() - 3];
+    let abi_tag = parts[parts.len() - 2];
+    let py_ok = py_tag
+        .split('.')
+        .any(|t| t.starts_with("cp3") || t.starts_with("py3"));
+    let abi_ok = abi_tag
+        .split('.')
+        .any(|t| t.eq_ignore_ascii_case("abi3") || t.eq_ignore_ascii_case("none"));
+    if !py_ok || !abi_ok {
+        return false;
+    }
+    let os_l = os.to_ascii_lowercase();
+    let arch_l = arch.to_ascii_lowercase();
+    let arch_tokens: &[&str] = match arch_l.as_str() {
+        "x86_64" => &["x86_64", "amd64"],
+        "aarch64" => &["aarch64", "arm64"],
+        other => &[other],
+    };
+    let os_tokens: &[&str] = match os_l.as_str() {
+        "windows" => &["win_amd64", "win"],
+        "macos" => &["macosx"],
+        "linux" => &["manylinux", "linux"],
+        other => &[other],
+    };
+    os_tokens.iter().any(|t| lower.contains(t)) && arch_tokens.iter().any(|t| lower.contains(t))
+}
+
+fn parse_wheel_version(raw: &str) -> Option<Vec<u64>> {
+    let mut parts = Vec::new();
+    for seg in raw.split('.') {
+        let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            break;
+        }
+        parts.push(digits.parse::<u64>().ok()?);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn compare_wheel_versions(a: &[u64], b: &[u64]) -> Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let va = a.get(i).copied().unwrap_or(0);
+        let vb = b.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            Ordering::Equal => continue,
+            other => return other,
         }
     }
-    let in_repo = venv_python_path(&repo_root.join("training").join(".venv"));
-    if in_repo.is_file() {
-        return in_repo;
+    Ordering::Equal
+}
+
+fn parse_motions_py_wheel_version(name: &str, os: &str, arch: &str) -> Option<Vec<u64>> {
+    if !wheel_filename_supports_platform(name, os, arch) {
+        return None;
     }
-    let in_data = venv_python_path(&data_dir.join("training").join(".venv"));
-    if in_data.is_file() {
-        return in_data;
+    let stem = &name[..name.len() - ".whl".len()];
+    let mut parts = stem.split('-');
+    let dist = parts.next()?;
+    if !dist.eq_ignore_ascii_case("motions_py") {
+        return None;
     }
-    venv_python_path(&target_venv_dir(repo_root, data_dir))
+    let version = parts.next()?;
+    parse_wheel_version(version)
+}
+
+struct WheelCandidate {
+    path: PathBuf,
+    version: Vec<u64>,
+    mtime: SystemTime,
+    name: String,
+}
+
+fn wheel_candidate_rank(candidate: &WheelCandidate, current: &WheelCandidate) -> Ordering {
+    compare_wheel_versions(&candidate.version, &current.version)
+        .then_with(|| candidate.mtime.cmp(&current.mtime))
+        .then_with(|| candidate.name.cmp(&current.name))
+}
+
+fn select_best_wheel_candidate(
+    candidates: Vec<(PathBuf, SystemTime)>,
+    os: &str,
+    arch: &str,
+) -> Option<PathBuf> {
+    let mut best: Option<WheelCandidate> = None;
+    for (path, mtime) in candidates {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let Some(version) = parse_motions_py_wheel_version(&name, os, arch) else {
+            continue;
+        };
+        let candidate = WheelCandidate {
+            path,
+            version,
+            mtime,
+            name,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|current| wheel_candidate_rank(&candidate, current) == Ordering::Greater)
+        {
+            best = Some(candidate);
+        }
+    }
+    best.map(|candidate| candidate.path)
+}
+
+fn collect_wheel_candidates_in_dir(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("motions_py-") || !lower.ends_with(".whl") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        out.push((path, mtime));
+    }
+}
+
+/// Finds the best compatible bundled `motions_py` wheel across the dev/legacy locations
+/// already used by `embedded`, plus the shared non-dev catalog wheels directory.
+fn bundled_motions_py_wheel(repo_root: &Path, data_dir: &Path) -> Option<PathBuf> {
+    let mut dirs = vec![
+        repo_root.join("training").join("wheels"),
+        data_dir.join("training").join("wheels"),
+        target_wheels_dir(repo_root, data_dir),
+    ];
+    dirs.sort();
+    dirs.dedup();
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        collect_wheel_candidates_in_dir(&dir, &mut candidates);
+    }
+    select_best_wheel_candidate(candidates, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Upper bound for one Python readiness probe subprocess.
+const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct BoundedCommandOutput {
+    status: Option<ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+    wait_error: Option<String>,
+}
+
+/// Runs a spawned command with stdout/stderr drained on background threads and kills it
+/// when `timeout` elapses, so a hung interpreter cannot block candidate resolution forever.
+fn run_command_with_bounded_wait(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::io::Result<BoundedCommandOutput> {
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let started = Instant::now();
+    let mut timed_out = false;
+    let mut wait_error = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                wait_error = Some(e.to_string());
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(BoundedCommandOutput {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+        wait_error,
+    })
 }
 
 fn probe_python_packages(python_path: &Path) -> ProbeResult {
+    probe_python_packages_with_timeout(python_path, PYTHON_PROBE_TIMEOUT)
+}
+
+fn probe_python_packages_with_timeout(python_path: &Path, timeout: Duration) -> ProbeResult {
     let script = r#"
 import importlib.util, json, sys
 pkgs = ["torch", "numpy", "onnx", "onnxscript", "onnxruntime", "motions_py"]
@@ -436,15 +980,38 @@ print(json.dumps({
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = match cmd.output() {
+    let output = match run_command_with_bounded_wait(cmd, timeout) {
         Ok(o) => o,
-        Err(e) => return ProbeResult::failed(format!("Failed to run {}: {e}", python_path.display())),
+        Err(e) => {
+            return ProbeResult::failed(format!(
+                "Failed to run {}: {e}",
+                python_path.display()
+            ));
+        }
     };
-    if !output.status.success() {
+    if output.timed_out {
+        return ProbeResult::failed(format!(
+            "Python probe timed out after {} ms for {}",
+            timeout.as_millis(),
+            python_path.display()
+        ));
+    }
+    if let Some(err) = output.wait_error {
+        return ProbeResult::failed(format!(
+            "Failed waiting for Python probe {}: {err}",
+            python_path.display()
+        ));
+    }
+    let Some(status) = output.status else {
+        return ProbeResult::failed(format!(
+            "Python probe exited without a status for {}",
+            python_path.display()
+        ));
+    };
+    if !status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return ProbeResult::failed(format!(
-            "Python probe failed ({}): {}",
-            output.status,
+            "Python probe failed ({status}): {}",
             stderr.trim().chars().take(160).collect::<String>()
         ));
     }
@@ -845,8 +1412,8 @@ fn selftest_candidate(hw: &HardwareAccelerator, probe: &ProbeResult) -> String {
 fn evaluate_python_env(repo_root: &Path, data_dir: &Path, force: bool) -> PythonEnvStatus {
     let py_path = resolve_training_python(repo_root, data_dir);
     let venv_dir = target_venv_dir(repo_root, data_dir);
-    let bundled_wheel = embedded::find_bundled_motions_py_wheel(repo_root, data_dir)
-        .map(|p| p.display().to_string());
+    let bundled_wheel =
+        bundled_motions_py_wheel(repo_root, data_dir).map(|p| p.display().to_string());
     let hw = detect_hardware();
     let record = read_setup_record();
     let system_python = detect_system_python().map(|(p, args, ver)| {
@@ -885,7 +1452,7 @@ fn evaluate_python_env(repo_root: &Path, data_dir: &Path, force: bool) -> Python
 
     let mtime = fs::metadata(&py_path).and_then(|m| m.modified()).ok();
     let probe = probe_cached(&py_path, mtime, force);
-    let ready = probe.missing_packages.is_empty() && probe.issue.is_none();
+    let ready = probe_result_is_ready(&probe);
     let summary = TorchProbeSummary {
         torch_version: probe.torch_version.clone(),
         torch_cuda_build: probe.torch_cuda_build.clone(),
@@ -910,7 +1477,7 @@ fn evaluate_python_env(repo_root: &Path, data_dir: &Path, force: bool) -> Python
         let entry = match cached {
             Some(entry) => entry.result,
             None => {
-                let fresh = run_selftest(&py_path, repo_root, &candidate);
+                let fresh = run_selftest(&py_path, repo_root, data_dir, &candidate);
                 store_selftest_cache(&py_path, &fresh);
                 fresh
             }
@@ -942,16 +1509,119 @@ fn evaluate_python_env(repo_root: &Path, data_dir: &Path, force: bool) -> Python
     }
 }
 
+/// Acquires a bounded shared read lock for Python environment health/readiness work.
+pub(crate) fn acquire_shared_python_env_lock(
+    repo_root: &Path,
+    data_dir: &Path,
+    operation: &str,
+) -> Result<PythonEnvLockGuard> {
+    acquire_python_env_lock(
+        repo_root,
+        data_dir,
+        PythonEnvLockMode::Shared,
+        operation,
+        DEFAULT_PYTHON_ENV_LOCK_TIMEOUT,
+        &|| false,
+    )
+}
+
+/// Builds the unchanged PythonEnvStatus schema for a read path that could not
+/// acquire the shared environment lock in bounded time. Never probes or spawns
+/// Python, so transient setup activity is not cached as a failed environment.
+pub(crate) fn python_env_busy_status(
+    repo_root: &Path,
+    data_dir: &Path,
+    issue: String,
+) -> PythonEnvStatus {
+    PythonEnvStatus {
+        ready: false,
+        python_exists: false,
+        python_path: None,
+        venv_dir: target_venv_dir(repo_root, data_dir).display().to_string(),
+        python_version: None,
+        missing_packages: REQUIRED_TRAINING_PACKAGES.iter().map(|s| (*s).to_string()).collect(),
+        gpu_available: false,
+        gpu_name: None,
+        nvidia_gpu_detected: false,
+        system_python: None,
+        bundled_wheel: None,
+        issue: Some(issue),
+        accelerator: AcceleratorStatus::default(),
+    }
+}
+
+/// Inspects the local Python training environment while the caller already holds
+/// the shared (or exclusive, during setup) Python environment lock.
+pub(crate) fn inspect_python_env_under_lock(
+    repo_root: &Path,
+    data_dir: &Path,
+) -> PythonEnvStatus {
+    evaluate_python_env(repo_root, data_dir, false)
+}
+
+/// Forced accelerator re-check while the caller already holds the shared (or
+/// exclusive, during setup) Python environment lock.
+pub(crate) fn check_accelerator_python_env_under_lock(
+    repo_root: &Path,
+    data_dir: &Path,
+) -> PythonEnvStatus {
+    evaluate_python_env(repo_root, data_dir, true)
+}
+
+fn evaluate_python_env_with_read_lock(
+    repo_root: &Path,
+    data_dir: &Path,
+    force: bool,
+    operation: &str,
+    timeout: Duration,
+) -> Result<PythonEnvStatus> {
+    let _guard = acquire_python_env_lock(
+        repo_root,
+        data_dir,
+        PythonEnvLockMode::Shared,
+        operation,
+        timeout,
+        &|| false,
+    )?;
+    Ok(evaluate_python_env(repo_root, data_dir, force))
+}
+
 /// Inspects the local Python training environment (cached for 30s per interpreter path & mtime;
 /// health reads reuse the cached self-test result).
 pub fn inspect_python_env(repo_root: &Path, data_dir: &Path) -> PythonEnvStatus {
-    evaluate_python_env(repo_root, data_dir, false)
+    match evaluate_python_env_with_read_lock(
+        repo_root,
+        data_dir,
+        false,
+        "inspect_python_env",
+        DEFAULT_PYTHON_ENV_LOCK_TIMEOUT,
+    ) {
+        Ok(status) => status,
+        Err(e) => python_env_busy_status(
+            repo_root,
+            data_dir,
+            format!("Python environment is busy (could not acquire shared lock): {e:#}"),
+        ),
+    }
 }
 
 /// Forces a fresh accelerator re-check (hardware detection + package probe + self-test on the
 /// candidate device), updates the caches, and returns the full environment status.
 pub fn check_accelerator_python_env(repo_root: &Path, data_dir: &Path) -> PythonEnvStatus {
-    evaluate_python_env(repo_root, data_dir, true)
+    match evaluate_python_env_with_read_lock(
+        repo_root,
+        data_dir,
+        true,
+        "check_accelerator",
+        DEFAULT_PYTHON_ENV_LOCK_TIMEOUT,
+    ) {
+        Ok(status) => status,
+        Err(e) => python_env_busy_status(
+            repo_root,
+            data_dir,
+            format!("Python environment is busy (could not acquire shared lock): {e:#}"),
+        ),
+    }
 }
 
 /// Forces a fresh accelerator re-check and returns the accelerator status ("Try again").
@@ -1065,12 +1735,18 @@ fn parse_selftest_output(candidate: &str, stdout: &str) -> SelftestCacheEntry {
     }
 }
 
-fn run_selftest(python_path: &Path, repo_root: &Path, candidate: &str) -> SelftestCacheEntry {
-    let training_dir = repo_root.join("training");
+fn run_selftest(
+    python_path: &Path,
+    repo_root: &Path,
+    data_dir: &Path,
+    candidate: &str,
+) -> SelftestCacheEntry {
+    // Always refresh non-dev scripts (materialize byte-compares), so stale scripts on disk
+    // cannot silently be used by the self-test or by actual training jobs.
+    let runtime_root = refresh_runtime_training_files(repo_root, data_dir)
+        .unwrap_or_else(|_| runtime_training_root(repo_root, data_dir));
+    let training_dir = runtime_root.join("training");
     let script_path = training_dir.join("train_and_eval.py");
-    if !script_path.is_file() && !is_dev_checkout(repo_root) {
-        let _ = embedded::materialize_runtime_files(repo_root);
-    }
     let use_script = script_path.is_file();
     let mut cmd = Command::new(python_path);
     motions_inference::configure_hidden_command(&mut cmd);
@@ -1083,7 +1759,7 @@ fn run_selftest(python_path: &Path, repo_root: &Path, candidate: &str) -> Selfte
     let work_dir = if training_dir.is_dir() {
         training_dir
     } else {
-        repo_root.to_path_buf()
+        runtime_root
     };
     cmd.current_dir(work_dir)
         .env("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -2090,28 +2766,190 @@ fn match_wheel_asset_name<'a>(
     os: &str,
     arch: &str,
 ) -> Option<&'a updater::ReleaseAsset> {
-    let arch_tokens: &[&str] = match arch {
-        "x86_64" => &["x86_64", "amd64"],
-        "aarch64" => &["aarch64", "arm64"],
-        other => &[other],
+    assets
+        .iter()
+        .find(|a| wheel_filename_supports_platform(&a.name, os, arch))
+}
+
+fn downloaded_wheel_destination(wheels_dir: &Path, asset_name: &str) -> PathBuf {
+    wheels_dir.join(asset_name)
+}
+
+static WHEEL_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn normalize_wheel_sha256(raw: &str) -> Result<String> {
+    let expected = raw.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid expected wheel SHA-256 checksum '{expected}'");
+    }
+    Ok(expected)
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed to open {} for SHA-256 verification", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn verify_file_sha256(path: &Path, expected_sha: &str) -> bool {
+    matches!(sha256_file_hex(path), Ok(actual) if actual.eq_ignore_ascii_case(expected_sha))
+}
+
+/// Reserves a unique temporary wheel destination path in `wheels_dir`.
+///
+/// The name includes pid, timestamp, and an atomic sequence counter so concurrent processes
+/// never collide on a fixed `<wheel>.part` path. The reservation file is removed immediately
+/// so the downloader can create/rename its own uniquely derived `.part` file.
+fn create_unique_wheel_temp_path(wheels_dir: &Path, asset_name: &str) -> Result<PathBuf> {
+    fs::create_dir_all(wheels_dir)
+        .with_context(|| format!("failed to create wheels dir {}", wheels_dir.display()))?;
+    let safe: String = asset_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let prefix = if safe.is_empty() {
+        "wheel".to_string()
+    } else {
+        safe
     };
-    let os_tokens: &[&str] = match os {
-        "windows" => &["win_amd64", "win"],
-        "macos" => &["macosx"],
-        "linux" => &["manylinux", "linux"],
-        other => &[other],
-    };
-    assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        lower.starts_with("motions_py-")
-            && lower.ends_with(".whl")
-            && os_tokens.iter().any(|t| lower.contains(t))
-            && arch_tokens.iter().any(|t| lower.contains(t))
-    })
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    for attempt in 0..100u32 {
+        let seq = WHEEL_TEMP_COUNTER.fetch_add(1, AtomicOrdering::SeqCst);
+        let path = wheels_dir.join(format!(
+            ".{prefix}.{}.{}.{}.{}.tmp",
+            std::process::id(),
+            now_ms,
+            seq,
+            attempt
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to reserve unique wheel temp path in {}",
+                        wheels_dir.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "could not allocate a unique wheel temp path in {} after 100 attempts",
+        wheels_dir.display()
+    )
+}
+
+fn wheel_temp_part_path(temp_path: &Path) -> PathBuf {
+    let ext = temp_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    temp_path.with_extension(format!("{ext}.part"))
+}
+
+fn cleanup_wheel_temp(temp_path: &Path) {
+    let _ = fs::remove_file(temp_path);
+    let _ = fs::remove_file(wheel_temp_part_path(temp_path));
+}
+
+/// Atomically publishes a verified temporary wheel to its final destination.
+///
+/// Reuses an existing valid same-SHA wheel without deleting it first; rejects mismatched
+/// temporary downloads without touching a valid current wheel; concurrent publishers can
+/// safely race because atomic replace only happens after verification and success re-checks.
+fn publish_verified_wheel(
+    dest_path: &Path,
+    temp_path: &Path,
+    expected_sha256: &str,
+) -> Result<PathBuf> {
+    let expected = normalize_wheel_sha256(expected_sha256)?;
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create wheel destination dir {}",
+                parent.display()
+            )
+        })?;
+    }
+    if !verify_file_sha256(temp_path, &expected) {
+        let actual = sha256_file_hex(temp_path)
+            .map(|s| format!(" (got {s})"))
+            .unwrap_or_else(|_| " (missing or unreadable)".to_string());
+        cleanup_wheel_temp(temp_path);
+        bail!(
+            "refusing to publish unverified wheel {}: SHA-256 mismatch for expected {expected}{actual}",
+            temp_path.display()
+        );
+    }
+    if dest_path.is_file() && verify_file_sha256(dest_path, &expected) {
+        cleanup_wheel_temp(temp_path);
+        return Ok(dest_path.to_path_buf());
+    }
+    for attempt in 0..4 {
+        if dest_path.is_file() && verify_file_sha256(dest_path, &expected) {
+            cleanup_wheel_temp(temp_path);
+            return Ok(dest_path.to_path_buf());
+        }
+        match crate::sessions::atomic_replace_file(temp_path, dest_path) {
+            Ok(()) => return Ok(dest_path.to_path_buf()),
+            Err(first_err) => {
+                if dest_path.is_file() && verify_file_sha256(dest_path, &expected) {
+                    cleanup_wheel_temp(temp_path);
+                    return Ok(dest_path.to_path_buf());
+                }
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                cleanup_wheel_temp(temp_path);
+                return Err(first_err).with_context(|| {
+                    format!(
+                        "failed to publish verified wheel {} -> {}",
+                        temp_path.display(),
+                        dest_path.display()
+                    )
+                });
+            }
+        }
+    }
+    cleanup_wheel_temp(temp_path);
+    bail!(
+        "failed to publish verified wheel at {} after concurrent updates",
+        dest_path.display()
+    )
 }
 
 fn try_download_motions_py_wheel<F, C>(
-    data_dir: &Path,
+    wheels_dir: &Path,
     on_progress: &mut F,
     cancel_check: &C,
 ) -> Result<Option<PathBuf>>
@@ -2140,19 +2978,37 @@ where
             wheel_asset.name
         );
     };
-    let dest = data_dir
-        .join("training")
-        .join("wheels")
-        .join(&wheel_asset.name);
+    let expected_sha = normalize_wheel_sha256(&expected_sha)?;
+    let dest = downloaded_wheel_destination(wheels_dir, &wheel_asset.name);
+    if dest.is_file() && verify_file_sha256(&dest, &expected_sha) {
+        on_progress(
+            0.88,
+            &format!("Using verified cached wheel {}", wheel_asset.name),
+        );
+        return Ok(Some(dest));
+    }
+    let temp_path = create_unique_wheel_temp_path(wheels_dir, &wheel_asset.name)?;
     on_progress(0.78, &format!("Downloading verified {}", wheel_asset.name));
-    updater::download_and_verify_asset(
+    let download_res = updater::download_and_verify_asset(
         &wheel_asset.browser_download_url,
-        &dest,
+        &temp_path,
         &expected_sha,
         |frac, msg| on_progress(0.78 + frac * 0.1, msg),
         cancel_check,
-    )?;
-    Ok(Some(dest))
+    );
+    if let Err(e) = download_res {
+        cleanup_wheel_temp(&temp_path);
+        return Err(e);
+    }
+    if cancel_check() {
+        cleanup_wheel_temp(&temp_path);
+        bail!("Python setup cancelled");
+    }
+    let published = publish_verified_wheel(&dest, &temp_path, &expected_sha);
+    if published.is_err() {
+        cleanup_wheel_temp(&temp_path);
+    }
+    published.map(Some)
 }
 
 fn uninstall_torch_best_effort<F, C>(
@@ -2269,9 +3125,16 @@ where
         );
     }
 
-    if !is_dev_checkout(repo_root) {
-        embedded::materialize_runtime_files(repo_root)?;
-    }
+    on_progress(0.02, "Waiting for shared Python environment lock...");
+    let _venv_lock = acquire_python_env_lock(
+        repo_root,
+        data_dir,
+        PythonEnvLockMode::Exclusive,
+        "setup_python",
+        DEFAULT_PYTHON_ENV_LOCK_TIMEOUT,
+        &|| cancel_check(),
+    )?;
+    refresh_runtime_training_files(repo_root, data_dir)?;
 
     let hw = detect_hardware();
 
@@ -2503,7 +3366,7 @@ where
     }
 
     // Install core training dependencies (lean: skip maturin/pytest when a prebuilt wheel exists).
-    let bundled_wheel = embedded::find_bundled_motions_py_wheel(repo_root, data_dir);
+    let bundled_wheel = bundled_motions_py_wheel(repo_root, data_dir);
     let core_pkgs = [
         "numpy>=2.0",
         "onnx>=1.16",
@@ -2563,9 +3426,11 @@ where
             &mut on_progress,
             &cancel_check,
         )?;
-    } else if let Some(downloaded) =
-        try_download_motions_py_wheel(data_dir, &mut on_progress, &cancel_check)?
-    {
+    } else if let Some(downloaded) = try_download_motions_py_wheel(
+        &target_wheels_dir(repo_root, data_dir),
+        &mut on_progress,
+        &cancel_check,
+    )? {
         let mut cmd = Command::new(&venv_py);
         cmd.args(["-m", "pip", "install", "--force-reinstall"])
             .arg(&downloaded);
@@ -2585,7 +3450,7 @@ where
     }
 
     invalidate_python_env_cache();
-    let mut status = check_accelerator_python_env(repo_root, data_dir);
+    let mut status = check_accelerator_python_env_under_lock(repo_root, data_dir);
     if status.ready
         && apple_metal_repair_allowed
         && status.accelerator.state != "usable"
@@ -2602,7 +3467,7 @@ where
             &cancel_check,
         )?;
         invalidate_python_env_cache();
-        status = check_accelerator_python_env(repo_root, data_dir);
+        status = check_accelerator_python_env_under_lock(repo_root, data_dir);
     }
     if !status.ready {
         bail!(
@@ -2631,6 +3496,318 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_env_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_python_env_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_fake_dev_checkout(dir: &Path) {
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::create_dir_all(dir.join("rubrics")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"motions\"\n").unwrap();
+        fs::write(dir.join("ui").join("index.html"), "<html></html>").unwrap();
+    }
+
+    fn touch_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, "").unwrap();
+    }
+
+    #[test]
+    fn venv_and_wheel_targets_share_catalog_root_for_root_and_nested_sessions() {
+        let base = temp_env_dir("targets");
+        let repo_root = base.join("install");
+        let data_root = base.join("data");
+        let nested = data_root
+            .join("sessions")
+            .join("session_0002");
+        let shared_venv = data_root.join("training").join(".venv");
+        let shared_wheels = data_root.join("training").join("wheels");
+
+        assert_eq!(target_venv_dir(&repo_root, &data_root), shared_venv);
+        assert_eq!(target_wheels_dir(&repo_root, &data_root), shared_wheels);
+        assert_eq!(target_venv_dir(&repo_root, &nested), shared_venv);
+        assert_eq!(target_wheels_dir(&repo_root, &nested), shared_wheels);
+
+        let wheel_name = "motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl";
+        assert_eq!(
+            downloaded_wheel_destination(&target_wheels_dir(&repo_root, &nested), wheel_name),
+            shared_wheels.join(wheel_name)
+        );
+
+        assert_eq!(
+            training_python_candidates(&repo_root, &data_root),
+            vec![venv_python_path(&shared_venv)]
+        );
+        assert_eq!(
+            training_python_candidates(&repo_root, &nested),
+            vec![
+                venv_python_path(&shared_venv),
+                venv_python_path(&nested.join("training").join(".venv")),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_dev_resolution_uses_shared_then_legacy_session_venv() {
+        let base = temp_env_dir("legacy");
+        let repo_root = base.join("install");
+        let data_root = base.join("data");
+        let nested = data_root
+            .join("sessions")
+            .join("session_0007");
+        let shared_py = venv_python_path(&data_root.join("training").join(".venv"));
+        let legacy_py = venv_python_path(&nested.join("training").join(".venv"));
+
+        // No venv yet: inspect/status fall back to the shared target path.
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &nested, None),
+            shared_py
+        );
+
+        // Old nested session-local install remains usable without reinstall.
+        touch_file(&legacy_py);
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &nested, None),
+            legacy_py
+        );
+
+        // Explicit env override has highest priority.
+        let override_py = base.join("custom").join("python");
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &nested, Some(&override_py)),
+            override_py
+        );
+
+        // Once the shared venv exists it wins over legacy session-local installs.
+        touch_file(&shared_py);
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &nested, None),
+            shared_py
+        );
+
+        // Root layout keeps the old data_dir/training/.venv location as the single shared path.
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &data_root, None),
+            shared_py
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dev_checkout_keeps_repo_venv_precedence() {
+        let base = temp_env_dir("dev");
+        let repo_root = base.join("repo");
+        make_fake_dev_checkout(&repo_root);
+        let data_root = base.join("data");
+        let nested = data_root.join("sessions").join("session_0001");
+        let repo_py = venv_python_path(&repo_root.join("training").join(".venv"));
+        let shared_py = venv_python_path(&data_root.join("training").join(".venv"));
+        let legacy_py = venv_python_path(&nested.join("training").join(".venv"));
+
+        assert_eq!(
+            target_venv_dir(&repo_root, &nested),
+            repo_root.join("training").join(".venv")
+        );
+        assert_eq!(
+            target_wheels_dir(&repo_root, &nested),
+            nested.join("training").join("wheels")
+        );
+
+        touch_file(&legacy_py);
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &nested, None),
+            legacy_py
+        );
+        touch_file(&shared_py);
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &nested, None),
+            shared_py
+        );
+        touch_file(&repo_py);
+        assert_eq!(
+            resolve_training_python_with_override(&repo_root, &nested, None),
+            repo_py
+        );
+        assert_eq!(
+            training_python_candidates(&repo_root, &nested),
+            vec![repo_py, shared_py, legacy_py]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn readiness_resolution_skips_incomplete_shared_for_ready_legacy() {
+        let base = temp_env_dir("ready_legacy");
+        let repo_root = base.join("install");
+        let data_root = base.join("data");
+        let nested = data_root.join("sessions").join("session_0009");
+        let shared_py = venv_python_path(&data_root.join("training").join(".venv"));
+        let legacy_py = venv_python_path(&nested.join("training").join(".venv"));
+        touch_file(&shared_py);
+        touch_file(&legacy_py);
+
+        let resolved = resolve_training_python_with_override_and_probe(
+            &repo_root,
+            &nested,
+            None,
+            |path| path == legacy_py.as_path(),
+        );
+        assert_eq!(resolved, legacy_py);
+
+        let override_py = base.join("custom").join("python");
+        let resolved_override = resolve_training_python_with_override_and_probe(
+            &repo_root,
+            &nested,
+            Some(&override_py),
+            |_| -> bool { panic!("MOTIONS_PYTHON override must bypass candidate probes") },
+        );
+        assert_eq!(resolved_override, override_py);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn readiness_resolution_uses_dev_repo_precedence_and_deterministic_fallback() {
+        let base = temp_env_dir("ready_dev");
+        let repo_root = base.join("repo");
+        make_fake_dev_checkout(&repo_root);
+        let data_root = base.join("data");
+        let nested = data_root.join("sessions").join("session_0010");
+        let repo_py = venv_python_path(&repo_root.join("training").join(".venv"));
+        let shared_py = venv_python_path(&data_root.join("training").join(".venv"));
+        let legacy_py = venv_python_path(&nested.join("training").join(".venv"));
+        touch_file(&repo_py);
+        touch_file(&shared_py);
+        touch_file(&legacy_py);
+
+        // First READY in precedence order: dev repo before shared before legacy.
+        assert_eq!(
+            resolve_training_python_with_override_and_probe(
+                &repo_root,
+                &nested,
+                None,
+                |path| path == repo_py.as_path() || path == shared_py.as_path(),
+            ),
+            repo_py
+        );
+        // Incomplete dev repo is skipped for the next ready candidate.
+        assert_eq!(
+            resolve_training_python_with_override_and_probe(
+                &repo_root,
+                &nested,
+                None,
+                |path| path == shared_py.as_path(),
+            ),
+            shared_py
+        );
+        // None ready: deterministic first-existing fallback preserves legacy compatibility.
+        assert_eq!(
+            resolve_training_python_with_override_and_probe(
+                &repo_root,
+                &nested,
+                None,
+                |_| false,
+            ),
+            repo_py
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_training_root_uses_dev_repo_or_shared_catalog_root() {
+        let base = temp_env_dir("runtime_root");
+        let repo_root = base.join("repo");
+        make_fake_dev_checkout(&repo_root);
+        let data_root = base.join("data");
+        let nested = data_root.join("sessions").join("session_0011");
+        assert_eq!(runtime_training_root(&repo_root, &nested), repo_root);
+
+        let install_root = base.join("install");
+        assert_eq!(runtime_training_root(&install_root, &data_root), data_root);
+        assert_eq!(runtime_training_root(&install_root, &nested), data_root);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wheel_selection_prefers_highest_compatible_version_over_mtime() {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let just_touched = SystemTime::UNIX_EPOCH + Duration::from_secs(500);
+        let newer = PathBuf::from("motions_py-0.2.0-cp311-abi3-manylinux_2_34_x86_64.whl");
+        let older_touched =
+            PathBuf::from("motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl");
+        let wrong_os = PathBuf::from("motions_py-9.0.0-cp311-abi3-win_amd64.whl");
+        let wrong_arch = PathBuf::from("motions_py-8.0.0-cp311-abi3-manylinux_2_34_aarch64.whl");
+        let wrong_abi = PathBuf::from("motions_py-7.0.0-cp311-cp311-manylinux_2_34_x86_64.whl");
+        let candidates = vec![
+            (newer.clone(), old),
+            (older_touched, just_touched),
+            (wrong_os, just_touched),
+            (wrong_arch, just_touched),
+            (wrong_abi, just_touched),
+        ];
+        assert_eq!(
+            select_best_wheel_candidate(candidates, "linux", "x86_64"),
+            Some(newer)
+        );
+    }
+
+    #[test]
+    fn wheel_selection_tie_breaks_same_version_by_mtime_then_name() {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let newer = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let a = PathBuf::from("motions_py-0.3.0-cp311-abi3-manylinux_2_34_x86_64.whl");
+        let b = PathBuf::from("motions_py-0.3.0-cp311-abi3-manylinux_2_35_x86_64.whl");
+        assert_eq!(
+            select_best_wheel_candidate(
+                vec![(a.clone(), old), (b.clone(), newer)],
+                "linux",
+                "x86_64"
+            ),
+            Some(b.clone())
+        );
+        // Same version and mtime: deterministic lexical tie-break.
+        assert_eq!(
+            select_best_wheel_candidate(
+                vec![(b.clone(), old), (a.clone(), old)],
+                "linux",
+                "x86_64"
+            ),
+            Some(b)
+        );
+    }
+
+    #[test]
+    fn nested_session_discovers_bundled_wheel_in_shared_catalog_wheels() {
+        let base = temp_env_dir("shared_wheel");
+        let repo_root = base.join("install");
+        let data_root = base.join("data");
+        let nested = data_root.join("sessions").join("session_0003");
+        let wheel = data_root
+            .join("training")
+            .join("wheels")
+            .join("motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl");
+        touch_file(&wheel);
+        assert_eq!(
+            bundled_motions_py_wheel(&repo_root, &nested),
+            Some(wheel)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn match_wheel_asset_selects_platform_specific_abi3_wheel() {
@@ -3444,6 +4621,62 @@ mod tests {
         assert!(issue.contains("torch") && issue.contains("onnx"), "{issue}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn probe_timeout_is_bounded_and_falls_through_to_next_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_env_dir("probe_hang");
+        let hanging = base.join("hanging_python");
+        fs::write(
+            &hanging,
+            "#!/bin/sh\nprintf 'partial stdout'\nprintf 'partial stderr' >&2\nwhile :; do :; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hanging, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let probe = probe_python_packages_with_timeout(&hanging, Duration::from_millis(120));
+        let issue = probe.issue.as_deref().unwrap_or("");
+        assert!(issue.contains("timed out"), "{issue}");
+        assert!(issue.contains("hanging_python"), "{issue}");
+        assert!(!probe_result_is_ready(&probe));
+        assert!(
+            probe.missing_packages.len() >= REQUIRED_TRAINING_PACKAGES.len(),
+            "{:?}",
+            probe.missing_packages
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hanging probe must return promptly, took {:?}",
+            started.elapsed()
+        );
+
+        let good = base.join("good_python");
+        fs::write(
+            &good,
+            "#!/bin/sh\necho '{\"version\":\"3.12.0\",\"py_major_minor\":\"3.12\",\"missing\":[]}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+        let selected = select_training_python_with_probe(
+            &[hanging, good.clone()],
+            base.join("fallback"),
+            |path| {
+                probe_result_is_ready(&probe_python_packages_with_timeout(
+                    path,
+                    Duration::from_millis(120),
+                ))
+            },
+        );
+        assert_eq!(
+            selected, good,
+            "timed-out candidate must be failed and the next candidate selected"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn parse_probe_stdout_without_json_line_fails_gracefully() {
         let probe = parse_probe_stdout("Traceback (most recent call last):\nImportError: nope\n");
@@ -3557,5 +4790,370 @@ mod tests {
         assert_eq!(sel.channel, "cu132");
         assert_eq!(sel.torch_version, "2.16.0");
         assert!(!sel.downgrade_required);
+    }
+
+    #[test]
+    fn refresh_runtime_training_files_uses_shared_catalog_root_only_for_non_dev() {
+        let base = temp_env_dir("refresh_scripts");
+        let install = base.join("install");
+        let data_root = base.join("data");
+        let nested = data_root.join("sessions").join("session_0002");
+        let stale = data_root.join("training").join("train_and_eval.py");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, "# stale script").unwrap();
+
+        let root = refresh_runtime_training_files(&install, &nested).unwrap();
+        assert_eq!(root, data_root);
+        assert_ne!(fs::read_to_string(&stale).unwrap(), "# stale script");
+        for name in ["train_and_eval.py", "export_bundle.py", "combine_runs.py"] {
+            assert!(
+                root.join("training").join(name).is_file(),
+                "non-dev runtime root must materialize {name}"
+            );
+        }
+
+        let dev_repo = base.join("dev_repo");
+        make_fake_dev_checkout(&dev_repo);
+        let dev_data = base.join("dev_data");
+        let dev_root = refresh_runtime_training_files(&dev_repo, &dev_data).unwrap();
+        assert_eq!(dev_root, dev_repo);
+        assert!(!dev_data.join("training").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn lock_err(
+        repo_root: &Path,
+        data_dir: &Path,
+        mode: PythonEnvLockMode,
+        operation: &str,
+        timeout: Duration,
+        cancel_check: &dyn Fn() -> bool,
+    ) -> String {
+        match acquire_python_env_lock(repo_root, data_dir, mode, operation, timeout, cancel_check) {
+            Ok(_) => panic!("expected lock acquisition to fail"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn shared_venv_lock_blocks_conflicting_modes_and_releases_on_drop() {
+        let base = temp_env_dir("lock_modes");
+        let repo = base.join("install");
+        let data = base.join("data");
+        let never_cancel = || false;
+
+        let exclusive = acquire_python_env_lock(
+            &repo,
+            &data,
+            PythonEnvLockMode::Exclusive,
+            "setup_python",
+            Duration::from_millis(80),
+            &never_cancel,
+        )
+        .expect("exclusive lock");
+
+        let meta_path = python_env_lock_path(&repo, &data);
+        let meta = python_env_lock_metadata_at(&meta_path).expect("lock metadata written");
+        assert_eq!(meta.pid, std::process::id());
+        assert_eq!(meta.mode, "exclusive");
+        assert_eq!(meta.operation, "setup_python");
+
+        let shared_err = lock_err(
+            &repo,
+            &data,
+            PythonEnvLockMode::Shared,
+            "train_preflight",
+            Duration::from_millis(80),
+            &never_cancel,
+        );
+        assert!(shared_err.contains("Timed out"), "{shared_err}");
+        assert!(shared_err.contains("setup_python"), "{shared_err}");
+        assert!(shared_err.contains("exclusive"), "{shared_err}");
+        assert!(shared_err.contains(&std::process::id().to_string()), "{shared_err}");
+
+        drop(exclusive);
+        assert!(
+            python_env_lock_metadata_at(&meta_path).is_none(),
+            "exclusive holder must clear metadata on drop"
+        );
+
+        let shared_a = acquire_python_env_lock(
+            &repo,
+            &data,
+            PythonEnvLockMode::Shared,
+            "train",
+            Duration::from_millis(100),
+            &never_cancel,
+        )
+        .expect("first shared reader");
+        let shared_b = acquire_python_env_lock(
+            &repo,
+            &data,
+            PythonEnvLockMode::Shared,
+            "evaluate",
+            Duration::from_millis(100),
+            &never_cancel,
+        )
+        .expect("second shared reader");
+
+        let writer_err = lock_err(
+            &repo,
+            &data,
+            PythonEnvLockMode::Exclusive,
+            "setup_python",
+            Duration::from_millis(80),
+            &never_cancel,
+        );
+        assert!(writer_err.contains("Timed out"), "{writer_err}");
+        assert!(writer_err.contains("exclusive"), "{writer_err}");
+
+        drop(shared_a);
+        drop(shared_b);
+        let exclusive_again = acquire_python_env_lock(
+            &repo,
+            &data,
+            PythonEnvLockMode::Exclusive,
+            "setup_python",
+            Duration::from_millis(100),
+            &never_cancel,
+        )
+        .expect("writer after readers released");
+        drop(exclusive_again);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shared_venv_lock_wait_honors_cancellation_and_recovers_stale_metadata() {
+        let base = temp_env_dir("lock_stale_cancel");
+        let repo = base.join("install");
+        let data = base.join("data");
+        let never_cancel = || false;
+
+        // A crashed writer leaves stale metadata on disk without an OS lock; it must never block work.
+        let meta_path = python_env_lock_path(&repo, &data);
+        fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        let mut dead_child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dead pid helper");
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+        let stale = PythonEnvLockMetadata {
+            pid: dead_pid,
+            mode: "exclusive".to_string(),
+            operation: "crashed_setup".to_string(),
+            acquired_at_ms: 1,
+        };
+        fs::write(&meta_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(!crate::routes::session_pid_alive(stale.pid));
+
+        let shared = acquire_python_env_lock(
+            &repo,
+            &data,
+            PythonEnvLockMode::Shared,
+            "train",
+            Duration::from_millis(100),
+            &never_cancel,
+        )
+        .expect("shared lock must not be blocked by stale metadata");
+        drop(shared);
+
+        let exclusive = acquire_python_env_lock(
+            &repo,
+            &data,
+            PythonEnvLockMode::Exclusive,
+            "setup_python",
+            Duration::from_millis(100),
+            &never_cancel,
+        )
+        .expect("exclusive lock must replace stale metadata");
+        let replaced = python_env_lock_metadata_at(&meta_path).expect("fresh metadata");
+        assert_eq!(replaced.pid, std::process::id());
+        assert_eq!(replaced.operation, "setup_python");
+
+        // Waiting for a held lock honors cancellation promptly.
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_after_first = || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+        };
+        let cancel_err = lock_err(
+            &repo,
+            &data,
+            PythonEnvLockMode::Shared,
+            "train_preflight",
+            Duration::from_secs(5),
+            &cancel_after_first,
+        );
+        assert!(cancel_err.contains("Cancelled"), "{cancel_err}");
+        drop(exclusive);
+
+        // Dev checkouts are safe no-ops: two exclusive guards can coexist.
+        let dev_repo = base.join("dev_repo");
+        make_fake_dev_checkout(&dev_repo);
+        let dev_data = base.join("dev_data");
+        let dev_lock_a = acquire_python_env_lock(
+            &dev_repo,
+            &dev_data,
+            PythonEnvLockMode::Exclusive,
+            "setup_python",
+            Duration::from_millis(10),
+            &never_cancel,
+        )
+        .unwrap();
+        let dev_lock_b = acquire_python_env_lock(
+            &dev_repo,
+            &dev_data,
+            PythonEnvLockMode::Exclusive,
+            "train",
+            Duration::from_millis(10),
+            &never_cancel,
+        )
+        .unwrap();
+        drop(dev_lock_a);
+        drop(dev_lock_b);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn readiness_read_lock_is_bounded_shared_and_does_not_spawn_python() {
+        let base = temp_env_dir("read_lock_path");
+        let repo = base.join("install");
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let fake_py = venv_python_path(&target_venv_dir(&repo, &data));
+        fs::create_dir_all(fake_py.parent().unwrap()).unwrap();
+        let marker = base.join("python_spawned_marker");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        fs::write(&fake_py, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let exclusive = acquire_python_env_lock(
+            &repo,
+            &data,
+            PythonEnvLockMode::Exclusive,
+            "setup_python",
+            Duration::from_millis(80),
+            &|| false,
+        )
+        .expect("exclusive setup lock");
+        let started = Instant::now();
+        let err = evaluate_python_env_with_read_lock(
+            &repo,
+            &data,
+            false,
+            "inspect_python_env",
+            Duration::from_millis(80),
+        )
+        .expect_err("read/readiness path must be blocked by exclusive setup lock");
+        assert!(format!("{err:#}").contains("Timed out"), "{err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "read lock wait must be bounded, elapsed={:?}",
+            started.elapsed()
+        );
+        let busy = python_env_busy_status(
+            &repo,
+            &data,
+            format!("Python environment is busy (could not acquire shared lock): {err:#}"),
+        );
+        assert!(!busy.ready);
+        assert!(busy.issue.as_deref().unwrap_or("").contains("busy"));
+        assert!(!marker.exists(), "locked readiness path must not spawn venv python");
+        assert!(
+            probe_cache().lock().ok().and_then(|m| m.get(&fake_py).cloned()).is_none(),
+            "locked readiness path must not cache a transient probe failure"
+        );
+        assert!(
+            selftest_cache().lock().ok().and_then(|m| m.get(&fake_py).cloned()).is_none(),
+            "locked readiness path must not cache a transient selftest failure"
+        );
+        drop(exclusive);
+
+        // Shared read guard allows runtime materialization while excluding setup writers.
+        let shared = acquire_shared_python_env_lock(&repo, &data, "runtime_refresh")
+            .expect("shared runtime lock");
+        let root = refresh_runtime_training_files(&repo, &data).expect("refresh under shared lock");
+        assert!(root.join("training").join("train_and_eval.py").is_file());
+        let writer_err = lock_err(
+            &repo,
+            &data,
+            PythonEnvLockMode::Exclusive,
+            "setup_python",
+            Duration::from_millis(60),
+            &|| false,
+        );
+        assert!(writer_err.contains("Timed out"), "{writer_err}");
+        assert!(!marker.exists(), "refresh/selftest read path must not spawn venv python");
+        drop(shared);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shared_wheel_temp_paths_are_unique_and_publication_reuses_or_preserves_valid_wheel() {
+        let base = temp_env_dir("wheel_publish");
+        let wheels_dir = base.join("wheels");
+        let asset = "motions_py-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl";
+        let bytes = b"verified motions_py wheel bytes";
+        let sha = format!("{:x}", Sha256::digest(bytes));
+
+        let temp_a = create_unique_wheel_temp_path(&wheels_dir, asset).unwrap();
+        let temp_b = create_unique_wheel_temp_path(&wheels_dir, asset).unwrap();
+        assert_ne!(temp_a, temp_b);
+        assert_eq!(temp_a.parent(), Some(wheels_dir.as_path()));
+        assert!(!temp_a.exists());
+        assert!(!temp_b.exists());
+
+        let dest = downloaded_wheel_destination(&wheels_dir, asset);
+        fs::write(&temp_a, bytes).unwrap();
+        let published = publish_verified_wheel(&dest, &temp_a, &sha).unwrap();
+        assert_eq!(published, dest);
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(!temp_a.exists(), "published temp must be consumed");
+
+        // Same-SHA wheel already published: reuses valid current wheel and discards temp.
+        fs::write(&temp_b, bytes).unwrap();
+        let reused = publish_verified_wheel(&dest, &temp_b, &sha).unwrap();
+        assert_eq!(reused, dest);
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(!temp_b.exists());
+
+        // Invalid temp must be rejected without touching the valid current wheel.
+        let temp_bad = create_unique_wheel_temp_path(&wheels_dir, asset).unwrap();
+        fs::write(&temp_bad, b"corrupt download").unwrap();
+        let err = publish_verified_wheel(&dest, &temp_bad, &sha).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("SHA-256 mismatch"), "{msg}");
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(!temp_bad.exists());
+
+        // A corrupt existing target is atomically replaced only after temp verification.
+        fs::write(&dest, b"old corrupt wheel").unwrap();
+        let temp_good = create_unique_wheel_temp_path(&wheels_dir, asset).unwrap();
+        fs::write(&temp_good, bytes).unwrap();
+        publish_verified_wheel(&dest, &temp_good, &sha).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(!temp_good.exists());
+
+        // Concurrent same-SHA publishers both report success with one intact wheel.
+        let temp_c1 = create_unique_wheel_temp_path(&wheels_dir, asset).unwrap();
+        let temp_c2 = create_unique_wheel_temp_path(&wheels_dir, asset).unwrap();
+        fs::write(&temp_c1, bytes).unwrap();
+        fs::write(&temp_c2, bytes).unwrap();
+        publish_verified_wheel(&dest, &temp_c1, &sha).unwrap();
+        publish_verified_wheel(&dest, &temp_c2, &sha).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1200,7 +1200,7 @@ pub enum SessionsCommand {
     Get { session_id: String },
     /// Show the full agent context for one Training session (GET /api/training-sessions/{id}/context).
     Context { session_id: String },
-    /// Rename, archive/unarchive, or annotate a Training session (PATCH /api/training-sessions/{id}).
+    /// Rename, archive/unarchive, or annotate a Training session; or run a guarded purge or catalog-wide storage maintenance (PATCH /api/training-sessions/{id}).
     Update {
         session_id: String,
         #[arg(long)]
@@ -1209,6 +1209,17 @@ pub enum SessionsCommand {
         status: Option<String>,
         #[arg(long)]
         notes: Option<String>,
+        /// Guarded session purge mode: `dry_run` reports what would be deleted;
+        /// `apply` permanently deletes the session and requires --purge-confirm <session_id>.
+        #[arg(long, value_parser = ["dry_run", "apply"])]
+        purge: Option<String>,
+        /// Confirmation for `--purge apply`; must equal the session ID.
+        #[arg(long)]
+        purge_confirm: Option<String>,
+        /// Catalog-wide storage maintenance: `dry_run` lists orphan cache candidates;
+        /// `apply` sweeps unreferenced media/dot-cache files across all sessions.
+        #[arg(long, value_parser = ["dry_run", "apply"])]
+        maintenance: Option<String>,
     },
     /// Print launch info for opening a session (POST /api/training-sessions/{id}/open-info).
     /// Reports `safe_to_...` flags and `serve_cmd`; never kills a session with active jobs.
@@ -4874,7 +4885,43 @@ fn execute_sessions_command(
             title,
             status,
             notes,
+            purge,
+            purge_confirm,
+            maintenance,
         } => {
+            let has_meta = title.is_some() || status.is_some() || notes.is_some();
+            let has_storage =
+                purge.is_some() || purge_confirm.is_some() || maintenance.is_some();
+            if has_meta && has_storage {
+                return (
+                    ExitClass::Usage,
+                    json!({
+                        "error": "sessions update cannot mix --title/--status/--notes with --purge/--purge-confirm/--maintenance",
+                        "reason_code": "invalid_session_update_fields",
+                        "status": Value::Null,
+                    }),
+                );
+            }
+            if purge.is_some() && maintenance.is_some() {
+                return (
+                    ExitClass::Usage,
+                    json!({
+                        "error": "sessions update cannot combine --purge and --maintenance",
+                        "reason_code": "invalid_session_update_fields",
+                        "status": Value::Null,
+                    }),
+                );
+            }
+            if purge_confirm.is_some() && purge.is_none() {
+                return (
+                    ExitClass::Usage,
+                    json!({
+                        "error": "sessions update --purge-confirm requires --purge",
+                        "reason_code": "invalid_session_update_fields",
+                        "status": Value::Null,
+                    }),
+                );
+            }
             let mut body = Map::new();
             if let Some(t) = title {
                 body.insert("title".to_string(), json!(t));
@@ -4884,6 +4931,15 @@ fn execute_sessions_command(
             }
             if let Some(n) = notes {
                 body.insert("notes".to_string(), json!(n));
+            }
+            if let Some(p) = purge {
+                body.insert("purge".to_string(), json!(p));
+            }
+            if let Some(c) = purge_confirm {
+                body.insert("purge_confirm".to_string(), json!(c));
+            }
+            if let Some(m) = maintenance {
+                body.insert("maintenance".to_string(), json!(m));
             }
             from_client(client.patch(
                 &format!(
@@ -6601,5 +6657,71 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["motions", "setup", "check"]).is_ok());
+    }
+
+    #[test]
+    fn sessions_update_storage_flags_parse_and_validate_modes() {
+        let cli = Cli::try_parse_from([
+            "motions",
+            "sessions",
+            "update",
+            "session_0002",
+            "--maintenance",
+            "dry_run",
+        ])
+        .expect("maintenance flag parses");
+        match cli.command.expect("command") {
+            Command::Sessions {
+                command: SessionsCommand::Update {
+                    session_id,
+                    maintenance,
+                    purge,
+                    purge_confirm,
+                    ..
+                },
+            } => {
+                assert_eq!(session_id, "session_0002");
+                assert_eq!(maintenance.as_deref(), Some("dry_run"));
+                assert!(purge.is_none() && purge_confirm.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "motions",
+                "sessions",
+                "update",
+                "session_0002",
+                "--purge",
+                "apply",
+                "--purge-confirm",
+                "session_0002",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "motions",
+                "sessions",
+                "update",
+                "session_0002",
+                "--maintenance",
+                "dry-run"
+            ])
+            .is_err(),
+            "backend uses underscore mode names"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "motions",
+                "sessions",
+                "update",
+                "session_0002",
+                "--purge",
+                "purge"
+            ])
+            .is_err()
+        );
     }
 }

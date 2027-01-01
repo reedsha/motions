@@ -1402,6 +1402,7 @@ mod tests {
             rubric: rubric_json,
             warnings: vec![],
             card_sha256: "sha_task_123".to_string(),
+            generation_fingerprint: None,
         };
         (task, cm)
     }

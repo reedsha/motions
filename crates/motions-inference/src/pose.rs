@@ -583,6 +583,8 @@ pub fn extract_dot_table_with_joint_map(
         detector_model_sha256: info.detector_sha256,
         source_joint_map: joint_map.cloned(),
         source_landmarks_sha256: None,
+        source_video_sha256: None,
+        extraction_config_fingerprint: None,
     };
 
     let table = DotTable {

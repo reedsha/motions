@@ -301,6 +301,8 @@ fn make_squat_dot_table(video_id: &str, person_id: &str) -> DotTable {
             detector_model_sha256: None,
             source_joint_map: None,
             source_landmarks_sha256: None,
+            source_video_sha256: None,
+            extraction_config_fingerprint: None,
         },
         frames,
     }

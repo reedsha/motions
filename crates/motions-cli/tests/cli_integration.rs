@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use clap::Parser as _;
 use motions_core::{AngleRange, KeyframePhase, PeakLeftRightDiff, RepMetrics, RepSegment, RepSmoothness, Split};
 use motions_workbench::evidence::{CardFiles, NotSureFlags, RepCardMetrics, RepTaskCard, TiledKeyframe};
+use motions_workbench::state::StorageOrigin;
 use motions_workbench::{
     AppState, RunPromotionStatus, TrainingRunEntry, TrainingRunMetrics, build_router,
 };
@@ -90,6 +91,7 @@ fn write_card(data_dir: &Path, rep_id: &str, index: usize, sha: &str) {
         rubric: None,
         warnings: vec![],
         card_sha256: sha.to_string(),
+        generation_fingerprint: None,
     };
     fs::write(dir.join("task.json"), serde_json::to_vec_pretty(&task).unwrap()).unwrap();
     fs::write(
@@ -450,6 +452,8 @@ async fn cli_parity_fixes_labels_create_next_model_json_submit_and_updates() {
             camera_view: None,
             reps_proposed: false,
             tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
         });
         idx.save_atomic(&state.index_path).unwrap();
     }
@@ -714,6 +718,8 @@ async fn cli_slice_1a_exercises_signals_and_interval_inspect() {
             detector_model_sha256: None,
             source_joint_map: None,
             source_landmarks_sha256: None,
+            source_video_sha256: None,
+            extraction_config_fingerprint: None,
         },
         frames: (0..4u64)
             .map(|i| motions_core::DotTableFrame {
@@ -753,6 +759,8 @@ async fn cli_slice_1a_exercises_signals_and_interval_inspect() {
             camera_view: Some("side".into()),
             reps_proposed: false,
             tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
         });
         idx.save_atomic(&state.index_path).unwrap();
     }
@@ -968,6 +976,8 @@ async fn cli_slice_2_3_methods_evaluate_dots_import_and_joint_map() {
             camera_view: Some("side".to_string()),
             reps_proposed: false,
             tags: Vec::new(),
+            source_sha256: None,
+            storage_origin: StorageOrigin::ExternalReference,
         });
         let run_dir = work_dir.join("runs").join("run_cli_eval");
         fs::create_dir_all(run_dir.join("bundle")).unwrap();

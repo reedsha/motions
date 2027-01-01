@@ -14,7 +14,7 @@ use motions_core::{
     BoundingBox, CoordinateSpace, DotTable, DotTableFrame, DotTableHeader, Keypoint, SkeletonId, Split,
 };
 use motions_inference::write_dot_table;
-use motions_workbench::state::VideoEntry;
+use motions_workbench::state::{StorageOrigin, VideoEntry};
 use motions_workbench::{AppState, build_router};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -236,6 +236,8 @@ fn make_shallow_squat_dot_table(video_id: &str, person_id: &str) -> DotTable {
             detector_model_sha256: None,
             source_joint_map: None,
             source_landmarks_sha256: None,
+            source_video_sha256: None,
+            extraction_config_fingerprint: None,
         },
         frames,
     }
@@ -262,6 +264,8 @@ fn video_entry(video_id: &str, path: &Path, person_id: &str, split: Split, dot_p
         camera_view: None,
         reps_proposed: false,
         tags: Vec::new(),
+        source_sha256: None,
+        storage_origin: StorageOrigin::ExternalReference,
     }
 }
 

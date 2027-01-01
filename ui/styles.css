@@ -14025,6 +14025,100 @@ details.ws7-gates-summary,
   font-size: 12px;
   line-height: 1.4;
 }
+.adr-card.is-archived.is-purge-open {
+  opacity: 1;
+}
+.adr-storage-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0 8px 8px;
+  padding: 8px 9px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-well);
+  color: var(--color-ink-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.adr-storage-panel .mono {
+  overflow-wrap: anywhere;
+}
+.adr-storage-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--color-ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.adr-storage-hint {
+  margin: 0;
+  color: var(--color-ink-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.adr-storage-fact {
+  margin: 0;
+  color: var(--color-ink-primary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.adr-storage-warn {
+  margin: 0;
+  padding: 6px 7px;
+  border: 1px solid var(--color-caution-border);
+  border-radius: var(--radius-xs);
+  background: var(--color-caution-tint);
+  color: var(--color-caution-ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.adr-storage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding-left: 16px;
+  color: var(--color-ink-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.adr-storage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.adr-storage-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.adr-storage-form input[type="text"] {
+  width: 100%;
+  box-sizing: border-box;
+}
+.adr-storage-panel .adr-pop-alert {
+  margin: 0;
+  padding: 6px 7px;
+}
+.adr-storage-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-subtle);
+}
+.adr-storage-foot > .adr-link-btn {
+  align-self: flex-start;
+}
+.adr-storage-foot > .adr-storage-panel {
+  margin: 0;
+}
 .adr-run-option-text {
   min-width: 0;
 }

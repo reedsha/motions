@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use motions_core::{AngleRange, KeyframePhase, PeakLeftRightDiff, RepMetrics, RepSegment, RepSmoothness, Split};
 use motions_workbench::evidence::{CardFiles, NotSureFlags, RepCardMetrics, RepTaskCard, TiledKeyframe};
-use motions_workbench::state::{ModelEntry, ProjectIndex, VideoEntry, now_ms};
+use motions_workbench::state::{ModelEntry, ProjectIndex, StorageOrigin, VideoEntry, now_ms};
 use axum::response::IntoResponse;
 use motions_workbench::{AppState, build_router};
 use serde_json::{Value, json};
@@ -198,6 +198,7 @@ fn write_card(data_dir: &Path, video_id: &str, rep_id: &str, person_id: &str, sh
         rubric: rubric_json,
         warnings: vec![],
         card_sha256: sha.to_string(),
+        generation_fingerprint: None,
     };
     fs::write(dir.join("task.json"), serde_json::to_vec_pretty(&task).unwrap()).unwrap();
     fs::write(
@@ -548,6 +549,8 @@ fn test_video(video_id: &str, person_id: &str, split: Split, dot_path: Option<St
         camera_view: None,
         reps_proposed: false,
         tags: Vec::new(),
+        source_sha256: None,
+        storage_origin: StorageOrigin::ExternalReference,
     }
 }
 
@@ -720,6 +723,8 @@ async fn train_job_start_locks_test_split() {
         detector_model_sha256: None,
         source_joint_map: None,
         source_landmarks_sha256: None,
+        source_video_sha256: None,
+        extraction_config_fingerprint: None,
     };
     fs::write(&dot_path, serde_json::to_vec_pretty(&json!({"header": hdr, "frames": []})).unwrap()).unwrap();
 

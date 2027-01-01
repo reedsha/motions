@@ -18,6 +18,17 @@ use motions_inference::{OneStageFormat, OnnxJudgingBackend, sha256_file};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, RwLock, broadcast};
 
+/// Where the bytes referenced by a video entry live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageOrigin {
+    /// The entry points at a user-owned external file; never move or delete it.
+    #[default]
+    ExternalReference,
+    /// The entry points at this session's hardlink/copy of a catalog media blob.
+    ManagedBlobLink,
+}
+
 /// Metadata for an imported local video (never uploaded anywhere).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoEntry {
@@ -47,6 +58,18 @@ pub struct VideoEntry {
     pub reps_proposed: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default)]
+    pub storage_origin: StorageOrigin,
+}
+
+impl VideoEntry {
+    /// Records media identity and ownership metadata for this entry.
+    pub fn set_media_storage(&mut self, source_sha256: Option<String>, storage_origin: StorageOrigin) {
+        self.source_sha256 = source_sha256;
+        self.storage_origin = storage_origin;
+    }
 }
 
 /// Metadata for a quick local video uploaded on the Testing page (isolated from training data).
@@ -62,6 +85,10 @@ pub struct TestingVideoEntry {
     pub duration_ms: u64,
     pub dot_table_path: Option<String>,
     pub uploaded_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default)]
+    pub storage_origin: StorageOrigin,
 }
 
 /// Who decides a rubric fault: deterministic Rust code or a vision LLM.
@@ -641,8 +668,146 @@ pub fn next_run_id(existing: &[TrainingRunEntry], runs_dir: &Path) -> String {
     }
 }
 
+/// Session-owned live training artifacts directory (`<data_dir>/training/artifacts`).
+pub fn session_training_artifacts_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("training").join("artifacts")
+}
+
+/// Session-owned live benchmark report path (`<data_dir>/training/artifacts/benchmark_report.json`).
+pub fn session_benchmark_report_path(data_dir: &Path) -> PathBuf {
+    session_training_artifacts_dir(data_dir).join("benchmark_report.json")
+}
+
+/// Fallback benchmark report from this session's latest promoted run snapshot.
+fn latest_promoted_run_benchmark_report(index: &ProjectIndex, data_dir: &Path) -> Option<PathBuf> {
+    let data_abs = fs::canonicalize(data_dir).ok()?;
+    let active_run_id = index.active_run_id.as_deref();
+    let chosen = index
+        .runs
+        .iter()
+        .rev()
+        .find(|r| {
+            active_run_id == Some(r.run_id.as_str())
+                && r.status == RunPromotionStatus::Promoted
+        })
+        .or_else(|| {
+            index
+                .runs
+                .iter()
+                .rev()
+                .find(|r| r.status == RunPromotionStatus::Promoted)
+        })?;
+    let raw_run_dir = PathBuf::from(chosen.run_dir.trim());
+    if raw_run_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let run_dir = if raw_run_dir.is_relative() {
+        data_dir.join(raw_run_dir)
+    } else {
+        raw_run_dir
+    };
+    let report = run_dir.join("artifacts").join("benchmark_report.json");
+    if !report.is_file() {
+        return None;
+    }
+    let report_abs = fs::canonicalize(&report).ok()?;
+    report_abs.starts_with(&data_abs).then_some(report)
+}
+
+/// Atomic copy via unique temp file + replace-existing rename, syncing contents first.
+fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .context("benchmark report destination has no parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create benchmark artifacts directory {}", parent.display()))?;
+    let (tmp_path, tmp_file) =
+        crate::sessions::create_unique_temp_file(parent, "benchmark_report")?;
+    drop(tmp_file);
+    if let Err(e) = fs::copy(src, &tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "copy legacy benchmark report {} to {}",
+                src.display(),
+                tmp_path.display()
+            )
+        });
+    }
+    if let Err(e) = fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp_path)
+        .and_then(|file| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!("sync benchmark report temp {}", tmp_path.display())
+        });
+    }
+    if let Err(e) = crate::sessions::atomic_replace_file(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "publish benchmark report {} -> {}",
+                tmp_path.display(),
+                dst.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Exact-byte comparison used to avoid rewriting unchanged snapshot files.
+fn files_have_identical_bytes(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if meta_a.len() != meta_b.len() {
+        return false;
+    }
+    match (sha256_file(a), sha256_file(b)) {
+        (Ok(sha_a), Ok(sha_b)) => sha_a == sha_b,
+        _ => false,
+    }
+}
+
+/// Atomically installs `src` at `target` via a temporary path in the target
+/// directory. Prefers a hard link to `src` to deduplicate frozen run snapshots,
+/// falling back to a byte copy when hard linking is unsupported (for example
+/// across filesystems).
+///
+/// This is safe only because `src` belongs to a frozen/verified run snapshot.
+/// Writers must never mutate a synced destination in place, because it may share
+/// an inode with the snapshot source; they must replace files atomically instead.
+fn install_synced_file(src: &Path, tmp: &Path, target: &Path) -> Result<()> {
+    if let Err(link_err) = fs::hard_link(src, tmp) {
+        if tmp.exists() {
+            let _ = fs::remove_file(tmp);
+        }
+        fs::copy(src, tmp).map_err(|copy_err| {
+            anyhow::anyhow!(
+                "link failed ({link_err}); copy {} -> {} also failed: {copy_err}",
+                src.display(),
+                tmp.display()
+            )
+        })?;
+    }
+    if let Err(e) = crate::sessions::atomic_replace_file(tmp, target) {
+        let _ = fs::remove_file(tmp);
+        return Err(e).with_context(|| {
+            format!("rename {} -> {}", tmp.display(), target.display())
+        });
+    }
+    Ok(())
+}
+
 /// Replaces the files in `dst` with a copy of every top-level file in `src`, using
 /// temp-file renames per file so `dst` never contains half-written binaries.
+/// Unchanged files are left untouched; new/replaced files are hard-linked to the
+/// frozen snapshot when supported, falling back to copying.
+///
+/// Writers must never mutate a synced destination in place (they must replace it
+/// atomically), because unchanged/new files may share an inode with `src`.
 pub fn sync_dir_files(src: &Path, dst: &Path) -> Result<()> {
     if !src.is_dir() {
         anyhow::bail!("source snapshot directory not found: {}", src.display());
@@ -661,16 +826,18 @@ pub fn sync_dir_files(src: &Path, dst: &Path) -> Result<()> {
         };
         src_names.insert(name.clone());
         let target = dst.join(&name);
-        let tmp = dst.join(format!(
-            ".{}.sync_tmp",
-            name.to_string_lossy()
-        ));
-        fs::copy(&path, &tmp).with_context(|| {
-            format!("copy {} -> {}", path.display(), tmp.display())
-        })?;
-        fs::rename(&tmp, &target).with_context(|| {
-            format!("rename {} -> {}", tmp.display(), target.display())
-        })?;
+        if target.is_file() && files_have_identical_bytes(&path, &target) {
+            continue;
+        }
+        let (tmp, tmp_file) =
+            crate::sessions::create_unique_temp_file(dst, &format!(
+                "sync_{}",
+                name.to_string_lossy()
+            ))?;
+        drop(tmp_file);
+        // Hard linking requires the temporary name not to exist.
+        let _ = fs::remove_file(&tmp);
+        install_synced_file(&path, &tmp, &target)?;
     }
 
     // Remove stale managed files left behind by a previous run (e.g. a different pose model).
@@ -917,8 +1084,23 @@ impl ProjectIndex {
         {
             fs::create_dir_all(parent)?;
         }
+        // Shared-registry models are virtual/available entries discovered at
+        // startup; never persist them into a session's on-disk index so an
+        // otherwise-empty session stays empty after any mutation save.
+        let mut persisted = self.clone();
+        let data_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let shared_models_root =
+            crate::sessions::shared_models_dir(&crate::sessions::resolve_catalog_root(data_dir));
+        persisted.models.retain(|m| {
+            !m.local_path
+                .as_deref()
+                .is_some_and(|p| crate::sessions::is_shared_registry_model_path(&shared_models_root, p))
+        });
         let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let bytes = serde_json::to_vec_pretty(&persisted)?;
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, path)?;
         Ok(())
@@ -1151,12 +1333,46 @@ impl AppState {
         fs::create_dir_all(data_dir.join("runs"))?;
 
         let index_path = data_dir.join("project_index.json");
-        let benchmark_path = repo_root
-            .join("training")
-            .join("artifacts")
-            .join("benchmark_report.json");
+        let benchmark_path = session_benchmark_report_path(&data_dir);
 
         let mut index = ProjectIndex::load_or_create(&index_path, &bundle_dir, &benchmark_path)?;
+
+        // Session-owned live benchmark artifacts: normalize legacy stored paths without
+        // touching user files. The catalog-root session (pre-upgrade in-place
+        // session_0001) owns the legacy shared report path and copies it once;
+        // nested sessions only copy a report already inside their own data_dir.
+        let catalog_root_for_data_dir = crate::sessions::resolve_catalog_root(&data_dir);
+        let is_catalog_root_session = catalog_root_for_data_dir == data_dir;
+        if index.benchmark_report_path.trim() != benchmark_path.display().to_string() {
+            let stored_raw = index.benchmark_report_path.trim().to_string();
+            let stored_path = PathBuf::from(&stored_raw);
+            if !benchmark_path.is_file() {
+                let mut source: Option<PathBuf> = None;
+                if stored_path.is_file() {
+                    let allowed = if is_catalog_root_session {
+                        true
+                    } else {
+                        let stored_abs = fs::canonicalize(&stored_path).ok();
+                        let data_abs = fs::canonicalize(&data_dir).ok();
+                        matches!(
+                            (stored_abs, data_abs),
+                            (Some(stored_abs), Some(data_abs))
+                                if stored_abs.starts_with(&data_abs)
+                        )
+                    };
+                    if allowed {
+                        source = Some(stored_path.clone());
+                    }
+                }
+                if source.is_none() {
+                    source = latest_promoted_run_benchmark_report(&index, &data_dir);
+                }
+                if let Some(src) = source {
+                    let _ = atomic_copy_file(&src, &benchmark_path);
+                }
+            }
+            index.benchmark_report_path = benchmark_path.display().to_string();
+        }
 
         // ADR-038 v2: auto-register this connected dir in the session catalog
         // (fresh roots become `session_0001`) and derive the shared models dir.
@@ -1164,6 +1380,25 @@ impl AppState {
             crate::sessions::ensure_catalog_for_connected_dir(&data_dir, None)
                 .context("ensure session catalog for connected data dir")?;
         let shared_models_dir = crate::sessions::shared_models_dir(&catalog_root);
+        fs::create_dir_all(crate::sessions::shared_model_blobs_dir(&shared_models_dir))
+            .context("create shared seeing-model registry blobs dir")?;
+
+        // Drop previously persisted shared-registry entries (old index pollution)
+        // before merging fresh verified discovery results. Shared entries stay
+        // in-memory/virtual and are stripped again on every index save.
+        index.models.retain(|m| {
+            !m.local_path
+                .as_deref()
+                .is_some_and(|p| crate::sessions::is_shared_registry_model_path(&shared_models_dir, p))
+        });
+        // Discover verified shared seeing-model binaries for this session. This only
+        // makes models available: active_pose_model_id and the seeing_model step stay
+        // untouched so a new session still starts at Step 1.
+        for entry in crate::sessions::discover_shared_models(&shared_models_dir) {
+            if !index.models.iter().any(|m| m.model_id == entry.model_id) {
+                index.models.push(entry);
+            }
+        }
 
         // ADR-038 v2: ensure the Main experiment line exists, migrating the
         // pre-line run history (latest run becomes the Main line's pointer).
@@ -1279,6 +1514,16 @@ impl AppState {
         } else {
             p
         }
+    }
+
+    /// Session-owned live training artifacts directory (`<data_dir>/training/artifacts`).
+    pub fn training_artifacts_dir(&self) -> PathBuf {
+        session_training_artifacts_dir(&self.data_dir)
+    }
+
+    /// Session-owned live benchmark report path (`<data_dir>/training/artifacts/benchmark_report.json`).
+    pub fn benchmark_report_path(&self) -> PathBuf {
+        session_benchmark_report_path(&self.data_dir)
     }
 
     pub async fn create_job(&self, kind: &str) -> String {
@@ -1864,6 +2109,101 @@ mod tests {
     }
 
     #[test]
+    fn sync_dir_files_skips_unchanged_and_reuses_hard_links() {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_run_sync_hardlink_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src_bundle");
+        let dst = dir.join("live_bundle");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("manifest.json"), b"same_manifest").unwrap();
+        fs::write(src.join("model.onnx"), b"model_bytes").unwrap();
+        // Independent destination copy with identical bytes: must be left untouched.
+        fs::write(dst.join("manifest.json"), b"same_manifest").unwrap();
+        let before = fs::metadata(dst.join("manifest.json")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        sync_dir_files(&src, &dst).expect("sync dir files");
+        assert_eq!(fs::read(dst.join("manifest.json")).unwrap(), b"same_manifest");
+        assert_eq!(fs::read(dst.join("model.onnx")).unwrap(), b"model_bytes");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after = fs::metadata(dst.join("manifest.json")).unwrap();
+            assert_eq!(after.ino(), before.ino(), "unchanged dest must not be replaced");
+            assert_eq!(after.mtime(), before.mtime(), "unchanged mtime preserved");
+            assert_eq!(after.mtime_nsec(), before.mtime_nsec());
+            let src_ino = fs::metadata(src.join("model.onnx")).unwrap().ino();
+            let dst_ino = fs::metadata(dst.join("model.onnx")).unwrap().ino();
+            assert_eq!(dst_ino, src_ino, "new file should reuse source inode");
+        }
+
+        // Replaced content is written atomically and linked to the new source inode.
+        fs::write(src.join("manifest.json"), b"changed_manifest").unwrap();
+        sync_dir_files(&src, &dst).expect("sync changed file");
+        assert_eq!(fs::read(dst.join("manifest.json")).unwrap(), b"changed_manifest");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(dst.join("manifest.json")).unwrap().ino(),
+                fs::metadata(src.join("manifest.json")).unwrap().ino()
+            );
+        }
+
+        // Stale unmanaged files are still removed and no temp files linger.
+        fs::write(dst.join("stale_pose.onnx"), b"stale").unwrap();
+        sync_dir_files(&src, &dst).expect("sync removes stale");
+        assert!(!dst.join("stale_pose.onnx").exists());
+        let leftovers: Vec<String> = fs::read_dir(&dst)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") || n.contains("sync_tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp leftovers: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_synced_file_falls_back_to_copy_when_hard_link_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "motions_run_sync_fallback_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.bin");
+        let target = dir.join("target.bin");
+        let tmp = dir.join("occupied.tmp");
+        fs::write(&src, b"new bytes").unwrap();
+        fs::write(&target, b"old bytes").unwrap();
+        // Occupy the temp path so hard_link fails with AlreadyExists, exercising fallback.
+        fs::write(&tmp, b"occupied").unwrap();
+
+        install_synced_file(&src, &tmp, &target).expect("fallback install succeeds");
+        assert_eq!(fs::read(&target).unwrap(), b"new bytes");
+        assert!(!tmp.exists(), "temp path cleaned up");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                fs::metadata(&src).unwrap().ino(),
+                fs::metadata(&target).unwrap().ino(),
+                "fallback copy must use a separate inode"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn next_run_id_and_sync_dir_files_work_cleanly() {
         let dir = std::env::temp_dir().join(format!(
             "motions_run_sync_test_{}_{}",
@@ -1927,5 +2267,273 @@ mod tests {
         }))
         .expect("legacy label deserializes");
         assert_eq!(legacy_label.updated_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn root_session_migrates_legacy_shared_benchmark_report_but_nested_session_does_not() {
+        let base = std::env::temp_dir().join(format!(
+            "motions_benchmark_migration_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let legacy_dir = repo.join("training").join("artifacts");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_report = legacy_dir.join("benchmark_report.json");
+        fs::write(&legacy_report, r#"{"report":"legacy_root"}"#).unwrap();
+
+        // Pre-upgrade root session: old index path points outside data_dir to the
+        // legacy shared repo report. It must be copied once, atomically, and the
+        // original file stays untouched.
+        let root_data = base.join("root_data");
+        fs::create_dir_all(&root_data).unwrap();
+        let legacy_index =
+            ProjectIndex::default_with_paths(&root_data.join("bundle"), &legacy_report);
+        legacy_index
+            .save_atomic(&root_data.join("project_index.json"))
+            .unwrap();
+        let root_state = AppState::new(
+            repo.clone(),
+            root_data.clone(),
+            base.join("ui"),
+            root_data.join("bundle"),
+        )
+        .unwrap();
+        let copied = session_benchmark_report_path(&root_data);
+        assert!(copied.is_file(), "root session must get its legacy report");
+        assert_eq!(
+            fs::read_to_string(&copied).unwrap(),
+            r#"{"report":"legacy_root"}"#
+        );
+        assert_eq!(
+            root_state.index.read().await.benchmark_report_path,
+            copied.display().to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_report).unwrap(),
+            r#"{"report":"legacy_root"}"#,
+            "legacy shared user file must stay untouched"
+        );
+        let leftovers: Vec<_> = fs::read_dir(copied.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp leftovers: {leftovers:?}");
+
+        // Nested session with the same legacy shared path must not attribute it.
+        let nested = root_data.join("sessions").join("session_0007");
+        fs::create_dir_all(&nested).unwrap();
+        let nested_legacy =
+            ProjectIndex::default_with_paths(&nested.join("bundle"), &legacy_report);
+        nested_legacy
+            .save_atomic(&nested.join("project_index.json"))
+            .unwrap();
+        let nested_state = AppState::new(
+            repo.clone(),
+            nested.clone(),
+            base.join("ui"),
+            nested.join("bundle"),
+        )
+        .unwrap();
+        let nested_report = session_benchmark_report_path(&nested);
+        assert!(
+            !nested_report.is_file(),
+            "nested session must not inherit the legacy shared report"
+        );
+        assert_eq!(
+            nested_state.index.read().await.benchmark_report_path,
+            nested_report.display().to_string()
+        );
+
+        // Fallback: a session-owned promoted run report is used when no legacy copy
+        // is eligible (here a nested session whose stored path is external).
+        let run_data = root_data.join("sessions").join("session_0008");
+        let run_dir = run_data.join("runs").join("run_0001");
+        fs::create_dir_all(run_dir.join("artifacts")).unwrap();
+        fs::write(
+            run_dir.join("artifacts").join("benchmark_report.json"),
+            r#"{"report":"promoted_run"}"#,
+        )
+        .unwrap();
+        let promoted = TrainingRunEntry {
+            run_id: "run_0001".to_string(),
+            run_dir: run_dir.display().to_string(),
+            status: RunPromotionStatus::Promoted,
+            ..Default::default()
+        };
+        let mut run_index =
+            ProjectIndex::default_with_paths(&run_data.join("bundle"), &legacy_report);
+        run_index.runs.push(promoted);
+        run_index.active_run_id = Some("run_0001".to_string());
+        run_index
+            .save_atomic(&run_data.join("project_index.json"))
+            .unwrap();
+        let run_state = AppState::new(
+            repo,
+            run_data.clone(),
+            base.join("ui"),
+            run_data.join("bundle"),
+        )
+        .unwrap();
+        let run_report = session_benchmark_report_path(&run_data);
+        assert!(run_report.is_file(), "promoted run report fallback must copy");
+        assert_eq!(
+            fs::read_to_string(&run_report).unwrap(),
+            r#"{"report":"promoted_run"}"#
+        );
+        assert_eq!(
+            run_state.index.read().await.benchmark_report_path,
+            run_report.display().to_string()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_video_json_defaults_to_external_reference_and_roundtrips_media_metadata() {
+        let old_video = serde_json::json!({
+            "video_id": "vid_legacy_media_json",
+            "filename": "legacy.mp4",
+            "local_path": "/tmp/legacy_external.mp4",
+            "person_id": "p_legacy",
+            "exercise_id": "squat",
+            "split": "train",
+            "is_reference": false,
+            "width": 320,
+            "height": 240,
+            "fps": 30.0,
+            "duration_ms": 1000,
+            "dot_table_path": null,
+            "imported_at_ms": 1
+        });
+        let video: VideoEntry = serde_json::from_value(old_video).unwrap();
+        assert_eq!(video.storage_origin, StorageOrigin::ExternalReference);
+        assert!(video.source_sha256.is_none());
+        let serialized = serde_json::to_value(&video).unwrap();
+        assert_eq!(serialized["storage_origin"], serde_json::json!("external_reference"));
+        assert!(serialized.get("source_sha256").is_none());
+
+        let old_testing = serde_json::json!({
+            "video_id": "testvid_legacy_media_json",
+            "filename": "legacy_test.mp4",
+            "local_path": "/tmp/legacy_external_test.mp4",
+            "exercise_id": "squat",
+            "width": 320,
+            "height": 240,
+            "fps": 30.0,
+            "duration_ms": 1000,
+            "dot_table_path": null,
+            "uploaded_at_ms": 1
+        });
+        let testing: TestingVideoEntry = serde_json::from_value(old_testing).unwrap();
+        assert_eq!(testing.storage_origin, StorageOrigin::ExternalReference);
+        assert!(testing.source_sha256.is_none());
+
+        let sha = "a".repeat(64);
+        let mut managed = video.clone();
+        managed.video_id = "vid_managed_media_json".to_string();
+        managed.local_path = "/tmp/session/videos/vid_managed_media_json.mp4".to_string();
+        managed.set_media_storage(Some(sha.clone()), StorageOrigin::ManagedBlobLink);
+        let managed_json = serde_json::to_value(&managed).unwrap();
+        assert_eq!(managed_json["source_sha256"], serde_json::json!(sha));
+        assert_eq!(
+            managed_json["storage_origin"],
+            serde_json::json!("managed_blob_link")
+        );
+        let parsed: VideoEntry = serde_json::from_value(managed_json).unwrap();
+        assert_eq!(parsed.source_sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(parsed.storage_origin, StorageOrigin::ManagedBlobLink);
+    }
+
+    #[tokio::test]
+    async fn shared_registry_models_stay_virtual_and_do_not_flip_is_empty_after_save() {
+        use sha2::Digest as _;
+        let base = std::env::temp_dir().join(format!(
+            "motions_session_shared_virtual_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let catalog = base.join("catalog");
+        let _ = crate::sessions::ensure_catalog_for_connected_dir(&catalog, None).unwrap();
+        let (record2, _) = crate::sessions::create_empty_session(
+            &catalog,
+            crate::sessions::CreateSessionRequest {
+                title: "Fresh Shared Virtual".to_string(),
+                notes: String::new(),
+            },
+        )
+        .unwrap();
+        let data_dir2 = PathBuf::from(&record2.data_dir);
+
+        // Seed one verified shared blob + valid alias metadata.
+        let shared = crate::sessions::shared_models_dir(&catalog);
+        let bytes = b"virtual shared alias weights";
+        let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+        let blob = crate::sessions::shared_model_blob_path(&shared, &sha);
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(&blob, bytes).unwrap();
+        let entry = ModelEntry {
+            model_id: "virtual_alias".to_string(),
+            name: "Virtual Alias".to_string(),
+            architecture: "1-stage".to_string(),
+            skeleton_id: SkeletonId::Coco17,
+            licence: "Apache-2.0".to_string(),
+            commercial_ok: true,
+            status: "registered".to_string(),
+            local_path: Some(blob.display().to_string()),
+            sha256: Some(sha.clone()),
+            input_size: vec![1, 192, 192, 3],
+            output_format: OneStageFormat::SimpleKeypoints,
+            joint_map: None,
+            source_keypoint_count: None,
+            notes: "virtual".to_string(),
+        };
+        crate::sessions::record_shared_model_metadata(&shared, &entry).unwrap();
+
+        let state = AppState::new(
+            repo,
+            data_dir2.clone(),
+            base.join("ui"),
+            data_dir2.join("bundle"),
+        )
+        .unwrap();
+        {
+            let idx = state.index.read().await;
+            assert!(
+                idx.models.iter().any(|m| m.model_id == "virtual_alias"),
+                "shared alias is available in memory"
+            );
+            assert!(idx.active_pose_model_id.is_none());
+            // Trigger any mutation save; discovered shared entries must not persist.
+            idx.save_atomic(&state.index_path).unwrap();
+        }
+        let disk_text = fs::read_to_string(data_dir2.join("project_index.json")).unwrap();
+        let disk: ProjectIndex = serde_json::from_str(&disk_text).unwrap();
+        assert!(
+            disk.models.is_empty(),
+            "shared registry entries must not be persisted: {disk_text}"
+        );
+        let summary = crate::sessions::summarize_session(&record2, "session_0001", 0, None, Some(false));
+        assert!(summary.is_empty, "session must remain empty after save: {summary:?}");
+
+        // Old/polluted disk index containing a shared-registry model path must still
+        // summarize as empty (shared entries are not session-owned data).
+        let mut polluted = disk;
+        polluted.models.push(entry.clone());
+        fs::write(
+            data_dir2.join("project_index.json"),
+            serde_json::to_vec_pretty(&polluted).unwrap(),
+        )
+        .unwrap();
+        let old_summary =
+            crate::sessions::summarize_session(&record2, "session_0001", 0, None, Some(false));
+        assert!(
+            old_summary.is_empty,
+            "polluted shared-registry model must not mark session non-empty: {old_summary:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
